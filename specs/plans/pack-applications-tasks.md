@@ -15,7 +15,7 @@
 - The guest never reads a manifest. The boot protocol does not change.
 - A run that names no application behaves as today.
 - A pack without applications encodes byte for byte as today; published packs keep verifying.
-- Record: `TMRUN01\0`, argument count and environment count (u16 big endian), then that many NUL-terminated strings. `argv[0]` is `/software/PACK/PROGRAM`. Limit 4 MiB (`MAX_APPLICATION_BYTES`).
+- Record: the image launch record's layout under the magic `TMRUN01\0` (see the design). `argv[0]` is `/software/PACK/PROGRAM`. Limits: 64 KiB, 256 arguments, 256 environment values. Tasks 2 and 3 below show the earlier layout.
 - No new dependency. No launch gets slower.
 - Help text says arguments and environment are readable by anyone who holds the built file.
 - Each new command form gets a passing and a refusing scenario (HVF, Firecracker x86_64 and arm64).
@@ -24,7 +24,7 @@
 ## Review Focus
 
 - Arguments with spaces, an empty string or non-UTF-8 bytes arrive unchanged (Task 2).
-- A single argument of 128 KiB or more is refused when sealing, not at exit 126; that is Linux's per-argument limit (Task 2).
+- A record over the limits is refused when sealing, not at exit 126 (Task 2).
 - A script file whose name equals a declared application runs the application; `./NAME` runs the script (Task 3).
 - `--env` with a script, or with no `--`, is refused rather than ignored (Task 4).
 - A declared program that is missing or not executable on the disk exits 126 and nothing else starts (Task 2).

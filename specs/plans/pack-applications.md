@@ -101,11 +101,14 @@ tinymachine machine run --pack python -- main.py
 
 ## Record
 
-`TMRUN01\0`, argument count and environment count (16-bit, big endian), then
-that many NUL-terminated strings: `argv[0]` is
-`/software/PACK/PROGRAM`, then the arguments, then `NAME=VALUE`.
+The image launch record's layout under its own magic, so PID 1 has one parser:
+`TMRUN01\0`, user and group ID (32-bit, zero), argument count and environment
+count (16-bit), all big endian, then NUL-terminated strings: the directory (`/`),
+`argv[0]` as `/software/PACK/PROGRAM`, the arguments, then `NAME=VALUE`. The IDs
+and directory are unused: an application runs as any program does.
 
-One function owns the format; its size limit is the program limit (4 MiB). The
+One function owns the format. Its limits are the parser's, 64 KiB and 256
+arguments and 256 environment values, and sealing refuses more. The
 record takes the program's place, so its digest is what `package seal` reports
 as `program`. `application` and receipts are unchanged.
 
