@@ -9,14 +9,14 @@ A pack's publisher names the programs it offers. A user runs one with arguments,
 in one command, without writing a script:
 
 ```sh
-tinymachine machine run --pack ./python.tinypack --app python -- -c 'print(1)'
+tinymachine machine run --pack ./python.tinypack -- python -c 'print(1)'
 ```
 
 ## Goals
 
 - A software-disk pack declares named applications in its signed manifest.
-- `machine run --app` and `package seal --app` select one, with arguments and
-  accepted environment variables.
+- `machine run` and `package seal` select one by the word after `--`, with
+  arguments and accepted environment variables.
 - The result is an ordinary `.tinymachine`, running offline on HVF and
   Firecracker (x86_64 and arm64).
 - The application gets the same stdin, stdout, stderr, exit status and mailbox
@@ -25,15 +25,15 @@ tinymachine machine run --pack ./python.tinypack --app python -- -c 'print(1)'
 ## Not in this milestone
 
 Choosing at launch from a built file, signed boot requests, pack versions and
-fetching, required packs, services, ports, volumes, a project folder with
-`--app`, more than one application per machine.
+fetching, required packs, services, ports, volumes, a project folder with an
+application, more than one application per machine.
 
 ## Constraints
 
 - The guest never reads a manifest. The host verifies it and tells the guest
   what to run.
 - The boot protocol does not change.
-- A run without `--app` behaves as it does today, including
+- A run that names no application behaves as it does today, including
   `--pack … -- SCRIPT`.
 - No launch gets slower.
 - Credentials never go in environment values. Arguments and environment are
@@ -74,15 +74,24 @@ already published keep verifying. A pack with it is refused by an older
 
 ## Command
 
-- `--app NAME` picks the one pack among those given with `--pack` that declares
-  `NAME`. If two do, it refuses and asks for `PACK/NAME`.
-- With `--app`, everything after `--` is the application's arguments. Arguments
-  to an application that takes none are refused.
-- `--env NAME=VALUE`, repeatable, needs `--app`. An undeclared or repeated name
-  is refused.
-- `--app` with a script, a folder or a built file is refused.
-- `package seal` takes `--app` in place of the program, with the arguments
-  after `--`.
+The first word after `--` chooses what runs:
+
+```sh
+tinymachine machine run --pack ./python.tinypack -- python -c 'print(1)'
+tinymachine machine run --pack python -- main.py
+```
+
+- `--pack` names the packs, by file or installed name. The word after `--` is
+  looked up only among them, never among everything installed.
+- If one of them declares that application, it runs and the rest are its
+  arguments. `PACK:NAME` is needed when two declare the same name. Arguments to
+  an application that takes none are refused.
+- Otherwise the word is a script, as today, and takes no arguments. A script
+  with the same name as a declared application is written `./NAME`.
+- `--env NAME=VALUE`, repeatable, applies only to an application. An undeclared
+  or repeated name is refused.
+- A folder or a built file with an application is refused.
+- `package seal` takes `-- NAME ARGS…` in place of the program file.
 - Trust on first use, `--key`, memory defaults and `--input` work as they do for
   a script.
 
@@ -122,7 +131,7 @@ nothing: it could already run anything in its own machine.
 - Guest parser checks under sanitizers: truncated, extra strings, wrong counts,
   relative `argv[0]`.
 - Manifest and record refusals in unit tests; old packs still verify.
-- A passing and a refusing scenario for `--app`, `--env`, `package seal --app`
+- A passing and a refusing scenario for an application run, `--env`, `package seal -- NAME`
   and `seal-pack --applications`, on HVF, Firecracker x86_64 and arm64.
 - Cold and warm launch of a sealed machine before and after, on real disks.
 - Security review of the guest change before merge.
