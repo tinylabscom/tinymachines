@@ -91,7 +91,7 @@ tinymachine machine run --pack python -- main.py
 - `--env NAME=VALUE`, repeatable, applies only to an application. An undeclared
   or repeated name is refused.
 - A folder or a built file with an application is refused.
-- `package seal` takes `-- NAME ARGS…` in place of the program file.
+- `package seal` takes `-- NAME ARGS…` in place of `--program`.
 - Trust on first use, `--key`, memory defaults and `--input` work as they do for
   a script.
 
