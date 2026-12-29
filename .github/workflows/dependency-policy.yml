@@ -1,0 +1,37 @@
+name: Dependency policy
+
+on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  schedule:
+    - cron: '23 6 * * *' # Daily on the default branch (UTC).
+  # Release-candidate workflows can call this on the candidate's ref.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-deny:
+    name: Cargo dependency policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned cargo-deny
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          read -r _ version sum < <(grep '^cargo-deny/linux-x86_64 ' "$GITHUB_WORKSPACE/tools/pins.txt")
+          archive=cargo-deny-$version-x86_64-unknown-linux-musl.tar.gz
+          curl --fail --silent --show-error --location \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/$archive" \
+            --output "$archive"
+          echo "${sum#sha256:}  $archive" | sha256sum --check
+          tar -xzf "$archive"
+          echo "$RUNNER_TEMP/${archive%.tar.gz}" >> "$GITHUB_PATH"
+      - name: Check the locked workspace dependency graph
+        run: cargo deny --locked --workspace check --show-stats

@@ -1,0 +1,116 @@
+name: Native coverage
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One Mac: a new push replaces its pull request's old run. On main, the current run
+# finishes and only the newest waiting one is kept.
+concurrency:
+  group: native-coverage-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # There is one Mac, so pull requests that change only Markdown do not wait for it.
+  # The tests that read Markdown also run in Workspace checks.
+  changes:
+    name: Find documentation-only changes
+    if: github.event_name == 'pull_request' && vars.TM_NATIVE_COVERAGE == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      docs_only: ${{ steps.files.outputs.docs_only }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL: ${{ github.event.pull_request.number }}
+        run: |
+          # A renamed file counts under both names.
+          files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL/files?per_page=100" \
+            --jq '.[] | .filename, (.previous_filename // empty)')"
+          if [ -n "$files" ] && ! grep -qv '\.md$' <<< "$files"; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  coverage:
+    name: Apple Silicon HVF coverage
+    # Skip forks. This is not a security boundary: a pull request can edit this
+    # file. The repository setting that keeps fork workflows off is (see README).
+    # A skipped job satisfies a required check, so if the job above fails, this runs.
+    needs: changes
+    if: >-
+      !cancelled() && needs.changes.outputs.docs_only != 'true' &&
+      vars.TM_NATIVE_COVERAGE == '1' &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, macOS, ARM64, tinymachines-hvf]
+    # The first run builds three kernels, which takes about 25 minutes.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-llvm-cov and choose the fixture directory
+        shell: bash
+        run: |
+          install_dir="$(mktemp -d "$RUNNER_TEMP/tools.XXXXXX")"
+          archive="$install_dir/cargo-llvm-cov.tar.gz"
+          read -r _ version sum < <(grep '^cargo-llvm-cov/macos-aarch64 ' tools/pins.txt)
+          curl --fail --silent --show-error --location --output "$archive" \
+            "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$version/cargo-llvm-cov-aarch64-apple-darwin.tar.gz"
+          # The version and SHA-256 are in tools/pins.txt.
+          printf '%s  %s\n' "${sum#sha256:}" "$archive" |
+            shasum -a 256 --check
+          tar -xzf "$archive" -C "$install_dir" cargo-llvm-cov
+          echo "$install_dir" >> "$GITHUB_PATH"
+          rustup component add llvm-tools
+          # Kept apart so that main does not sign or boot what pull request code wrote.
+          # Both run as one user, so this stops carry-over, not an attacker.
+          trust=pr
+          [ "$GITHUB_REF" != refs/heads/main ] || trust=main
+          echo "TM_COVERAGE_FIXTURES=${TM_COVERAGE_FIXTURES:-$HOME/tinymachines-fixtures}/$trust" >> "$GITHUB_ENV"
+      - name: Verify native runner and fixture configuration
+        shell: bash
+        run: |
+          test "$(uname -sm)" = "Darwin arm64"
+          # Checkout deletes ignored files, so the fixtures must live elsewhere.
+          case "${TM_COVERAGE_FIXTURES:?Set it to an absolute path outside the checkout}" in
+            "$GITHUB_WORKSPACE"/*) echo "TM_COVERAGE_FIXTURES is inside the checkout" >&2; exit 1 ;;
+            /*) ;;
+            *) echo "TM_COVERAGE_FIXTURES is not an absolute path" >&2; exit 1 ;;
+          esac
+      # Reuses finished stages; renews the 30-day trust and rebuilds what changed.
+      # Checkout empties target/, so pull requests build the seed runner elsewhere to
+      # reuse it. Main builds it afresh.
+      - name: Prepare the coverage fixtures
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A cancelled run can leave these behind. This runner has one job at a time.
+          rm -rf "${TM_COVERAGE_FIXTURES:?}/lock" "${TM_COVERAGE_FIXTURES:?}"/work.??????
+          [ "$GITHUB_EVENT_NAME" != pull_request ] ||
+            export CARGO_TARGET_DIR="$RUNNER_TOOL_CACHE/tinymachines/seed-target"
+          just coverage-fixtures
+      - name: Boot the README example with one command
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Not the runner owner's own keys and trust. The config goes, so that
+          # each run repeats the setup; the keys stay, as they do for a user.
+          export TINYMACHINES_HOME="${TM_COVERAGE_FIXTURES:?}/run"
+          rm -f "$TINYMACHINES_HOME/owner-build.toml"
+          [ "$GITHUB_EVENT_NAME" != pull_request ] ||
+            export CARGO_TARGET_DIR="$RUNNER_TOOL_CACHE/tinymachines/seed-target"
+          test "$(just run < /dev/null)" = hello
+      - run: just coverage-check

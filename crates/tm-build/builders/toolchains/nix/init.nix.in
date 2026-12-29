@@ -1,0 +1,24 @@
+let
+  sources = builtins.path { path = /tmp/template; name = "init-sources"; };
+  shell = builtins.storePath "@shell@";
+  cc = builtins.storePath "@cc@";
+  tools = builtins.storePath "@tools@";
+  cpio = builtins.storePath "@cpio@";
+  zlib = builtins.storePath "@zlib@";
+  zlibDev = builtins.storePath "@zlibDev@";
+in derivation {
+  name = "tinymachines-init";
+  system = "@guestSystem@";
+  src = sources;
+  PATH = "${cc}/bin:${tools}/bin:${cpio}/bin";
+  builder = "${shell}/bin/bash";
+  # The mailbox init, and nothing else, as /init.
+  args = [ "-euo" "pipefail" "-c" ''
+    export LC_ALL=C TZ=UTC
+    @ccName@ -Os -std=c17 -Wall -Wextra -Werror -static -s -Wl,--build-id=none \
+      -isystem ${zlibDev}/include "$src/guest-init.c" ${zlib}/lib/libz.a -o init
+    chmod 0755 init
+    touch -d @1796515677 init
+    echo init | cpio --quiet --reproducible -o -H newc -R 0:0 > "$out"
+  '' ];
+}

@@ -1,0 +1,24 @@
+# Policy for `tinymachine machine run <machine>` without --config. Copy it to
+# ~/.config/tinymachines/installed.toml (or $TINYMACHINES_HOME). The file and
+# its trust snapshots must not be symlinks or writable by group or others.
+
+expected_application = "<SHA-384 of the signed application>"
+expected_boot_bundle = "<digest of the signed base>"
+max_vcpus = 1
+max_memory_mib = 128
+
+[app]
+trust = "app-trust.toml"
+publisher = "fixture"
+minimum_generation = 1
+
+[base]
+trust = "boot-trust.toml"
+publisher = "boot-fixture"
+minimum_generation = 1
+
+# To select Firecracker on Linux, uncomment this table and supply an
+# independently verified executable digest. No executable is taken from PATH.
+# [firecracker]
+# program = "/opt/firecracker/firecracker"
+# sha384 = "<SHA-384 of the Firecracker executable>"

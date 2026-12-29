@@ -1,0 +1,19 @@
+# Policy for `tinymachine machine run <machine> --config run.toml`.
+# Paths are relative to this file.
+
+expected_application = "<SHA-384 of the application that `build` reports>"
+app_trust = "app-trust.toml"
+app_publisher = "fixture"
+app_minimum_generation = 1
+boot_trust = "boot-trust.toml"
+boot_publisher = "boot-fixture"
+boot_minimum_generation = 1
+# Only for an application sealed apart from its base; `build` embeds the base.
+# boot_bundle = "fixture.boot"
+
+max_vcpus = 1
+max_memory_mib = 128
+
+# Where receipts go, and the key that signs them. `tinymachine init` creates both.
+evidence = "../state/evidence"
+evidence_key = "../state/keys/evidence.pkcs8"

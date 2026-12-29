@@ -1,0 +1,383 @@
+//! CLI translation for admitted local execution.
+
+use std::io::{self, IsTerminal as _, Write as _};
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+use tm_client::{
+    Client, ColdRun, LaunchRequest, LocalRun, MailboxOutcome, MailboxReason, OutputSource,
+    TransientMailboxError, WarmStart,
+};
+
+use super::{
+    machine,
+    reply::{read_input, terminal_text},
+};
+use crate::{
+    error::{Error, MailboxRunFailure, ProgramExit, RunFailure, WithFields},
+    local::run_config::with_run_config,
+    output::Output,
+};
+
+#[derive(clap::Args)]
+pub(super) struct Args {
+    /// A project folder (or its `tinymachine.toml`) to build and run, or a
+    /// signed `.tinymachine` file to verify and run.
+    target: Option<PathBuf>,
+    /// For a folder or a script, the builder's `owner-build.toml`; for a file, the run
+    /// configuration. Each replaces the one installed on this machine.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// A pack for a script or a folder: a `.tinypack` file, or an installed
+    /// pack's name. Repeat to set composition order.
+    #[arg(long = "pack", value_name = "FILE or NAME")]
+    packs: Vec<String>,
+    /// A publisher's public key file; its packs are trusted without asking.
+    #[arg(long = "key", value_name = "FILE", requires = "packs")]
+    keys: Vec<PathBuf>,
+    /// After `--`: a `#!` script to seal with the packs and run.
+    #[arg(last = true, value_name = "SCRIPT")]
+    script: Vec<PathBuf>,
+    /// Give the program this file, or `-`, as its standard input. Data piped
+    /// to this command is used without it.
+    #[arg(long)]
+    input: Option<PathBuf>,
+    /// Keep a mailbox machine running in the background and print its name.
+    #[arg(long, short, conflicts_with = "input")]
+    detach: bool,
+    /// With `--detach`, call the machine this instead of a generated name.
+    #[arg(long, requires = "detach")]
+    name: Option<String>,
+    /// Refuse to run unless `tinymachine machine warm` has a VM waiting.
+    #[arg(long, conflicts_with = "detach")]
+    require_warm: bool,
+}
+
+impl Args {
+    pub(super) fn run(self, output: Output) -> Result<(), Error> {
+        if !self.script.is_empty() && self.target.is_some() {
+            return Err("a script after -- names no other target".into());
+        }
+        if self.script.len() > 1 {
+            return Err("name one script after --; it cannot take arguments yet".into());
+        }
+        let script = self.script.first();
+        let target = self.target.unwrap_or_else(|| ".".into());
+        // A `.tinymachine` name always means a signed file: a directory wearing
+        // one must not be built and signed here instead of verified.
+        let folder = match target.extension().and_then(|name| name.to_str()) {
+            Some("tinymachine") => false,
+            Some("toml") => true,
+            _ => target.is_dir(),
+        };
+        let builds = folder || script.is_some();
+        if builds && self.detach {
+            return Err(
+                "--detach takes a built file: run `tinymachine build`, then run that".into(),
+            );
+        }
+        if builds && self.require_warm {
+            return Err(
+                "--require-warm takes a built file: run `tinymachine build`, then keep that warm"
+                    .into(),
+            );
+        }
+        if builds {
+            #[cfg(unix)]
+            {
+                let packs = super::project::Packs {
+                    packs: self.packs,
+                    keys: self.keys,
+                };
+                let input = self.input.as_deref();
+                return match script {
+                    Some(script) => {
+                        super::project::run_script(script, self.config, &packs, input, output)
+                    }
+                    None => super::project::run(&target, self.config, &packs, input, output),
+                };
+            }
+            #[cfg(not(unix))]
+            return Err("managed builds require Apple Silicon macOS".into());
+        }
+        if !self.packs.is_empty() {
+            return Err(if target.extension() == Some("tinymachine".as_ref()) {
+                "a .tinymachine already holds its packs; build it again: \
+                 tinymachine machine run --pack … -- <script>"
+            } else {
+                "--pack takes a project folder, or a script named after --: \
+                 tinymachine machine run --pack … -- <script>"
+            }
+            .into());
+        }
+        if self.detach {
+            return machine::start(
+                machine::Launch {
+                    application: target,
+                    config: self.config,
+                    name: self.name,
+                },
+                output,
+            );
+        }
+        #[cfg(target_os = "linux")]
+        tm_client::use_fast_cores();
+        let run = |request: LaunchRequest<'_>, owner: LocalRun<'_>| {
+            let input = match self.input.as_deref() {
+                Some(path) => read_input(path)?,
+                None => piped_input()?,
+            };
+            let ahead = owner.ahead.boot(&owner.policy.backend, &owner.warm);
+            launch(
+                &request,
+                &LocalRun { ahead, ..owner },
+                &input,
+                output,
+                false,
+            )
+        };
+        let mut warm = warm_start(&target);
+        if self.require_warm {
+            warm = warm.require();
+        }
+        with_launch_config(&target, self.config.as_deref(), warm, run)
+    }
+}
+
+/// The VM waiting for this machine, if any. Any other launch boots one.
+fn warm_start(machine: &Path) -> WarmStart {
+    #[cfg(unix)]
+    if let Some(socket) = crate::local::warm_name(machine).and_then(|name| name.read_link().ok()) {
+        return WarmStart::claim(&socket);
+    }
+    let _ = machine;
+    WarmStart::default()
+}
+
+#[test]
+fn a_waiting_vm_does_not_replace_the_callers_configuration() {
+    // A regular file used as a parent cannot name a readable configuration.
+    let missing = std::env::current_exe().unwrap().join("operator.toml");
+    for warm in [WarmStart::default(), WarmStart::default().require()] {
+        let error = with_launch_config(
+            Path::new("test.tinymachine"),
+            Some(&missing),
+            warm,
+            |_, _| -> Result<(), Error> { panic!("launched without the caller's configuration") },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "run configuration unavailable");
+    }
+}
+
+/// How a run got its VM.
+fn source(run: &ColdRun) -> &'static str {
+    match run.plan.machine().snapshot {
+        Some(_) => "warm",
+        None => "cold",
+    }
+}
+
+/// Run with `warm` and the launch trust: `--config` when given, else the installed profile.
+pub(super) fn with_launch_config<T>(
+    application: &Path,
+    config: Option<&Path>,
+    warm: WarmStart,
+    run: impl FnOnce(LaunchRequest<'_>, LocalRun<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    if let Some(config) = config {
+        return with_run_config(application, config, |request, owner| {
+            run(request, LocalRun { warm, ..owner })
+        });
+    }
+    #[cfg(unix)]
+    return crate::local::installed::with_installed_config(application, warm, run);
+    #[cfg(not(unix))]
+    Err("installed launch requires a supported native VM backend".into())
+}
+
+/// What was piped or redirected to this command; from a terminal, nothing.
+pub(super) fn piped_input() -> Result<Vec<u8>, Error> {
+    if io::stdin().is_terminal() {
+        return Ok(Vec::new());
+    }
+    read_input(Path::new("-"))
+}
+
+/// Run the machine's program on `input`. Folders and files both end here, so
+/// there is one way to run a machine.
+///
+/// The program's stdout and stderr become this command's, and so does its exit
+/// status. Everything TinyMachines says goes to stderr.
+pub(super) fn launch(
+    request: &LaunchRequest<'_>,
+    owner: &LocalRun<'_>,
+    input: &[u8],
+    output: Output,
+    signer_enrolled: bool,
+) -> Result<(), Error> {
+    let evidence = owner.evidence_root;
+    let load = || crate::local::launch_signer(evidence, owner.evidence_key);
+    // Only a new key is worth another thread: loading one there slows a warm launch.
+    let kept = crate::local::has_sender_key().then(load).transpose()?;
+    // Why no key could be made to sign the input with, if none could.
+    let mut unsigned = None;
+    let signer = || {
+        kept.map_or_else(load, Ok).map_err(|error| {
+            let error = error.to_string();
+            unsigned = Some(error.clone());
+            io::Error::other(error)
+        })
+    };
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    // Why delivery ended the run, if it did.
+    let mut cut = None;
+    let mut deliver = |source, text: &str| {
+        let held = stdout.len() + stderr.len();
+        let delivered = match (output, source) {
+            (Output::Json, OutputSource::Stdout) => hold(&mut stdout, held, text),
+            (Output::Json, OutputSource::Stderr) => hold(&mut stderr, held, text),
+            (Output::Text, OutputSource::Stdout) => write_output(io::stdout().lock(), text),
+            (Output::Text, OutputSource::Stderr) => write_output(io::stderr().lock(), text),
+        };
+        delivered.inspect_err(|error| cut = Some(error.to_string()))
+    };
+    let result = match Client::local().run(request, owner, signer, input, &mut deliver) {
+        Ok(result) => result,
+        Err(TransientMailboxError::Launch(error)) => {
+            let failure = Box::new(RunFailure::new(error, evidence).after(unsigned.or(cut)));
+            return Err(with_delivered(failure, &stdout, &stderr, None));
+        }
+        Err(TransientMailboxError::Setup(error)) => return Err(Box::new(error)),
+        // As a shell reports a writer whose reader left, such as `| head`.
+        Err(TransientMailboxError::Exchange { source, .. })
+            if source.kind() == io::ErrorKind::BrokenPipe =>
+        {
+            return Err(Box::new(ProgramExit(141)));
+        }
+        Err(TransientMailboxError::Exchange { source, stopped }) => {
+            let failure = Box::new(MailboxRunFailure::new(
+                source.to_string(),
+                stopped.attempt_id,
+                evidence,
+            ));
+            return Err(with_delivered(failure, &stdout, &stderr, None));
+        }
+    };
+    let invocation = &result.invocation;
+    let exit_status = invocation.exit_status();
+    let (Some(status), Some(true)) = (exit_status, invocation.output_complete()) else {
+        let reason = if exit_status.is_some() {
+            "output withheld, only text can be released".to_owned()
+        } else if invocation.outcome() == MailboxOutcome::Refused(MailboxReason::InvalidProtocol) {
+            "refused: a machine that declares a typed reply is called, with \
+             `machine run --detach` and then `machine call`"
+                .to_owned()
+        } else {
+            format!("{:?}", invocation.outcome())
+        };
+        let failure = Box::new(MailboxRunFailure::new(
+            format!("mailbox invocation {}: {reason}", invocation.attempt_id()),
+            result.stopped.attempt_id,
+            evidence,
+        ));
+        return Err(with_delivered(failure, &stdout, &stderr, exit_status));
+    };
+    let receipt = evidence
+        .join(&result.stopped.attempt_id)
+        .join("audit/execution.receipt");
+    match output {
+        Output::Text => writeln!(
+            io::stderr(),
+            "source: {}\nVM stopped; execution receipt: {}",
+            source(&result.stopped),
+            receipt.display()
+        )?,
+        Output::Json => {
+            let mut report = json!({
+                "status": "confirmed_stop", "attempt_id": result.stopped.attempt_id,
+                "source": source(&result.stopped), "invocation_id": invocation.attempt_id(),
+                "stdout": stdout, "stderr": stderr, "exit_status": status,
+                "output_complete": true, "execution_receipt": receipt.display().to_string(),
+            });
+            if signer_enrolled {
+                report["signer_enrolled"] = true.into();
+            }
+            Output::write_json(&report)?;
+        }
+    }
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(Box::new(ProgramExit::from_status(status)))
+    }
+}
+
+/// Text mode has streamed its output by the time a run fails; `--json` holds it,
+/// so the failure report carries it, marked as not known to be whole.
+fn with_delivered(error: Error, stdout: &str, stderr: &str, exit_status: Option<i32>) -> Error {
+    if stdout.is_empty() && stderr.is_empty() && exit_status.is_none() {
+        return error;
+    }
+    let mut fields = json!({"stdout": stdout, "stderr": stderr, "output_complete": false});
+    if let Some(status) = exit_status {
+        fields["exit_status"] = status.into();
+    }
+    WithFields::wrap(error, fields)
+}
+
+/// The most stdout and stderr together that the one `--json` report holds.
+/// Runs without `--json` stream, and have no limit.
+const JSON_OUTPUT_LIMIT: usize = 64 << 20;
+
+/// Keep `text` for the report, or end the run: a cut report would look whole.
+fn hold(stream: &mut String, held: usize, text: &str) -> io::Result<()> {
+    if held + text.len() > JSON_OUTPUT_LIMIT {
+        return Err(io::Error::other(
+            "output passed 64 MiB, the most --json holds; machine run without --json to stream it",
+        ));
+    }
+    stream.push_str(text);
+    Ok(())
+}
+
+/// Control characters are escaped for a terminal, and only for one: data that
+/// is redirected or piped is passed through.
+fn write_output<W: io::Write + io::IsTerminal>(mut stream: W, text: &str) -> io::Result<()> {
+    if stream.is_terminal() {
+        stream.write_all(terminal_text(text).as_bytes())?;
+    } else {
+        stream.write_all(text.as_bytes())?;
+    }
+    stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_json_run_still_reports_what_was_delivered() {
+        let failed = || -> Error { "teardown failed".into() };
+        let error = with_delivered(failed(), "out", "", Some(3));
+        let with = error.downcast_ref::<WithFields>().unwrap();
+        assert_eq!(with.to_string(), "teardown failed");
+        assert_eq!(
+            with.fields,
+            json!({"stdout": "out", "stderr": "", "exit_status": 3, "output_complete": false})
+        );
+        // Nothing delivered adds nothing to the report.
+        assert!(!with_delivered(failed(), "", "", None).is::<WithFields>());
+        // A program's own exit status is not a failure to report.
+        let exited = with_delivered(Box::new(ProgramExit(3)), "out", "", Some(3));
+        assert!(exited.is::<ProgramExit>());
+    }
+
+    #[test]
+    fn a_json_report_holds_its_limit_and_not_a_byte_more() {
+        let mut stream = String::new();
+        assert!(hold(&mut stream, JSON_OUTPUT_LIMIT - 1, "a").is_ok());
+        assert!(hold(&mut stream, JSON_OUTPUT_LIMIT - 1, "ab").is_err());
+        assert_eq!(stream, "a");
+    }
+}

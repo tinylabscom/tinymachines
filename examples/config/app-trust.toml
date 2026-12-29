@@ -1,0 +1,14 @@
+# A development trust snapshot: whose signature the host accepts, and until when.
+# Get it from whoever you trust, never from the machine being run.
+
+version = 1
+suite = "tm-dev-mldsa87-sha384-v1"
+# Raise this whenever the key or a revocation changes.
+generation = 1
+# Unix seconds.
+valid_from = 0
+valid_until = 0
+publisher = "fixture"
+public_key = "<raw ML-DSA-87 public key, 5184 hex digits>"
+revoked_keys = []
+revoked_manifests = []

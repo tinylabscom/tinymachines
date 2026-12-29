@@ -1,0 +1,119 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+# There are only two Linux runners, so a new push replaces its pull request's old
+# run. On main, the current run finishes and only the newest waiting one is kept.
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Workspace checks
+    # Fork and Dependabot pull requests bring code nobody here wrote, so they go to
+    # GitHub's runners. If ours are down, set the variable TM_LINUX_RUNNER to
+    # "ubuntu-24.04", quotes included, to use GitHub's for everything.
+    runs-on: >-
+      ${{ fromJSON((github.event_name == 'pull_request' &&
+      (github.event.pull_request.head.repo.full_name != github.repository ||
+      github.event.pull_request.user.login == 'dependabot[bot]')) && '"ubuntu-24.04"' ||
+      vars.TM_LINUX_RUNNER || '["self-hosted", "Linux", "X64"]') }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/self-hosted-linux
+      - name: Install just
+        run: |
+          read -r _ version sum < <(grep '^just/linux-x86_64 ' tools/pins.txt)
+          install_dir="$(mktemp -d "$RUNNER_TEMP/just.XXXXXX")"
+          cd "$install_dir"
+          archive=just-$version-x86_64-unknown-linux-musl.tar.gz
+          curl --fail --silent --show-error --location --output "$archive" \
+            "https://github.com/casey/just/releases/download/$version/$archive"
+          printf '%s  %s\n' "${sum#sha256:}" "$archive" |
+            sha256sum --check
+          tar -xzf "$archive" just
+          echo "$install_dir" >> "$GITHUB_PATH"
+      # Checkout empties target/, so build elsewhere to reuse unchanged crates.
+      # Pull requests only: main must not reuse output that their code could write.
+      - name: Keep build output between pull request runs
+        if: runner.environment == 'self-hosted' && github.event_name == 'pull_request'
+        run: |
+          build="$RUNNER_TOOL_CACHE/tinymachines/target"
+          mkdir -p "$build"
+          if [ "$(du -sm "$build" | cut -f1)" -gt 15000 ]; then rm -rf "$build"; fi
+          echo "CARGO_TARGET_DIR=$build" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+      - run: just check
+      - name: Test optional features
+        run: cargo test --workspace --locked --all-features
+
+  image-sandbox:
+    name: Image sandbox
+    # Needs root, which our own machines do not give to jobs, so this uses a hosted
+    # machine that is thrown away afterwards.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends busybox-static zlib1g-dev
+      - run: cargo test --locked --test boot_bundle --no-run
+      - name: Run a program inside an image's root
+        run: |
+          # libtest passes when a filter matches nothing, so require the test's own line.
+          set -o pipefail
+          sudo --preserve-env=HOME env "PATH=$PATH" \
+            cargo test --locked --test boot_bundle -- --ignored guest_runs_a_program_inside_an_image_root |
+            tee /dev/stderr | grep '^test guest_runs_a_program_inside_an_image_root \.\.\. ok$'
+      - run: sudo python3 tools/boot-bundle/test-mailbox-relay.py
+
+  coverage:
+    name: Linux coverage
+    runs-on: >-
+      ${{ fromJSON((github.event_name == 'pull_request' &&
+      (github.event.pull_request.head.repo.full_name != github.repository ||
+      github.event.pull_request.user.login == 'dependabot[bot]')) && '"ubuntu-24.04"' ||
+      vars.TM_LINUX_RUNNER || '["self-hosted", "Linux", "X64"]') }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/self-hosted-linux
+      - name: Install just and cargo-llvm-cov
+        run: |
+          read -r _ just_v just_sum < <(grep '^just/linux-x86_64 ' tools/pins.txt)
+          read -r _ cov_v cov_sum < <(grep '^cargo-llvm-cov/linux-x86_64 ' tools/pins.txt)
+          install_dir="$(mktemp -d "$RUNNER_TEMP/tools.XXXXXX")"
+          cd "$install_dir"
+          fetch() {
+            curl --fail --silent --show-error --location --output "$2" "https://github.com/$1/$2"
+            printf '%s  %s\n' "$3" "$2" | sha256sum --check
+            tar -xzf "$2" "$4"
+          }
+          # Versions and SHA-256s are in tools/pins.txt.
+          fetch "casey/just/releases/download/$just_v" "just-$just_v-x86_64-unknown-linux-musl.tar.gz" \
+            "${just_sum#sha256:}" just
+          fetch "taiki-e/cargo-llvm-cov/releases/download/v$cov_v" cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz \
+            "${cov_sum#sha256:}" cargo-llvm-cov
+          echo "$install_dir" >> "$GITHUB_PATH"
+      - run: rustup component add llvm-tools
+      # Our machines allow user namespaces, so there the sandbox tests may not
+      # skip. Without them the region floor fails with no word why.
+      - run: |
+          [ "$RUNNER_ENVIRONMENT" != self-hosted ] || export TM_REQUIRE_NAMESPACES=1
+          just coverage-check
+        env:
+          TM_LINUX_COVERAGE: ${{ runner.environment == 'self-hosted' && 'builtin' || 'landlock' }}

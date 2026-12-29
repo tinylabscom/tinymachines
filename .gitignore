@@ -1,0 +1,12 @@
+/target/
+.delta/
+/specs/scratch.md
+/.demo/
+/.fixtures/
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+specs/research.md
+
+/specs/cli-ux-research.md
+.serena/

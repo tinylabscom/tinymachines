@@ -1,0 +1,19 @@
+[package]
+name = "tm-telemetry"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+otlp = ["dep:aws-lc-rs", "dep:rustls", "dep:serde_json", "dep:webpki-roots"]
+
+[dependencies]
+aws-lc-rs = { workspace = true, optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
+serde_json = { version = "1", optional = true }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
+webpki-roots = { version = "1", default-features = false, optional = true }
+
+[lints]
+workspace = true

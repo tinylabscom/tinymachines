@@ -1,0 +1,5 @@
+[permissions]
+deny_egress = ["denied.example:443"]
+
+[resources]
+memory_mib = 512

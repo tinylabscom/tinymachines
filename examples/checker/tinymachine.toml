@@ -1,0 +1,7 @@
+entrypoint = '/bin/app'
+
+[source]
+project = '.'
+
+[resources]
+memory_mib = 128

@@ -1,0 +1,73 @@
+name: Self-hosted Linux tools
+description: >-
+  On a self-hosted Linux runner, keep Rust, Go and crate downloads in the
+  runner's tool cache, apart from anything its owner installed. The machine must
+  provide a C and C++ compiler, CMake, curl and git, and must not run jobs as root.
+
+runs:
+  using: composite
+  steps:
+    - if: runner.environment == 'self-hosted'
+      shell: bash
+      run: |
+        # Root ignores file permissions, which the tests check, and pull request
+        # code must not have it.
+        if [ "$(id -u)" = 0 ]; then
+          echo "::error::$RUNNER_NAME runs jobs as root. Reinstall its service with: ./svc.sh install USER"
+          exit 1
+        fi
+        # Versions and SHA-256s, from rustup and go.dev, are in tools/pins.txt.
+        case "$RUNNER_ARCH" in
+          X64)
+            rust_arch=x86_64 go_arch=amd64
+            ;;
+          ARM64)
+            rust_arch=aarch64 go_arch=arm64
+            ;;
+          *) echo "::error::No pinned tools for $RUNNER_ARCH"; exit 1 ;;
+        esac
+        read -r _ rustup_version rustup_sha < <(grep "^rustup/linux-$rust_arch " tools/pins.txt)
+        read -r _ go_version go_sha < <(grep "^go/linux-$go_arch " tools/pins.txt)
+        rustup_sha=${rustup_sha#sha256:} go_sha=${go_sha#sha256:}
+        # Pull requests keep their downloads apart from main's. This stops accidental
+        # carry-over only: both run as the same user.
+        trust=pr
+        [ "$GITHUB_REF" != refs/heads/main ] || trust=main
+        tools="$RUNNER_TOOL_CACHE/tinymachines/$trust"
+        export CARGO_HOME="$tools/cargo"
+        export RUSTUP_HOME="$tools/rustup"
+        if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+          init="$(mktemp -d "$RUNNER_TEMP/rustup.XXXXXX")/rustup-init"
+          curl --fail --silent --show-error --location --output "$init" \
+            "https://static.rust-lang.org/rustup/archive/$rustup_version/$rust_arch-unknown-linux-gnu/rustup-init"
+          printf '%s  %s\n' "$rustup_sha" "$init" |
+            sha256sum --check
+          chmod +x "$init"
+          "$init" -y --no-modify-path --default-toolchain none
+        fi
+        # aws-lc-fips-sys needs Go to build.
+        go="$tools/go$go_version"
+        if [ ! -x "$go/bin/go" ]; then
+          unpack="$(mktemp -d "$RUNNER_TEMP/go.XXXXXX")"
+          curl --fail --silent --show-error --location --output "$unpack/go.tar.gz" \
+            "https://go.dev/dl/go$go_version.linux-$go_arch.tar.gz"
+          printf '%s  %s\n' "$go_sha" "$unpack/go.tar.gz" |
+            sha256sum --check
+          tar -xzf "$unpack/go.tar.gz" -C "$unpack"
+          mv "$unpack/go" "$go"
+        fi
+        echo "$go/bin" >> "$GITHUB_PATH"
+        # Tests sync many small files, which takes minutes on a slow disk, so keep
+        # them in memory. The path is short because socket paths have a limit.
+        if [ "$RUNNER_ARCH" = X64 ] && [ -w /dev/shm ]; then
+          rm -rf /dev/shm/tm-ci
+          mkdir -m 700 /dev/shm/tm-ci
+          echo "TMPDIR=/dev/shm/tm-ci" >> "$GITHUB_ENV"
+        fi
+        {
+          echo "CARGO_HOME=$CARGO_HOME"
+          echo "RUSTUP_HOME=$RUSTUP_HOME"
+        } >> "$GITHUB_ENV"
+        echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+        # With no name, this installs what rust-toolchain.toml pins.
+        "$CARGO_HOME/bin/rustup" toolchain install

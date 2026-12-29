@@ -1,0 +1,69 @@
+@vm
+Feature: A machine whose signed pack fixes the types of its calls
+
+Scenario: text goes in and comes back, and nothing else crosses
+  Given a built machine with a typed contract
+  And a file "input" containing "hi"
+  And a file "binary" that is not text
+  And a file "wrong" containing "bad"
+  When I run "--json machine run owner/app.tinymachine --detach"
+  Then it succeeds
+  When I save "run_id" as "id"
+  And I run "--json machine call ${id} --input input"
+  Then it succeeds
+  And the output contains "hello"
+  When I run "--json machine call ${id} --input binary"
+  Then it is refused
+  And the field "outcome.kind" is "refused"
+  And the field "outcome.reason" is "invalid_protocol"
+  When I save "attempt_id" as "refused"
+  And I run "--json machine inspect ${refused}"
+  Then it succeeds
+  And the field "diagnosis.guest_may_have_run" is "false"
+  When I run "--json machine call ${id} --input wrong"
+  Then it is refused
+  And the field "outcome.kind" is "failed"
+  And the field "outcome.reason" is "result_withheld"
+  When I run "--json machine call ${id} --input input"
+  Then it succeeds
+  And the output contains "hello"
+  When I run "machine stop ${id}"
+  Then it succeeds
+  When I run "machine wait ${id}"
+  Then it succeeds
+
+@linux
+Scenario: a script runs with the interpreter its signed pack brought
+  Given a file "script" containing "#!/software/typed/show"
+  And a machine that runs the script "script"
+  When I run "machine run owner/app.tinymachine"
+  Then it succeeds
+  And the standard output is the same as "script"
+
+@linux
+Scenario: a script runs with a pack file in one command, on the interpreter it brought
+  Given a file "script" containing "#!/software/typed/show"
+  And a machine that runs the script "script"
+  And the pack is not yet named in that config
+  When I run "machine run --config owner/owner-build.toml --pack owner/typed.tinypack --key owner/pack-signer/state/keys/app.public -- script"
+  Then it succeeds
+  And the standard output is the same as "script"
+
+Scenario: a program reads the software disk its signed pack brought
+  Given a built machine with a software disk
+  And a file "input" containing "hi"
+  When I run "--json machine run owner/app.tinymachine --detach"
+  Then it succeeds
+  When I save "run_id" as "id"
+  And I run "--json machine call ${id} --input input"
+  Then it succeeds
+  And the output contains "hello"
+  When I run "machine stop ${id}"
+  Then it succeeds
+  And a file "script" containing "#!/bin/sh"
+  When I run "package seal --program script --config owner/owner-build.toml --pack typed --memory-mib 128 small.tinymachine"
+  Then it is refused
+  And the output contains "runs with 512 MiB"
+  When I run "package seal --program hello/app.c --config owner/owner-build.toml bare.tinymachine"
+  Then it is refused
+  And the output contains "selected workload base is unavailable"

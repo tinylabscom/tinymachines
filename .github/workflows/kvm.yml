@@ -1,0 +1,60 @@
+name: KVM
+
+# The command scenarios, and guests in both sandboxes, on Linux with Firecracker.
+# A required check. Label a runner tinymachines-kvm only once it has KVM access,
+# unprivileged user namespaces, Landlock, Python 3.9 or newer, the packages in
+# tools/boot-bundle/README.md and passes these, launch budget included.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push replaces its pull request's old run. On main, the current run
+# finishes and only the newest waiting one is kept.
+concurrency:
+  group: kvm-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scenarios:
+    name: Linux KVM scenarios
+    # Fork and Dependabot pull requests bring code nobody here wrote, and only our
+    # own machines have what this needs, so they do not run it.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]')
+    runs-on: [self-hosted, Linux, X64, tinymachines-kvm]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/self-hosted-linux
+      - name: Install just and choose the build and fixture directories
+        run: |
+          read -r _ version sum < <(grep '^just/linux-x86_64 ' tools/pins.txt)
+          install_dir="$(mktemp -d "$RUNNER_TEMP/just.XXXXXX")"
+          archive=just-$version-x86_64-unknown-linux-musl.tar.gz
+          curl --fail --silent --show-error --location --output "$install_dir/$archive" \
+            "https://github.com/casey/just/releases/download/$version/$archive"
+          (cd "$install_dir" && printf '%s  %s\n' "${sum#sha256:}" "$archive" | sha256sum --check)
+          tar -xzf "$install_dir/$archive" -C "$install_dir" just
+          echo "$install_dir" >> "$GITHUB_PATH"
+          # Pull requests keep their downloads and build output apart from main's.
+          trust=pr
+          [ "$GITHUB_REF" != refs/heads/main ] || trust=main
+          echo "TM_COVERAGE_FIXTURES=$RUNNER_TOOL_CACHE/tinymachines/$trust/kvm-fixtures" >> "$GITHUB_ENV"
+          # Checkout empties target/, so build elsewhere. Main builds afresh.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            echo "CARGO_TARGET_DIR=$RUNNER_TOOL_CACHE/tinymachines/target" >> "$GITHUB_ENV"
+          fi
+      - run: just bdd
+      - name: Boot the README example with one command
+        run: test "$(just run < /dev/null)" = hello
+      - run: just sandbox-vms

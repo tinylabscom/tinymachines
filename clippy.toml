@@ -1,0 +1,7 @@
+disallowed-methods = [
+    { path = "clap::Command::new", reason = "Define CLI commands with clap derive under src/commands/" },
+    { path = "clap::Arg::new", reason = "Define CLI arguments with clap derive under src/commands/" },
+    { path = "clap::ArgGroup::new", reason = "Define CLI argument groups with clap derive under src/commands/" },
+    { path = "tm_vmm::BootImage::check", reason = "Each caller decides which bytes may boot; allow it only where the digest was verified, and say where" },
+    { path = "libc::sysconf", reason = "Ask tm-vmm's host_page_size for the host page size" },
+]

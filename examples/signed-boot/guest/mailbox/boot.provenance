@@ -1,0 +1,24 @@
+source=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.121.tar.xz
+source_sha256=7b2d2012e6ec4014dd5c4762100e110bc48ee03852ca687afde8a21e85d62608
+source_signer=647F28654894E3BD457199BE38DBBDC86092693E
+source_date_epoch=1796515677
+cc=15.2.0
+GNU ld (GNU Binutils) 2.45.1
+Copyright (C) 2025 Free Software Foundation, Inc.
+This program is free software; you may redistribute it under the terms of
+the GNU General Public License version 3 or (at your option) a later version.
+This program has absolutely no warranty.
+image_bytes=4710408
+1e0d5d967b1b22e13b83b5b5bd6671d2e32cf2512a0e20cd1e93709c91889582  Image
+136327249b5d7f00e73fb84086c2f58ef97005c3ef27d3d6d6ab1603889ee163  kernel.config
+6b83bb48fc41d42e140d6d6fb60d3c32260b1c8cae52f0e3c8fb4c0963bdf547  source-signature.txt
+guest_transport=firecracker-host-connect-v1
+guest_libc=aarch64-alpine-linux-musl 15.2.0
+guest_mode=mailbox
+guest_zlib=1.4
+eba67eb9329bc9029d07cce614b7bae5870b1f2a718ae130dfd7cb6c6d83a9d3  guest-init.c
+e7c962d5aa7f5493a467fdffc01f3c5e0f6d2df735e60d4cd2b82a54b48b1cda  mailbox-fixture-app.c
+0a03aa96649fb95fb3726fc87d8ef4e9acd74476490d9caeb648640ae1053fae  mailbox-app.h
+440f7947dffc2a6f60bc4ff8f70c34bbea0cf5d1dbf64cb534bcc76eebb62a93  firecracker-init.c
+1d9ed0a809330371ffa301656f8d85d92f7e4682d1702150dba498c323c93426  initramfs.cpio
+d84a0095788454f4f7e5a5d8c15e8293f53cdd59672a156c67b770a6325fee52  fixture-app

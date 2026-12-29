@@ -1,0 +1,49 @@
+/dts-v1/;
+/ {
+    compatible = "tinymachines,hvf-linux-probe";
+    #address-cells = <2>;
+    #size-cells = <2>;
+    interrupt-parent = <&gic>;
+
+    chosen {
+        bootargs = "quiet panic=0 rdinit=/init";
+        linux,initrd-start = <0 0x40800000>;
+        linux,initrd-end = <0 @INITRD_END@>;
+    };
+
+    memory@40000000 {
+        device_type = "memory";
+        reg = <0 0x40000000 0 0x08000000>;
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu@0 {
+            device_type = "cpu";
+            compatible = "arm,arm-v8";
+            reg = <0>;
+            enable-method = "psci";
+        };
+    };
+
+    psci {
+        compatible = "arm,psci-1.0", "arm,psci-0.2";
+        method = "hvc";
+    };
+
+    gic: interrupt-controller@8000000 {
+        compatible = "arm,gic-v3";
+        #interrupt-cells = <3>;
+        #address-cells = <0>;
+        interrupt-controller;
+        reg = <0 0x08000000 0 0x10000>, <0 0x080a0000 0 0x20000>;
+    };
+
+    timer {
+        compatible = "arm,armv8-timer";
+        interrupts = <1 13 8>, <1 14 8>, <1 11 8>, <1 10 8>;
+    };
+
+    @VIRTIO_BOOT_NODE@
+};

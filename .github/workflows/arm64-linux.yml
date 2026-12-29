@@ -1,0 +1,48 @@
+name: ARM64 Linux
+
+# Pull requests use GitHub's ARM64 runners, one each, so they do not queue. Main
+# uses our one Raspberry Pi. Not a required check: the Pi may be offline, and the job
+# then waits for it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer commit replaces the older run.
+concurrency:
+  group: arm64-linux-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ARM64 Linux tests
+    # Fork and Dependabot pull requests bring code nobody here wrote.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]')
+    # To send pull requests to our own machine too, set the variable TM_ARM64_RUNNER
+    # to ["self-hosted", "Linux", "ARM64"].
+    runs-on: >-
+      ${{ fromJSON(github.event_name == 'pull_request' &&
+      (vars.TM_ARM64_RUNNER || '"ubuntu-24.04-arm"') ||
+      '["self-hosted", "Linux", "ARM64"]') }}
+    timeout-minutes: 60
+    env:
+      # Full debug information makes linking the test programs slow. Backtraces keep
+      # their line numbers.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/self-hosted-linux
+      - run: cargo test --workspace --locked
+      # Pull requests run this on GitHub's machines. Raspberry Pi OS builds its kernel
+      # without Landlock, so our own machine cannot run it.
+      - name: Run the Landlock fixture
+        if: runner.environment == 'github-hosted'
+        run: sh tools/firecracker/linux-fixtures.sh landlock

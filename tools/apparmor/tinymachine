@@ -1,0 +1,24 @@
+# Lets TinyMachines create user namespaces for its own sandbox on a host that
+# restricts them, such as Ubuntu 24.04 or later. Launches stay unprivileged.
+#
+# For `sandbox = "namespaces"`; see specs/plans/namespace-sandbox.md.
+#
+# WARNING: any local user can run this program with code of their own injected
+# into it, and that code gets the same permission. Ubuntu already allows that
+# through its own profiles unless kernel.apparmor_restrict_unprivileged_unconfined
+# is 1. On a host where you have set it, do not install this.
+#
+# The profile trusts whatever sits at this path, so the binary and every
+# directory above it must be writable by root only.
+#
+#   sudo install -m 0644 tools/apparmor/tinymachine /etc/apparmor.d/tinymachine
+#   sudo apparmor_parser -r /etc/apparmor.d/tinymachine
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile tinymachine /usr/local/bin/tinymachine flags=(unconfined) {
+  userns,
+
+  include if exists <local/tinymachine>
+}

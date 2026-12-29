@@ -1,0 +1,5 @@
+# Seed the crypto library from the system's random source.
+# Its default also times the CPU for entropy, which costs every process about
+# 30 ms at its first random number. The FIPS module ignores this.
+[env]
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"

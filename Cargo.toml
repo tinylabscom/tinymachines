@@ -1,0 +1,65 @@
+[workspace]
+members = ["crates/tm-audit", "crates/tm-build", "crates/tm-client", "crates/tm-contract", "crates/tm-keys", "crates/tm-package", "crates/tm-runtime", "crates/tm-telemetry", "crates/tm-vmm"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "aws-lc-sys"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "deny"
+disallowed_methods = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[package]
+name = "tinymachine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# The FIPS-validated crypto module, on Linux only. Each launch then starts slower.
+fips = ["tm-client/fips"]
+otlp = ["tm-telemetry/otlp"]
+
+[dependencies]
+aws-lc-rs.workspace = true
+tm-client = { path = "crates/tm-client" }
+tm-telemetry = { path = "crates/tm-telemetry" }
+
+clap = { version = "4.6", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# Writes the BDD software disk in-process, so no host tool is needed.
+mkext4 = "=0.0.4"
+tm-audit = { path = "crates/tm-audit" }
+tm-contract = { path = "crates/tm-contract" }
+tm-keys = { path = "crates/tm-keys" }
+tm-package = { path = "crates/tm-package" }
+tm-runtime = { path = "crates/tm-runtime" }
+tm-vmm = { path = "crates/tm-vmm" }
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "operations"
+harness = false
+
+[[bench]]
+name = "launch"
+harness = false

@@ -1,0 +1,10 @@
+SUMMARY = "TinyMachines bounded arm64 BitBake toolchain fixture"
+LICENSE = "CLOSED"
+PN = "tm-entrypoint"
+PV = "1.0"
+
+do_compile() {
+    @compiler@ -x c -Os -static -Wl,--build-id=none /work/input.c -o /work/fixture-app
+}
+do_compile[dirs] = "${B}"
+addtask compile before do_build

@@ -1,0 +1,52 @@
+name: Kernel source
+
+# The committed guest kernel is GPL-2.0, so each one needs a release with its source.
+on:
+  push:
+    branches: [main]
+    paths:
+      - examples/signed-boot/guest/mailbox/Image
+      - .github/workflows/kernel-source.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kernel-source
+
+jobs:
+  release:
+    name: Release kernel source
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Release the source of the committed kernel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          guest=examples/signed-boot/guest/mailbox
+          (cd "$guest" && grep -E '^[0-9a-f]{64}  (Image|kernel\.config)$' boot.provenance | tee /dev/stderr |
+            sha256sum --strict -c - && [[ $(grep -cE '  (Image|kernel\.config)$' boot.provenance) == 2 ]])
+          tag=kernel-source-$(sha256sum "$guest/Image" | cut -c1-12)
+          if gh release view "$tag" >/dev/null 2>&1; then exit 0; fi
+
+          url=$(sed -n 's/^source=//p' "$guest/boot.provenance")
+          out=$(mktemp -d)
+          curl -fsSL --retry 3 -o "$out/${url##*/}" "$url"
+          curl -fsSL --retry 3 -o "$out/$(basename "$url" .xz).sign" "${url%.xz}.sign"
+          echo "$(sed -n 's/^source_sha256=//p' "$guest/boot.provenance")  $out/${url##*/}" | sha256sum --strict -c -
+          # The build script and pin as they were when this image was committed.
+          built=$(git log -1 --format=%H -- "$guest/Image")
+          git show "$built:tools/boot-bundle/build-kernel.sh" > "$out/build-kernel.sh"
+          git show "$built:tools/pins.txt" | grep '^linux ' > "$out/pins.txt"
+          cp "$guest/kernel.config" "$guest/boot.provenance" "$out/"
+          gh release create "$tag" --latest=false --target "$GITHUB_SHA" \
+            --title "Source for the demo guest kernel ($tag)" \
+            --notes "Corresponding source for $guest/Image, licensed GPL-2.0 with the Linux syscall note, not Apache 2.0. boot.provenance records the compiler and the hashes of the image and kernel.config." \
+            "$out"/*

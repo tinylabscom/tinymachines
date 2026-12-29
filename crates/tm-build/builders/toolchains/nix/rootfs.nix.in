@@ -1,0 +1,21 @@
+let
+  template = builtins.path { path = /tmp/template; name = "template"; };
+  shell = builtins.storePath "@shell@";
+  tools = builtins.storePath "@tools@";
+  find = builtins.storePath "@find@";
+  cpio = builtins.storePath "@cpio@";
+in derivation {
+  name = "tinymachines-rootfs-contribution";
+  system = "@guestSystem@";
+  src = template;
+  PATH = "${tools}/bin:${find}/bin:${cpio}/bin";
+  builder = "${shell}/bin/bash";
+  args = [ "-euo" "pipefail" "-c" ''
+    export LC_ALL=C TZ=UTC
+    umask 022
+    mkdir -p opt/tinymachine
+    cp -- "$src"/* opt/tinymachine/
+    find opt -exec touch -h -d @1796515677 {} +
+    find opt -print | sort | cpio --quiet --reproducible -o -H newc -R 0:0 > "$out"
+  '' ];
+}

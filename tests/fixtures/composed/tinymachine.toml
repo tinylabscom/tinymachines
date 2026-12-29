@@ -1,0 +1,7 @@
+include = ["layers/build.toml"]
+entrypoint = "/bin/worker"
+packages = ["jq", { git = "2.56.1" }]
+build_files = ["custom.nix"]
+
+[resources]
+cpus = 6

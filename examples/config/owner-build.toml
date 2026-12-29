@@ -1,0 +1,33 @@
+# How `build` and `run <folder>` make a machine. Paths are relative to this file.
+# This is the mailbox setup; see README.md beside it.
+
+
+workload_base = "mailbox.boot"
+workload_base_pin = "<digest `base seal-fixture` prints, 96 hex digits>"
+# Used by `build`. `run <folder>` signs with your own developer key instead.
+app_signing_key = "app.der"
+# Needed to build bases and to compose packs.
+boot_signing_key = "boot.der"
+# Lets `run <folder>` make model turns with the key in this private (0600) file.
+# `build` does not open it, and it never enters the machine.
+# model_credential = "model.key"
+
+[workload_base_trust]
+snapshot = "boot-trust.toml"
+publisher = "boot-fixture"
+minimum_generation = 1
+
+# Only `build` needs this; `package seal` takes a program you compiled.
+[builder]
+manifest = "builder.toml"
+manifest_pin = "<SHA-384 of builder.toml, 96 hex digits>"
+signature = "builder.sig"
+kernel = "Image"
+payload = "builder-probe.cpio"
+base = "builder-rootfs.ext4"
+lock = "nix-inputs.lock"
+
+[builder.trust]
+snapshot = "builder-trust.toml"
+publisher = "builder-fixture"
+minimum_generation = 1

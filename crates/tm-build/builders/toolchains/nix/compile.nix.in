@@ -1,0 +1,13 @@
+let
+  source = builtins.path { path = /tmp/input.c; name = "source.c"; };
+  shell = builtins.storePath "@shell@";
+  cc = builtins.storePath "@cc@";
+  tools = builtins.storePath "@tools@";
+in derivation {
+  name = "tinymachines-entrypoint";
+  system = "@guestSystem@";
+  src = source;
+  PATH = "${cc}/bin:${tools}/bin";
+  builder = "${shell}/bin/bash";
+  args = [ "-eu" "-c" "exec @ccName@ -x c -Os -static -Wl,--build-id=none $src -o $out" ];
+}

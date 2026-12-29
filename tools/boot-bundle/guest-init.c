@@ -1,0 +1,1187 @@
+/* TinyMachines development PID 1. No shell. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <linux/audit.h>
+#include <linux/capability.h>
+#include <linux/filter.h>
+#include <linux/if_alg.h>
+#include <linux/random.h>
+#include <linux/seccomp.h>
+#include <net/if.h>
+#include <sched.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/reboot.h>
+#include <sys/sendfile.h>
+#include <sys/syscall.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <linux/vm_sockets.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <poll.h>
+#include <signal.h>
+#include <zlib.h>
+#include "mailbox-app.h"
+
+enum { host_port = 4050, max_app_bytes = 4 * 1024 * 1024, hash_bytes = 48 };
+static const unsigned char boot_magic[] = "TMBOOT02";
+static const unsigned char ready[] = "TMREADY2";
+
+/* A host that restored this guest from a snapshot sends this before the app. */
+static const unsigned char seed_magic[] = "TMSEED01";
+static const unsigned char seeded[] = "TMSEEDED";
+
+static int read_exact(int fd, unsigned char *dst, size_t remaining)
+{
+    while (remaining != 0) {
+        ssize_t count = read(fd, dst, remaining);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            return -1;
+        dst += count;
+        remaining -= (size_t)count;
+    }
+    return 0;
+}
+
+static int send_exact(int fd, const unsigned char *src, size_t remaining, int flags)
+{
+    while (remaining != 0) {
+        ssize_t count = send(fd, src, remaining, flags | MSG_NOSIGNAL);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            return -1;
+        src += count;
+        remaining -= (size_t)count;
+    }
+    return 0;
+}
+
+static int write_exact(int fd, const unsigned char *src, size_t remaining)
+{
+    while (remaining != 0) {
+        ssize_t count = write(fd, src, remaining);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            return -1;
+        src += count;
+        remaining -= (size_t)count;
+    }
+    return 0;
+}
+
+static int host_channel(void)
+{
+    const struct sockaddr_vm address = {
+        .svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = host_port,
+    };
+    int fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    if (connect(fd, (const struct sockaddr *)&address, sizeof(address)) == 0)
+        return fd;
+    close(fd);
+    return -1;
+}
+
+static int sha384_operation(void)
+{
+    const struct sockaddr_alg address = {
+        .salg_family = AF_ALG, .salg_type = "hash", .salg_name = "sha384",
+    };
+    int fd = socket(AF_ALG, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    int operation = -1;
+    if (bind(fd, (const struct sockaddr *)&address, sizeof(address)) == 0)
+        operation = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
+    close(fd);
+    return operation;
+}
+
+/* Every guest restored from one snapshot starts with the same random state and
+ * clock. Replace both with the host's before anything can use them, then say so.
+ * The host sends no app until it hears that. */
+static int reseed(int channel)
+{
+    const char *path = "/tm-random";
+    unsigned char now[8];
+    struct {
+        int entropy_count;
+        int buf_size;
+        unsigned char buf[48];
+    } seed = { .entropy_count = 256, .buf_size = sizeof(seed.buf) };
+    if (read_exact(channel, seed.buf, sizeof(seed.buf)) != 0 ||
+        read_exact(channel, now, sizeof(now)) != 0 ||
+        mknod(path, S_IFCHR | 0600, makedev(1, 8)) != 0)
+        return -1;
+    int random = open(path, O_RDWR | O_CLOEXEC);
+    int result = random >= 0 && unlink(path) == 0 && ioctl(random, RNDADDENTROPY, &seed) == 0 &&
+                 ioctl(random, RNDRESEEDCRNG) == 0 ? 0 : -1;
+    explicit_bzero(&seed, sizeof(seed));
+    if (random >= 0)
+        close(random);
+    uint64_t nanos = 0;
+    for (size_t i = 0; i < sizeof(now); ++i)
+        nanos = nanos << 8 | now[i];
+    const struct timespec time = {
+        .tv_sec = (time_t)(nanos / 1000000000), .tv_nsec = (long)(nanos % 1000000000),
+    };
+    if (result != 0 || clock_settime(CLOCK_REALTIME, &time) != 0)
+        return -1;
+    return send_exact(channel, seeded, sizeof(seeded) - 1, 0);
+}
+
+/* Where a `#!` program is also kept. Linux cannot run a script from the
+ * close-on-exec memory file, and interpreters need a path they can resolve. */
+#ifndef SCRIPT_PATH
+#define SCRIPT_PATH "/app"
+#endif
+
+/* Copy a verified script to a file its own user can read but never change. */
+static int keep_script(int app, size_t size)
+{
+    char magic[2];
+    if (pread(app, magic, 2, 0) != 2 || memcmp(magic, "#!", 2) != 0)
+        return 0;
+    int file = open(SCRIPT_PATH, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0555);
+    if (file < 0)
+        return -1;
+    off_t at = 0;
+    while ((size_t)at < size && sendfile(file, app, &at, size - (size_t)at) > 0)
+        ;
+    int result = (size_t)at == size && fchmod(file, 0555) == 0 ? 0 : -1;
+    return close(file) == 0 ? result : -1;
+}
+
+static int receive_app(int channel)
+{
+    unsigned char header[8 + 4 + hash_bytes];
+    if (read_exact(channel, header, 8) != 0)
+        return -1;
+    if (memcmp(header, seed_magic, 8) == 0 &&
+        (reseed(channel) != 0 || read_exact(channel, header, 8) != 0))
+        return -1;
+    if (memcmp(header, boot_magic, 8) != 0 ||
+        read_exact(channel, header + 8, sizeof(header) - 8) != 0)
+        return -1;
+    uint32_t size = ((uint32_t)header[8] << 24) | ((uint32_t)header[9] << 16) |
+                    ((uint32_t)header[10] << 8) | header[11];
+    if (size == 0 || size > max_app_bytes)
+        return -1;
+
+    int app = memfd_create("app", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (app < 0)
+        return -1;
+    int hash = sha384_operation();
+    if (hash < 0)
+        goto error;
+    /* Receive into the file's own memory, and hash what has arrived from there. */
+    unsigned char *bytes = MAP_FAILED;
+    if (ftruncate(app, size) == 0)
+        bytes = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, app, 0);
+    if (bytes == MAP_FAILED)
+        goto hash_error;
+    for (size_t done = 0; done != size;) {
+        ssize_t count = read(channel, bytes + done, size - done);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0 || send_exact(hash, bytes + done, (size_t)count, MSG_MORE) != 0)
+            goto hash_error;
+        done += (size_t)count;
+    }
+    /* The file cannot be sealed while it is mapped for writing. */
+    if (munmap(bytes, size) != 0)
+        goto hash_error;
+    unsigned char digest[hash_bytes];
+    ssize_t hashed;
+    do {
+        hashed = read(hash, digest, sizeof(digest));
+    } while (hashed < 0 && errno == EINTR);
+    if (hashed != (ssize_t)sizeof(digest) || memcmp(digest, header + 12, sizeof(digest)) != 0 ||
+        fcntl(app, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) != 0)
+        goto hash_error;
+    close(hash);
+    hash = -1;
+    if (keep_script(app, size) != 0)
+        goto error;
+    return app;
+
+hash_error:
+    close(hash);
+error:
+    close(app);
+    return -1;
+}
+
+static int drop_guest_privileges(void)
+{
+    return setgroups(0, NULL) == 0 && setresgid(65534, 65534, 65534) == 0 &&
+           setresuid(65534, 65534, 65534) == 0 &&
+           prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 ? 0 : -1;
+}
+
+/* The guest has no `env` program and no PATH, so for `#!/usr/bin/env NAME` run
+ * NAME from the first pack that has it, in the signed order. */
+#ifndef SOFTWARE_ROOT
+#define SOFTWARE_ROOT "/software"
+#endif
+
+static void exec_env_script(char *const env[])
+{
+    static const char prefix[] = "#!/usr/bin/env ";
+    char line[256] = { 0 };
+    int fd = open(SCRIPT_PATH, O_RDONLY | O_CLOEXEC);
+    ssize_t count = fd < 0 ? -1 : read(fd, line, sizeof(line) - 1);
+    if (fd >= 0)
+        close(fd);
+    const char *packs = getenv("TM_SOFTWARE");
+    if (count < 0 || packs == NULL || strncmp(line, prefix, sizeof(prefix) - 1) != 0)
+        return;
+    char *name = line + sizeof(prefix) - 1;
+    char *end = strchr(name, '\n');
+    if (end == NULL)
+        return;
+    *end = '\0';
+    /* One plain command name: no options and no path. */
+    if (*name == '\0' || strpbrk(name, " \t\r/") != NULL)
+        return;
+    while (*packs != '\0') {
+        size_t length = strcspn(packs, ",");
+        static const char *const places[] = { "usr/bin", "bin" };
+        for (int i = 0; i < 2; i++) {
+            char path[512];
+            int size = snprintf(path, sizeof(path), SOFTWARE_ROOT "/%.*s/%s/%s",
+                                (int)length, packs, places[i], name);
+            if (size < 0 || (size_t)size >= sizeof(path))
+                return;
+            char *const args[] = { path, SCRIPT_PATH, NULL };
+            execve(path, args, env);
+        }
+        packs += length + (packs[length] == ',');
+    }
+}
+
+#ifndef GUEST_AUDIT_ARCH
+#ifdef __x86_64__
+#define GUEST_AUDIT_ARCH AUDIT_ARCH_X86_64
+#elif defined(__aarch64__)
+#define GUEST_AUDIT_ARCH AUDIT_ARCH_AARCH64
+#else
+#error "no syscall table for this architecture"
+#endif
+#endif
+
+/* The app gets no new vsock: only PID 1 and the relay talk to the host. An
+ * inherited descriptor is not revoked, so the app is given none. io_uring can
+ * create sockets without the socket call, so it is refused outright. */
+static int deny_vsock(void)
+{
+#define LOAD(field) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, field))
+#define RETURN(value) BPF_STMT(BPF_RET | BPF_K, value)
+#define IF(test, value, yes, no) BPF_JUMP(BPF_JMP | test | BPF_K, value, yes, no)
+    struct sock_filter filter[] = {
+        LOAD(arch),
+        IF(BPF_JEQ, GUEST_AUDIT_ARCH, 1, 0),
+        RETURN(SECCOMP_RET_KILL_PROCESS),
+        LOAD(nr),
+#ifdef __x86_64__
+        /* x32 calls share the audit architecture and have their own numbers. */
+        IF(BPF_JGE, __X32_SYSCALL_BIT, 0, 1),
+        RETURN(SECCOMP_RET_ERRNO | ENOSYS),
+#endif
+        IF(BPF_JEQ, SYS_io_uring_setup, 0, 1),
+        RETURN(SECCOMP_RET_ERRNO | ENOSYS),
+        IF(BPF_JEQ, SYS_socket, 1, 0),
+        IF(BPF_JEQ, SYS_socketpair, 0, 3),
+        LOAD(args[0]), /* the family is an int: the low word, on both CPUs */
+        IF(BPF_JEQ, AF_VSOCK, 0, 1),
+        RETURN(SECCOMP_RET_ERRNO | EAFNOSUPPORT),
+        RETURN(SECCOMP_RET_ALLOW),
+    };
+#undef IF
+#undef RETURN
+#undef LOAD
+    struct sock_fprog program = { sizeof(filter) / sizeof(filter[0]), filter };
+    return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program, 0, 0);
+}
+
+/* What to run inside an image's filesystem, as the host describes it: all integers
+ * big-endian, every string ending in NUL:
+ * "TMIMAGE1" | u32 uid | u32 gid | u16 argc | u16 envc | cwd | argv | env */
+enum { image_max_bytes = 65536, image_max_strings = 256 };
+struct image_launch {
+    uint32_t uid, gid;
+    char *cwd;
+    char *argv[image_max_strings + 1];
+    char *envp[image_max_strings + 1];
+};
+
+/* 0, or -1 if the record breaks the format. Pointers point into `bytes`. */
+static int parse_image_launch(unsigned char *bytes, size_t size, struct image_launch *out)
+{
+    enum { head = 8 + 4 + 4 + 2 + 2 };
+    if (size < head || size > image_max_bytes || memcmp(bytes, "TMIMAGE1", 8) != 0)
+        return -1;
+    uint32_t argc = (uint32_t)bytes[16] << 8 | bytes[17];
+    uint32_t envc = (uint32_t)bytes[18] << 8 | bytes[19];
+    if (argc == 0 || argc > image_max_strings || envc > image_max_strings)
+        return -1;
+    memset(out, 0, sizeof(*out)); /* the lists end in NULL */
+    out->uid = (uint32_t)bytes[8] << 24 | (uint32_t)bytes[9] << 16 |
+               (uint32_t)bytes[10] << 8 | bytes[11];
+    out->gid = (uint32_t)bytes[12] << 24 | (uint32_t)bytes[13] << 16 |
+               (uint32_t)bytes[14] << 8 | bytes[15];
+    /* setresuid and setresgid read -1 as "leave unchanged": it would stay root. */
+    if (out->uid == UINT32_MAX || out->gid == UINT32_MAX)
+        return -1;
+    size_t at = head;
+    for (uint32_t i = 0; i < 1 + argc + envc; i++) {
+        unsigned char *end = memchr(bytes + at, '\0', size - at);
+        if (end == NULL)
+            return -1;
+        char *string = (char *)bytes + at;
+        if (i == 0)
+            out->cwd = string;
+        else if (i <= argc)
+            out->argv[i - 1] = string;
+        else
+            out->envp[i - 1 - argc] = string;
+        at = (size_t)(end - bytes) + 1;
+    }
+    return at == size && out->cwd[0] == '/' ? 0 : -1;
+}
+
+/* The verified disk an image program sees as `/`, and where its root is built. */
+#ifndef IMAGE_ROOT
+#define IMAGE_ROOT SOFTWARE_ROOT "/root"
+#endif
+#ifndef IMAGE_WORK
+#define IMAGE_WORK "/image"
+#endif
+
+static int is_image_launch(int fd)
+{
+    char magic[8];
+    return pread(fd, magic, sizeof(magic), 0) == sizeof(magic) &&
+           memcmp(magic, "TMIMAGE1", sizeof(magic)) == 0;
+}
+
+/* Mount a new filesystem. The image may have the directory already, but not as a
+ * link, which would put the mount somewhere else. */
+static int mount_new(const char *type, const char *at, unsigned long flags, const char *options)
+{
+    struct stat found;
+    return (mkdir(at, 0755) == 0 || errno == EEXIST) && lstat(at, &found) == 0 &&
+           S_ISDIR(found.st_mode) && mount(type, at, type, flags, options) == 0 ? 0 : -1;
+}
+
+/* A root program could otherwise change the kernel for the whole guest. */
+static int make_read_only(const char *path)
+{
+    if (mount(path, path, NULL, MS_BIND, NULL) != 0)
+        return errno == ENOENT ? 0 : -1;
+    return mount(NULL, path, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY |
+                 MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+}
+
+/* Make `/` a writable in-memory layer over the image. Runs in its own namespaces. */
+static int enter_image_root(void)
+{
+    static const struct { const char *path; unsigned int minor; } devices[] = {
+        { "dev/null", 3 }, { "dev/zero", 5 }, { "dev/full", 7 },
+        { "dev/random", 8 }, { "dev/urandom", 9 },
+    };
+    static const char *const links[][2] = {
+        { "/proc/self/fd", "dev/fd" }, { "/proc/self/fd/0", "dev/stdin" },
+        { "/proc/self/fd/1", "dev/stdout" }, { "/proc/self/fd/2", "dev/stderr" },
+    };
+    static const char *const fixed[] = {
+        "proc/sys", "proc/sysrq-trigger", "proc/bus", "proc/fs", "proc/irq",
+    };
+    umask(0);
+    if (mount_new("tmpfs", IMAGE_WORK, MS_NOSUID | MS_NODEV, NULL) != 0 ||
+        mkdir(IMAGE_WORK "/upper", 0755) != 0 || mkdir(IMAGE_WORK "/work", 0755) != 0 ||
+        mount_new("overlay", IMAGE_WORK "/root", MS_NOSUID | MS_NODEV, "lowerdir=" IMAGE_ROOT
+                  ",upperdir=" IMAGE_WORK "/upper,workdir=" IMAGE_WORK "/work") != 0 ||
+        chdir(IMAGE_WORK "/root") != 0 ||
+        mount_new("proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0 ||
+        mount_new("tmpfs", "dev", MS_NOSUID | MS_NOEXEC, "mode=0755") != 0 ||
+        mount_new("tmpfs", "dev/shm", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0 ||
+        mount_new("tmpfs", "tmp", MS_NOSUID | MS_NODEV, "mode=1777") != 0)
+        return -1;
+    for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
+        if (make_read_only(fixed[i]) != 0)
+            return -1;
+    for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); i++)
+        if (mknod(devices[i].path, S_IFCHR | 0666, makedev(1, devices[i].minor)) != 0)
+            return -1;
+    for (size_t i = 0; i < sizeof(links) / sizeof(links[0]); i++)
+        if (symlink(links[i][0], links[i][1]) != 0)
+            return -1;
+    umask(022);
+    return mount(".", "/", NULL, MS_MOVE, NULL) == 0 && chroot(".") == 0 ? 0 : -1;
+}
+
+/* Give up everything an ordinary container's program does without, then run it. */
+static void exec_image_program(const struct image_launch *launch)
+{
+    const uint32_t kept = 1u << CAP_CHOWN | 1u << CAP_DAC_OVERRIDE | 1u << CAP_FOWNER |
+                          1u << CAP_FSETID | 1u << CAP_KILL | 1u << CAP_SETGID |
+                          1u << CAP_SETUID | 1u << CAP_SETPCAP | 1u << CAP_NET_BIND_SERVICE;
+    const uint32_t held = launch->uid == 0 ? kept : 0;
+    struct __user_cap_header_struct header = { _LINUX_CAPABILITY_VERSION_3, 0 };
+    const struct __user_cap_data_struct data[2] = { { held, held, 0 } };
+    /* The relay's pipes are root's, so another user could not open /dev/stdout. */
+    for (int fd = 0; fd <= 2; fd++) {
+        struct stat file;
+        if (fstat(fd, &file) != 0 ||
+            (S_ISFIFO(file.st_mode) && fchown(fd, launch->uid, launch->gid) != 0))
+            _exit(126);
+    }
+    /* Every capability this kernel knows, including any newer than this code. */
+    for (int cap = 0; prctl(PR_CAPBSET_READ, cap, 0, 0, 0) >= 0; cap++)
+        if ((cap > 31 || (kept >> cap & 1) == 0) && prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) != 0)
+            _exit(126);
+    if (setgroups(0, NULL) != 0 || setresgid(launch->gid, launch->gid, launch->gid) != 0 ||
+        setresuid(launch->uid, launch->uid, launch->uid) != 0 ||
+        syscall(SYS_capset, &header, data) != 0 ||
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || deny_vsock() != 0 ||
+        chdir(launch->cwd) != 0)
+        _exit(126);
+    environ = (char **)launch->envp; /* execvp finds argv[0] on this PATH */
+    execvp(launch->argv[0], launch->argv);
+    _exit(errno == ENOENT ? 127 : 126);
+}
+
+/* PID 1 of the program's namespace. Its exit kills every process the
+ * program left. What outlives a process, such as shared memory and mounts, goes
+ * with the IPC and mount namespaces, whose last process is exec_image's. */
+static void run_image_init(const struct image_launch *launch, int result)
+{
+    /* A session of its own: a signal to the program's process group would
+     * otherwise reach the relay, which no PID namespace prevents. */
+    if (setsid() < 0 || prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 || enter_image_root() != 0)
+        _exit(126);
+    pid_t program = fork();
+    if (program == 0)
+        exec_image_program(launch);
+    int status;
+    pid_t ended;
+    do {
+        ended = wait(&status);
+    } while (ended != program && (ended > 0 || errno == EINTR));
+    _exit(program > 0 && ended == program &&
+          write_exact(result, (const unsigned char *)&status, sizeof(status)) == 0 ? 0 : 126);
+}
+
+/* Run the program with the image as its root and end as it ended. */
+static void exec_image(const struct image_launch *launch)
+{
+    int ends[2], status;
+    /* The namespace init is a copy of the relay, so the program may not read it. */
+    if (syscall(SYS_close_range, 3u, ~0u, 0u) != 0 || prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 ||
+        pipe2(ends, O_CLOEXEC) != 0 || unshare(CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWIPC) != 0 ||
+        mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0)
+        _exit(126);
+    pid_t init = fork();
+    if (init == 0)
+        run_image_init(launch, ends[1]);
+    close(ends[1]);
+    int ended = init > 0 && read_exact(ends[0], (unsigned char *)&status, sizeof(status)) == 0;
+    /* Until every process in the namespace is gone. */
+    while (init > 0 && waitpid(init, NULL, 0) < 0 && errno == EINTR)
+        ;
+    if (!ended)
+        _exit(126);
+    if (WIFEXITED(status))
+        _exit(WEXITSTATUS(status));
+    /* The namespace's init cannot die by a signal it sends itself; this can. */
+    signal(WTERMSIG(status), SIG_DFL);
+    raise(WTERMSIG(status));
+    _exit(126);
+}
+
+static void exec_app(int fd)
+{
+    if (is_image_launch(fd)) {
+        static unsigned char record[image_max_bytes + 1];
+        struct image_launch launch;
+        ssize_t size = pread(fd, record, sizeof(record), 0);
+        if (size < 0 || parse_image_launch(record, (size_t)size, &launch) != 0)
+            _exit(126);
+        exec_image(&launch);
+    }
+    char *const args[] = { "app", NULL };
+    char *const env[] = { NULL };
+    if (deny_vsock() != 0)
+        _exit(126); /* never unfiltered */
+    /* Use the syscall directly: the relay does not require /proc or a libc wrapper. */
+    syscall(SYS_execveat, fd, "", args, env, AT_EMPTY_PATH);
+    /* Only a script has this file; anything else that failed still fails. */
+    exec_env_script(env);
+    execve(SCRIPT_PATH, args, env);
+    _exit(126);
+}
+
+static int await_host(int channel, unsigned char expected)
+{
+    unsigned char ack;
+    return send_exact(channel, ready, sizeof(ready) - 1, 0) == 0 &&
+           read_exact(channel, &ack, 1) == 0 && ack == expected ? 0 : -1;
+}
+
+
+/* Wire ABI: crates/tm-contract/src/{frame,mailbox}.rs. */
+enum {
+    delivered = 3, acknowledged = 4, reply = 5, exited = 6,
+    stdout_data = 7, stdout_end = 9,
+    peer_call = 11, peer_cast = 12, peer_reply = 13, peer_status = 14,
+    envelope_header = 41, frame_header = 5, frame_version = 1,
+    max_decoded = 65536, max_frame = 66565, max_output = 4096,
+};
+_Static_assert(max_app_body + envelope_header == max_decoded, "app body bound");
+
+static unsigned char frame[4 + max_frame];
+static unsigned char input[max_decoded + 1];
+static unsigned char output[max_decoded];
+static unsigned char effect_response[max_decoded + 1];
+
+/* Returns 1 for a complete invocation, 0 for clean carrier EOF, -1 on error. */
+static int read_envelope(int channel, unsigned char *message, size_t *length)
+{
+    ssize_t n;
+    do {
+        n = read(channel, frame, 1);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0)
+        return (int)n;
+    if (read_exact(channel, frame + 1, 3) != 0)
+        return -1;
+    uint32_t size = load_be32(frame);
+    if (size <= frame_header || size > max_frame ||
+        read_exact(channel, frame, frame_header) != 0 || frame[0] != frame_version)
+        return -1;
+    uint32_t decoded = load_be32(frame + 1);
+    if (decoded < envelope_header || decoded > max_decoded ||
+        read_exact(channel, frame + frame_header, size - frame_header) != 0)
+        return -1;
+
+    z_stream stream = {
+        .next_in = frame + frame_header, .avail_in = size - frame_header,
+        .next_out = message, .avail_out = decoded + 1,
+    };
+    if (inflateInit(&stream) != Z_OK)
+        return -1;
+    int valid = inflate(&stream, Z_FINISH) == Z_STREAM_END &&
+                stream.avail_in == 0 && stream.total_out == decoded;
+    inflateEnd(&stream);
+    if (!valid || memcmp(message + 17, "\0\0\0\0\0\0\0\0", 8) == 0)
+        return -1;
+    *length = decoded;
+    return 1;
+}
+
+static int read_submission(int channel, size_t *length)
+{
+    int result = read_envelope(channel, input, length);
+    if (result <= 0)
+        return result;
+    if (input[0] != app_call && input[0] != app_cast && input[0] != app_run)
+        return -1;
+    memcpy(output + 1, input + 1, envelope_header - 1);
+    return 1;
+}
+
+/* Body is prepared in output after the retained correlation header. */
+static int report(int channel, unsigned char tag, size_t body_length)
+{
+    size_t length = envelope_header + body_length;
+    uLongf compressed = max_frame - frame_header;
+    output[0] = tag;
+    if (compress2(frame + 4 + frame_header, &compressed, output, length,
+                  Z_BEST_SPEED) != Z_OK)
+        return -1;
+    store_be32(frame, frame_header + (uint32_t)compressed);
+    frame[4] = frame_version;
+    store_be32(frame + 5, (uint32_t)length);
+    return send_exact(channel, frame, 4 + frame_header + compressed, 0);
+}
+
+static int app_writes_pipe(size_t fd)
+{
+    return fd != 0 && fd != app_peer_response_fd;
+}
+
+static void app_with_pipes(int app, int pipes[6][2])
+{
+    /* Make copies before remapping, even if the kernel didn't open a console. */
+    int executable = fcntl(app, F_DUPFD_CLOEXEC, app_peer_response_fd + 1);
+    int fds[6];
+    for (int i = 0; i < 6; i++)
+        fds[i] = fcntl(pipes[i][app_writes_pipe((size_t)i)], F_DUPFD_CLOEXEC,
+                       app_peer_response_fd + 1);
+    for (int i = 0; i < 6; i++)
+        if (fds[i] < 0 || dup2(fds[i], i) < 0)
+            _exit(125);
+    if (executable < 0 || signal(SIGPIPE, SIG_DFL) == SIG_ERR)
+        _exit(125);
+    exec_app(executable);
+}
+
+static void close_poll_fd(struct pollfd *fd)
+{
+    if (fd->fd >= 0)
+        close(fd->fd);
+    fd->fd = -1;
+}
+
+static int read_effect_response(int channel, size_t *payload)
+{
+    size_t count;
+    if (read_envelope(channel, effect_response, &count) != 1 ||
+        memcmp(effect_response + 1, output + 1, envelope_header - 1) != 0)
+        return -1;
+    *payload = count - envelope_header;
+    return effect_response[0];
+}
+
+static int write_effect_response(int response, size_t payload)
+{
+    unsigned char length_bytes[4];
+    store_be32(length_bytes, (uint32_t)payload);
+    return write_exact(response, effect_response, 1) == 0 &&
+           write_exact(response, length_bytes, sizeof(length_bytes)) == 0 &&
+           write_exact(response, effect_response + envelope_header, payload) == 0 ? 0 : -1;
+}
+
+/* One peer proposal per active invocation; only the relay supplies source identity. */
+static int forward_peer(int channel, int request, int response, unsigned char kind)
+{
+    unsigned char length_bytes[4];
+    unsigned char *body = output + envelope_header;
+    if ((kind != app_call && kind != app_cast) ||
+        read_exact(request, length_bytes, sizeof(length_bytes)) != 0)
+        return -1;
+    uint32_t length = load_be32(length_bytes);
+    if (length < peer_address_bytes || length > peer_address_bytes + max_peer_body ||
+        read_exact(request, body, length) != 0 ||
+        report(channel, kind == app_call ? peer_call : peer_cast, length) != 0)
+        return -1;
+    size_t payload;
+    int tag = read_effect_response(channel, &payload);
+    if ((tag == peer_reply && kind != app_call) ||
+        (tag == peer_status && (payload != 1 || effect_response[envelope_header] > 5 ||
+                                (effect_response[envelope_header] == 0 && kind != app_cast))) ||
+        (tag != peer_reply && tag != peer_status))
+        return -1;
+    return write_effect_response(response, payload);
+}
+
+static int forward_domain(int channel, int request, int response)
+{
+    unsigned char length_bytes[4];
+    unsigned char *body = output + envelope_header;
+    if (read_exact(request, length_bytes, sizeof(length_bytes)) != 0)
+        return -1;
+    uint32_t length = load_be32(length_bytes);
+    /* Route (1), schema length (2), then opaque schema and body. */
+    if (length <= 3 || length > 3 + max_domain_data || read_exact(request, body, length) != 0)
+        return -1;
+    unsigned int schema = ((unsigned int)body[1] << 8) | body[2];
+    if (schema == 0 || schema > max_domain_schema || schema > length - 3 ||
+        report(channel, app_domain_event, length) != 0)
+        return -1;
+    size_t payload;
+    if (read_effect_response(channel, &payload) != app_domain_result ||
+        payload != 1 || effect_response[envelope_header] > 2)
+        return -1;
+    return write_effect_response(response, payload);
+}
+
+static int forward_task_ref(int channel, int response)
+{
+    size_t payload;
+    if (report(channel, app_task_ref_request, 0) != 0 ||
+        read_effect_response(channel, &payload) != app_task_ref || payload != task_ref_len)
+        return -1;
+    return write_effect_response(response, payload);
+}
+
+/* One model turn per invocation: forward the app's request, then relay the
+   host's ordered response pieces until its end status. */
+static int forward_model(int channel, int request, int response)
+{
+    unsigned char length_bytes[4];
+    unsigned char *body = output + envelope_header;
+    if (read_exact(request, length_bytes, sizeof(length_bytes)) != 0)
+        return -1;
+    uint32_t length = load_be32(length_bytes);
+    if (length == 0 || length > max_app_body || read_exact(request, body, length) != 0 ||
+        report(channel, app_model_request, length) != 0)
+        return -1;
+    for (;;) {
+        size_t payload;
+        int tag = read_effect_response(channel, &payload);
+        if (tag == app_model_data ? payload == 0 || payload > max_output
+                                  : tag != app_model_end || payload != 1 ||
+                                    effect_response[envelope_header] > 2)
+            return -1;
+        if (write_effect_response(response, payload) != 0)
+            return -1;
+        if (tag == app_model_end)
+            return 0;
+    }
+}
+
+/* Relay one invocation. Poll all pipes so input and live output cannot deadlock. */
+static int relay(int channel, struct pollfd fds[6], int response, size_t length)
+{
+    uint64_t sequences[2] = { 0, 0 };
+    unsigned char result[4 + max_app_body];
+    size_t result_len = 0;
+    int ack = 0, bad_reply = 0, proposed = 0, queried = 0, domain_events = 0, modelled = 0;
+    unsigned char *body = output + envelope_header;
+    size_t sent = envelope_header - 1;
+
+    /* The app sees submission kind, body, and EOF, not the correlation header.
+     * A plain program sees the body alone, and may use its effect pipes at once. */
+    if (input[0] == app_run) {
+        sent = envelope_header;
+        ack = 1;
+        fds[5].events = POLLIN;
+        if (sent == length)
+            close_poll_fd(&fds[0]);
+    } else {
+        input[sent] = input[0];
+    }
+    while (fds[0].fd >= 0 || fds[1].fd >= 0 || fds[2].fd >= 0 || fds[3].fd >= 0) {
+        int active = poll(fds, 6, -1);
+        if (active < 0 && errno == EINTR)
+            continue;
+        if (active < 0 || fds[4].revents)
+            return -1;
+        for (int i = 0; i < 4; i++) {
+            if (!fds[i].revents)
+                continue;
+            if (i == 0) {
+                size_t count = length - sent;
+                /* Linux POLLOUT guarantees room for a PIPE_BUF-sized write. */
+                ssize_t n = write(fds[i].fd, input + sent,
+                                  count < max_output ? count : max_output);
+                if (n < 0 && errno == EINTR)
+                    continue;
+                if (n < 0 && errno != EPIPE)
+                    return -1;
+                if (n < 0 || (sent += (size_t)n) == length)
+                    close_poll_fd(&fds[i]);
+                continue;
+            }
+            ssize_t n = read(fds[i].fd, body + 8, max_output);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n < 0)
+                return -1;
+            if (n == 0) {
+                close_poll_fd(&fds[i]);
+                if (i != app_reply_fd && report(channel, stdout_end + i - 1, 0) != 0)
+                    return -1;
+                continue;
+            }
+            if (i == app_reply_fd) {
+                const unsigned char *bytes = body + 8;
+                if (bad_reply)
+                    continue;
+                if (!ack) {
+                    if (*bytes++ != app_ack) {
+                        bad_reply = 1;
+                        continue;
+                    }
+                    ack = 1;
+                    fds[5].events = POLLIN;
+                    n--;
+                    if (report(channel, acknowledged, 0) != 0)
+                        return -1;
+                }
+                if (input[0] == app_cast)
+                    continue;
+                if ((size_t)n > sizeof(result) - result_len)
+                    bad_reply = 1;
+                else {
+                    memcpy(result + result_len, bytes, (size_t)n);
+                    result_len += (size_t)n;
+                }
+                continue;
+            }
+            uint64_t sequence = sequences[i - 1]++;
+            if (sequences[i - 1] == 0)
+                return -1;
+            store_be32(body, (uint32_t)(sequence >> 32));
+            store_be32(body + 4, (uint32_t)sequence);
+            if (report(channel, stdout_data + i - 1, (size_t)n + 8) != 0)
+                return -1;
+        }
+        if (fds[5].revents && (ack || fds[3].fd < 0)) {
+            unsigned char kind;
+            ssize_t got = read(fds[5].fd, &kind, 1);
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got == 0) {
+                close_poll_fd(&fds[5]);
+            } else if (got < 0 || !ack) {
+                return -1;
+            } else if (kind == app_task_ref_request) {
+                if (queried || forward_task_ref(channel, response) != 0)
+                    return -1;
+                queried = 1;
+            } else if (kind == app_model_request) {
+                if (modelled || forward_model(channel, fds[5].fd, response) != 0)
+                    return -1;
+                modelled = 1;
+            } else if (kind == app_domain_event) {
+                if (domain_events >= max_domain_events ||
+                    forward_domain(channel, fds[5].fd, response) != 0)
+                    return -1;
+                domain_events++;
+            } else {
+                if (proposed || forward_peer(channel, fds[5].fd, response, kind) != 0)
+                    return -1;
+                proposed = 1;
+            }
+        }
+    }
+    if (input[0] == app_call && !bad_reply && result_len >= 4 &&
+        load_be32(result) == result_len - 4) {
+        memcpy(body, result + 4, result_len - 4);
+        return report(channel, reply, result_len - 4);
+    }
+    return 0;
+}
+
+static int run_submission(int channel, int app, size_t length)
+{
+    struct pollfd fds[6] = {
+        { -1, POLLOUT, 0 }, { -1, POLLIN, 0 }, { -1, POLLIN, 0 }, { -1, POLLIN, 0 },
+        { channel, POLLRDHUP, 0 },
+        { -1, 0, 0 },
+    };
+    int pipes[6][2];
+    size_t opened = 0;
+    while (opened < 6 && pipe2(pipes[opened], O_CLOEXEC) == 0)
+        opened++;
+    /* A plain program's fd 3 has no reader, from before it starts, so one
+     * written for calls fails rather than quietly losing its reply. */
+    if (opened == 6 && input[0] == app_run) {
+        close(pipes[app_reply_fd][0]);
+        pipes[app_reply_fd][0] = -1;
+    }
+    pid_t child = opened == 6 ? fork() : -1;
+    if (child == 0)
+        app_with_pipes(app, pipes);
+    for (size_t i = 0; i < opened; i++) {
+        int writes = app_writes_pipe(i);
+        close(pipes[i][writes]);
+        if (i < 4)
+            fds[i].fd = pipes[i][!writes];
+    }
+    if (opened > app_peer_request_fd)
+        fds[5].fd = pipes[app_peer_request_fd][0];
+    int result = child < 0 ? -1 : relay(channel, fds, pipes[app_peer_response_fd][1], length);
+    for (size_t i = 0; i < 4; i++)
+        close_poll_fd(&fds[i]);
+    close_poll_fd(&fds[5]);
+    if (opened > app_peer_response_fd)
+        close(pipes[app_peer_response_fd][1]);
+    if (child < 0)
+        return -1;
+    if (result < 0)
+        kill(child, SIGKILL);
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (result < 0 || waited != child || (!WIFEXITED(status) && !WIFSIGNALED(status)))
+        return -1;
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+    store_be32(output + envelope_header, (uint32_t)code);
+    return report(channel, exited, 4);
+}
+
+static int run_mailbox(int channel, int app)
+{
+    /* An image program's sandbox needs root to build. The program itself is in
+       other namespaces and gives up its privileges there, so the relay keeps its own. */
+    int image = is_image_launch(app);
+    /* The app inherits these credentials. It must not be able to inspect the
+       same-UID relay or reopen its host socket via /proc or ptrace. */
+    /* Running PID 1 never reopens /init. Keep its TinyMachines implementation
+       and protocol strings away from the application. The relay test harness
+       has no /init; a real guest must fail closed on other errors. */
+    if ((chmod("/init", 0000) != 0 && errno != ENOENT) ||
+        (!image && drop_guest_privileges() != 0) || prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
+        return -1;
+    uid_t uid, euid, suid;
+    gid_t gid, egid, sgid;
+    /* Read back kernel state before readiness, in the relay itself. */
+    if ((!image && (getresuid(&uid, &euid, &suid) != 0 ||
+                    getresgid(&gid, &egid, &sgid) != 0 ||
+                    uid != 65534 || euid != 65534 || suid != 65534 ||
+                    gid != 65534 || egid != 65534 || sgid != 65534 ||
+                    getgroups(0, NULL) != 0 ||
+                    prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1)) ||
+        prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0 ||
+        signal(SIGPIPE, SIG_IGN) == SIG_ERR || await_host(channel, 0xad) != 0)
+        return -1;
+    for (;;) {
+        size_t length;
+        int next = read_submission(channel, &length);
+        if (next <= 0)
+            return next;
+        if (image && input[0] != app_run)
+            return -1; /* it has no descriptors to acknowledge or reply on */
+        if (report(channel, delivered, 0) != 0 || run_submission(channel, app, length) != 0)
+            return -1;
+    }
+}
+
+
+static int wait_for_success(pid_t child)
+{
+    if (child < 0)
+        return -1;
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+
+/* A kernel with no console device starts PID 1 with stdin, stdout and stderr
+ * closed. Open /dev/null there so an app has all three and nothing else it
+ * opens lands on those numbers. */
+static int keep_stdio(void)
+{
+    int fd = 0;
+    while (fd <= 2 && fcntl(fd, F_GETFD) >= 0)
+        ++fd;
+    if (fd > 2)
+        return 0;
+    if ((mkdir("/dev", 0755) != 0 && errno != EEXIST) ||
+        (mknod("/dev/null", S_IFCHR | 0666, makedev(1, 3)) != 0 && errno != EEXIST) ||
+        chmod("/dev/null", 0666) != 0)
+        return -1;
+    do {
+        fd = open("/dev/null", O_RDWR);
+    } while (fd >= 0 && fd < 2);
+    if (fd > 2)
+        close(fd);
+    return fd < 0 ? -1 : 0;
+}
+
+/* A model turn's app talks to its software over loopback only: bring up `lo`.
+ * The machine has no network device, so nothing else can be reached. */
+static int loopback_up(void)
+{
+    struct ifreq request = { .ifr_name = "lo" };
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int result = fd < 0 || ioctl(fd, SIOCGIFFLAGS, &request) != 0 ? -1 : 0;
+    if (result == 0) {
+        request.ifr_flags |= IFF_UP;
+        result = ioctl(fd, SIOCSIFFLAGS, &request);
+    }
+    if (fd >= 0)
+        close(fd);
+    return result;
+}
+
+static int mount_processes(void)
+{
+    /* Software resolves paths through /proc/self/fd, so it needs procfs. Keep
+       global CPU, boot, device-tree and interrupt metadata out of that view. */
+    return loopback_up() == 0 && (mkdir("/proc", 0555) == 0 || errno == EEXIST) &&
+           mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                 "hidepid=2,subset=pid") == 0 ? 0 : -1;
+}
+
+/* The host puts `TM_SOFTWARE=a,b` on the kernel command line from the signed
+ * packs and has checked the names: lowercase letters, digits, `-` and `_`.
+ * Each disk is mounted at /software/NAME. A machine without one is unchanged.
+ *
+ * With `TM_VERITY` the host has not checked the blocks: the command line also
+ * had the kernel build, for disk i, a linear device 2i and over it the
+ * dm-verity device 2i+1. Only the latter is ever mounted. */
+static int mount_software(void)
+{
+    const char *names = getenv("TM_SOFTWARE");
+    if (names == NULL)
+        return 0;
+    int verity = getenv("TM_VERITY") != NULL;
+    if ((mkdir("/dev", 0755) != 0 && errno != EEXIST) ||
+        mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, NULL) != 0 ||
+        (mkdir("/tmp", 0700) != 0 && errno != EEXIST) || chmod("/tmp", 01777) != 0 ||
+        mkdir("/software", 0755) != 0)
+        return -1;
+    for (int index = 0; *names != '\0'; index++) {
+        size_t length = strcspn(names, ",");
+        char disk[sizeof("/dev/dm-") + 11], at[sizeof("/software/") + 64];
+        int device = verity ? snprintf(disk, sizeof(disk), "/dev/dm-%d", 2 * index + 1)
+                            : snprintf(disk, sizeof(disk), "/dev/vd%c", 'a' + index);
+        int size = snprintf(at, sizeof(at), "/software/%.*s", (int)length, names);
+        int readonly = 0;
+        int fd = open(disk, O_RDONLY | O_CLOEXEC);
+        if (device < 0 || size < 0 || (size_t)size >= sizeof(at) || mkdir(at, 0755) != 0 ||
+            fd < 0 || ioctl(fd, BLKROGET, &readonly) != 0 || readonly != 1 || close(fd) != 0 ||
+            mount(disk, at, "ext4", MS_RDONLY | MS_NOSUID | MS_NODEV, "noload") != 0 ||
+            unlink(disk) != 0)
+            return -1;
+        if (verity) {
+            char linear[sizeof("/dev/dm-") + 11];
+            int size = snprintf(linear, sizeof(linear), "/dev/dm-%d", 2 * index);
+            if (size < 0 || (size_t)size >= sizeof(linear) || unlink(linear) != 0 ||
+                (unlink("/dev/vda") != 0 && errno != ENOENT))
+                return -1;
+        }
+        names += length + (names[length] == ',');
+    }
+    return mount_processes();
+}
+
+/* One PID 1 for both host transports. A host that connects to the guest
+ * (Firecracker) says so on the kernel command line; otherwise the guest dials
+ * out (HVF). On Firecracker a reset alone cannot distinguish success from a
+ * panic; only PID 1 holds the separate shutdown stream. */
+
+/* Opened last and never answered: once the host can reach it, the others are
+   open and this guest is only waiting. The host may then save it. */
+enum { waiting_port = 4052 };
+
+static int listener(unsigned int port)
+{
+    const struct sockaddr_vm address = {
+        .svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_ANY, .svm_port = port,
+    };
+    int fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd >= 0 && (bind(fd, (const struct sockaddr *)&address, sizeof(address)) != 0 ||
+                    listen(fd, 1) != 0)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Consume the listener, even if the single peer fails authentication. */
+static int accept_host(int fd)
+{
+    struct sockaddr_vm peer = {0};
+    socklen_t length;
+    int stream;
+    do {
+        length = sizeof(peer);
+        stream = accept4(fd, (struct sockaddr *)&peer, &length, SOCK_CLOEXEC);
+    } while (stream < 0 && errno == EINTR);
+    close(fd);
+    if (stream >= 0 && (length != sizeof(peer) || peer.svm_family != AF_VSOCK ||
+                        peer.svm_cid != VMADDR_CID_HOST)) {
+        close(stream);
+        return -1;
+    }
+    return stream;
+}
+
+static int run_relay(int finish, int channel)
+{
+    pid_t relay = fork();
+    if (relay == 0) {
+        close(finish);
+        int app = receive_app(channel);
+        _exit(app >= 0 && run_mailbox(channel, app) == 0 ? 0 : 125);
+    }
+    close(channel);
+    return wait_for_success(relay);
+}
+
+static void confirm_finish(int finish)
+{
+    unsigned char byte = 0xae;
+    if (send_exact(finish, &byte, 1, 0) == 0) {
+        /* Don't reset before the host has consumed the marker and closed. */
+        ssize_t n;
+        do {
+            n = read(finish, &byte, 1);
+        } while (n > 0 || (n < 0 && errno == EINTR));
+    }
+}
+
+static void boot(void)
+{
+    int data = listener(host_port);
+    if (data < 0)
+        return;
+    int control = listener(4051);
+    int waiting = control < 0 ? -1 : listener(waiting_port);
+    int finish = waiting < 0 ? -1 : accept_host(control);
+    close(waiting);
+    if (finish < 0) {
+        close(data);
+        return;
+    }
+    int channel = accept_host(data);
+    if (channel >= 0 && run_relay(finish, channel) == 0)
+        confirm_finish(finish);
+    close(finish);
+}
+
+int main(void)
+{
+    /* The kernel hands PID 1 unknown NAME=value boot arguments as environment. */
+    if (getenv("TM_HOST_CONNECTS") != NULL) {
+        if (keep_stdio() == 0 && mount_software() == 0)
+            boot();
+        reboot(RB_AUTOBOOT);
+        return 125;
+    }
+    if (keep_stdio() != 0 || mount_software() != 0) {
+        reboot(RB_AUTOBOOT);
+        return 125;
+    }
+    int channel = host_channel();
+    int app = channel < 0 ? -1 : receive_app(channel);
+    int result = -1;
+    if (app >= 0) {
+        /* PID 1 keeps shutdown authority, not the mailbox descriptors. */
+        pid_t relay_child = fork();
+        if (relay_child == 0)
+            _exit(run_mailbox(channel, app) == 0 ? 0 : 125);
+        close(app);
+        close(channel);
+        channel = -1;
+        result = wait_for_success(relay_child);
+    }
+    if (channel >= 0)
+        close(channel);
+    if (result != 0) {
+        reboot(RB_AUTOBOOT);
+        return 125;
+    }
+    reboot(RB_POWER_OFF);
+    return 126;
+}

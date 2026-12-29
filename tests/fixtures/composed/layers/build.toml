@@ -1,0 +1,13 @@
+include = ["policy/limits.toml"]
+entrypoint = "/bin/base"
+packages = ["git", "curl"]
+build_files = ["base.nix", "../custom.nix"]
+
+[source]
+nix = "../image"
+
+[resources]
+cpus = 3
+
+[permissions]
+egress = ["API.EXAMPLE.:443", "denied.example:443", "limited.example:443"]

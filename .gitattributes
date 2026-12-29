@@ -1,0 +1,3 @@
+/examples/signed-boot/guest/*/Image binary
+/examples/signed-boot/guest/*/initramfs.cpio binary
+/examples/signed-boot/guest/*/fixture-app binary
