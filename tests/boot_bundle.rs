@@ -365,6 +365,107 @@ int main(void)
     assert!(passed.success(), "scripts and binaries both start");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn guest_runs_an_application_record() {
+    use std::{fs, path::Path, process::Command};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let work = std::env::temp_dir().join(format!("tm-record-test-{}", std::process::id()));
+    fs::create_dir(&work).expect("create record test directory");
+    let harness = work.join("record.c");
+    let binary = work.join("record");
+    fs::write(
+        &harness,
+        r##"#define main guest_main
+#include "guest-init.c"
+#undef main
+#include <assert.h>
+#define PROGRAM SOFTWARE_ROOT "/p/sh"
+static unsigned char bytes[8192];
+static size_t record(unsigned argc, unsigned envc, const char *const *strings)
+{
+    memset(bytes, 0, 20); /* the IDs stay zero */
+    memcpy(bytes, "TMRUN01", 8);
+    bytes[16] = argc >> 8;
+    bytes[17] = argc;
+    bytes[18] = envc >> 8;
+    bytes[19] = envc;
+    memcpy(bytes + 20, "/", 2);
+    size_t size = 22;
+    for (; *strings != NULL; strings++) {
+        memcpy(bytes + size, *strings, strlen(*strings) + 1);
+        size += strlen(*strings) + 1;
+    }
+    return size;
+}
+/* Run the bytes the way the guest does, and return the exit status. */
+static int run(size_t size)
+{
+    int app = memfd_create("app", MFD_CLOEXEC);
+    assert(app >= 0 && write(app, bytes, size) == (ssize_t)size);
+    assert(keep_script(app, size) == 0);
+    pid_t child = fork();
+    if (child == 0) {
+        assert(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
+        exec_app(app);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    close(app);
+    return WEXITSTATUS(status);
+}
+int main(void)
+{
+    assert(mkdir(SOFTWARE_ROOT, 0755) == 0);
+    assert(mkdir(SOFTWARE_ROOT "/p", 0755) == 0);
+    assert(symlink("/bin/sh", PROGRAM) == 0);
+    /* Arguments arrive whole, empty ones too. */
+    const char *const count[] = { PROGRAM, "-c", "exit $#", "x", "a b", "", NULL };
+    assert(run(record(6, 0, count)) == 2);
+    /* The environment is exactly what the record holds. */
+    const char *const env[] = { PROGRAM, "-c", "test \"$K\" = v && test -z \"$HOME\"", "K=v", NULL };
+    assert(run(record(3, 1, env)) == 0);
+
+    const char *const exit7[] = { PROGRAM, "-c", "exit 7", NULL };
+    size_t size = record(3, 0, exit7);
+    assert(run(size) == 7);
+    assert(run(19) == 126);       /* truncated header */
+    assert(run(size - 1) == 126); /* no final NUL */
+    bytes[size] = 'x';
+    assert(run(size + 1) == 126); /* extra bytes */
+    bytes[17] = 4;
+    assert(run(size) == 126); /* a string short */
+    assert(run(record(0, 0, exit7 + 3)) == 126);
+    const char *const outside[] = { "/bin/sh", "-c", "exit 7", NULL };
+    assert(run(record(3, 0, outside)) == 126);
+    const char *const absent[] = { SOFTWARE_ROOT "/p/absent", NULL };
+    assert(run(record(1, 0, absent)) == 126);
+    return 0;
+}
+"##,
+    )
+    .expect("write record harness");
+    let compiled = Command::new("cc")
+        .current_dir(root)
+        .args(["-std=c17", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-DSCRIPT_PATH=\"{}\"", work.join("app").display()))
+        .arg(format!(
+            "-DSOFTWARE_ROOT=\"{}\"",
+            work.join("software").display()
+        ))
+        .args(["-I", "tools/boot-bundle"])
+        .arg(&harness)
+        .args(["-lz", "-o"])
+        .arg(&binary)
+        .status()
+        .expect("compile record harness");
+    assert!(compiled.success(), "compile the real guest program launch");
+    let passed = Command::new(&binary).status().expect("run record harness");
+    fs::remove_dir_all(&work).expect("remove record test directory");
+    assert!(passed.success(), "records start the program or nothing");
+}
+
 /// The unprivileged half of the relay script, which builds the init with
 /// AddressSanitizer and UndefinedBehaviorSanitizer. The rest needs root.
 #[cfg(target_os = "linux")]

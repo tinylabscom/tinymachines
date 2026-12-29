@@ -324,7 +324,9 @@ static int deny_vsock(void)
 
 /* What to run inside an image's filesystem, as the host describes it: all integers
  * big-endian, every string ending in NUL:
- * "TMIMAGE1" | u32 uid | u32 gid | u16 argc | u16 envc | cwd | argv | env */
+ * "TMIMAGE1" | u32 uid | u32 gid | u16 argc | u16 envc | cwd | argv | env
+ * A pack's application is the same record under "TMRUN01\0": it runs as any
+ * program does, so its IDs and directory are unused. */
 enum { image_max_bytes = 65536, image_max_strings = 256 };
 struct image_launch {
     uint32_t uid, gid;
@@ -334,10 +336,11 @@ struct image_launch {
 };
 
 /* 0, or -1 if the record breaks the format. Pointers point into `bytes`. */
-static int parse_image_launch(unsigned char *bytes, size_t size, struct image_launch *out)
+static int parse_launch(const char *magic, unsigned char *bytes, size_t size,
+                        struct image_launch *out)
 {
     enum { head = 8 + 4 + 4 + 2 + 2 };
-    if (size < head || size > image_max_bytes || memcmp(bytes, "TMIMAGE1", 8) != 0)
+    if (size < head || size > image_max_bytes || memcmp(bytes, magic, 8) != 0)
         return -1;
     uint32_t argc = (uint32_t)bytes[16] << 8 | bytes[17];
     uint32_t envc = (uint32_t)bytes[18] << 8 | bytes[19];
@@ -366,6 +369,11 @@ static int parse_image_launch(unsigned char *bytes, size_t size, struct image_la
         at = (size_t)(end - bytes) + 1;
     }
     return at == size && out->cwd[0] == '/' ? 0 : -1;
+}
+
+static int parse_image_launch(unsigned char *bytes, size_t size, struct image_launch *out)
+{
+    return parse_launch("TMIMAGE1", bytes, size, out);
 }
 
 /* The verified disk an image program sees as `/`, and where its root is built. */
@@ -532,6 +540,18 @@ static void exec_app(int fd)
     char *const env[] = { NULL };
     if (deny_vsock() != 0)
         _exit(126); /* never unfiltered */
+    char magic[8];
+    if (pread(fd, magic, sizeof(magic), 0) == (ssize_t)sizeof(magic) &&
+        memcmp(magic, "TMRUN01", sizeof(magic)) == 0) {
+        static unsigned char record[image_max_bytes + 1];
+        static const char root[] = SOFTWARE_ROOT "/";
+        struct image_launch launch;
+        ssize_t size = pread(fd, record, sizeof(record), 0);
+        if (size >= 0 && parse_launch("TMRUN01", record, (size_t)size, &launch) == 0 &&
+            strncmp(launch.argv[0], root, sizeof(root) - 1) == 0)
+            execve(launch.argv[0], launch.argv, launch.envp);
+        _exit(126); /* a record is never started any other way */
+    }
     /* Use the syscall directly: the relay does not require /proc or a libc wrapper. */
     syscall(SYS_execveat, fd, "", args, env, AT_EMPTY_PATH);
     /* Only a script has this file; anything else that failed still fails. */
