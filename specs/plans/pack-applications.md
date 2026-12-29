@@ -59,14 +59,17 @@ name = "python"                 # same identifier rule as pack names
 program = "usr/bin/python3"     # relative to the disk's root, no `.` or `..`
 args = []                       # optional, always passed first
 takes_args = true               # default false
-env = ["PYTHONHASHSEED"]        # accepted names; default none
+env = ["PYTHONHASHSEED"]        # names the user may pass; default none
+set = { HOME = "/tmp" }         # values the publisher always sets
 ```
 
 A program that is a script needs an absolute `#!` path; `#!/usr/bin/env` is not
 handled for applications yet (design call).
 
 Names are unique within a pack. An accepted name may not be empty, contain `=`,
-or start with `LD_`. A pack without the list encodes exactly as today, so packs
+or start with `LD_`. A name in `set` may start with `LD_`, because the
+publisher already supplies the program, but may not also be in `env`. Values
+are public, like the rest of the pack. A pack without the list encodes exactly as today, so packs
 already published keep verifying. A pack with it is refused by an older
 `tinymachine`.
 
@@ -86,7 +89,8 @@ tinymachine machine run --pack python -- main.py
 - If one of them declares that application, it runs and the rest are its
   arguments. `PACK:NAME` is needed when two declare the same name. Arguments to
   an application that takes none are refused.
-- Otherwise the word is a script, as today, and takes no arguments. A script
+- Otherwise the word is a script, as today, and takes no arguments. If it is
+  not one either, the refusal lists what each named pack declares. A script
   with the same name as a declared application is written `./NAME`.
 - `--env NAME=VALUE`, repeatable, applies only to an application. An undeclared
   or repeated name is refused.

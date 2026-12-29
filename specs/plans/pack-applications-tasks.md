@@ -51,6 +51,8 @@ pub struct Application {
     pub takes_args: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, String>,
 }
 // Manifest: #[serde(default, rename = "application", skip_serializing_if = "Vec::is_empty")]
 //           applications: Vec<Application>
@@ -59,7 +61,7 @@ pub struct Application {
 // PackClaims::applications: Vec<Application>   (unverified)
 ```
 
-- [ ] **Step 1: Write failing tests** in `pack.rs` tests: `applications_round_trip_under_the_signature` (sign with one application, `verify`, assert `applications()` equals it); `a_pack_without_applications_encodes_as_before` (manifest text has no `application`); `unusable_applications_are_refused` asserting `Error::Manifest` from `sign` for: name failing `identifier`, two equal names, program `""`, `"/bin/x"`, `"a/../b"`, `"./a"`, a NUL in program or args, env `""`, `"A=B"`, `"LD_PRELOAD"`, and any application on a rootfs contribution.
+- [ ] **Step 1: Write failing tests** in `pack.rs` tests: `applications_round_trip_under_the_signature` (sign with one application, `verify`, assert `applications()` equals it); `a_pack_without_applications_encodes_as_before` (manifest text has no `application`); `unusable_applications_are_refused` asserting `Error::Manifest` from `sign` for: name failing `identifier`, two equal names, program `""`, `"/bin/x"`, `"a/../b"`, `"./a"`, a NUL in program or args, env `""`, `"A=B"`, `"LD_PRELOAD"`, and any application on a rootfs contribution; also `set` with an empty name, `=` in a name, a NUL in a value, or a name that is in `env` too. `set = { LD_LIBRARY_PATH = "x" }` is accepted.
 - [ ] **Step 2:** `cargo test -p tm-package --test pack` fails to compile.
 - [ ] **Step 3: Implement.** The refusals live in `Manifest::check`, so signing, verifying and claims share them; `claims` must call the application check too, because names are printed. Fix every `PackDeclaration`/`PackSeal` constructor the compiler reports with `applications: &[]`.
 - [ ] **Step 4:** `seal-pack --applications FILE`: a TOML file of `[[application]]` tables, read with `read_bounded` (64 KiB, the manifest limit if smaller) into `struct { application: Vec<Application> }` with `deny_unknown_fields`.
@@ -109,12 +111,14 @@ pub enum Program<'a> {
 pub fn seal_program(program: Program<'_>, owner_config: &Path, selection: ProgramSelection<'_>)
     -> Result<SealedMachine, BuildEvidenceError>   // Client::seal_program matches
 /// Whether `word` names an application some pack claims; unverified, for refusing early.
-pub fn claims_application(owner_config: &Path, packs: &[String], word: &str) -> io::Result<bool>  // tm-client
+/// Each pack's claimed application names; unverified, for refusing early.
+pub fn claimed_applications(owner_config: &Path, packs: &[String])
+    -> io::Result<Vec<(String, Vec<String>)>>  // tm-client
 ```
 
-New `BuildEvidenceError` variants, each with a message naming the value: `AmbiguousApplication(String)`, `ApplicationArguments(String)`, `ApplicationEnvironment(String)`, `NotAScript(String)`.
+New `BuildEvidenceError` variants, each with a message naming the value: `AmbiguousApplication(String)`, `ApplicationArguments(String)`, `ApplicationEnvironment(String)`, `NotAScript { word: String, offered: Vec<(String, Vec<String>)> }`, whose message lists `PACK offers: a, b` for each pack that declares any.
 
-- [ ] **Step 1: Failing tests** in `provisioning.rs`, using a disk pack that declares `show` (takes_args, env `["K"]`) and `fixed` (neither): words `["show","a"]` seal a machine whose entrypoint is `PackageDigest::of(record)` for `["/software/<signed pack name>/show","a"]`, declared `args` coming before the user's; `PACK:show` seals the same; two packs declaring `show` give `AmbiguousApplication` and `PACK:show` succeeds; `["fixed","a"]`, undeclared env, repeated env name and env without `=` are refused; a `#!` file named `show` in the working directory still yields the record, and `./show` seals the file; a word that is neither gives `NotAScript`; a script with arguments or env is refused.
+- [ ] **Step 1: Failing tests** in `provisioning.rs`, using a disk pack that declares `show` (takes_args, env `["K"]`) and `fixed` (neither): words `["show","a"]` seal a machine whose entrypoint is `PackageDigest::of(record)` for `["/software/<signed pack name>/show","a"]`, declared `args` coming before the user's; `PACK:show` seals the same; two packs declaring `show` give `AmbiguousApplication` and `PACK:show` succeeds; `["fixed","a"]`, undeclared env, repeated env name and env without `=` are refused; a `#!` file named `show` in the working directory still yields the record, and `./show` seals the file; a word that is neither gives `NotAScript` naming the declared applications; the record holds the `set` values in name order, then the user's; a script with arguments or env is refused.
 - [ ] **Step 2:** `cargo test -p tm-build --test provisioning` fails.
 - [ ] **Step 3: Implement.** Keep each verified pack's signed name and applications in `PreparedPack`. After `select`, one function in `project.rs` turns `Program` into bytes; it is the only owner of the matching and refusal rules. A word is looked up only if it is UTF-8.
 - [ ] **Step 4:** tests pass; commit "Seal a declared application into a machine".
@@ -125,13 +129,13 @@ New `BuildEvidenceError` variants, each with a message naming the value: `Ambigu
 - Modify: `src/commands/run.rs`, `src/commands/project.rs` (`run_script` becomes `run_words`), `src/commands/package.rs` (`SealArgs`)
 - Test: `tests/features/artifacts.feature`, `README.md`
 
-**Interfaces:** Consumes `Program`, `claims_application`.
+**Interfaces:** Consumes `Program`, `claimed_applications`.
 
 `run.rs`: `script: Vec<PathBuf>` becomes `words: Vec<OsString>` (`last = true`, `value_name = "APPLICATION or SCRIPT"`); add `#[arg(long = "env", value_name = "NAME=VALUE")] env: Vec<String>`. `SealArgs`: `--program` becomes optional and conflicts with the trailing words; one of the two is required; add `--env`.
 
 - [ ] **Step 1: Failing scenarios** (no VM) in `artifacts.feature`: `package seal --pack typed --config … app.tinymachine -- show a` succeeds; `-- absent` is refused and no trust file appears for a new publisher; `--env K=v` with `--program` is refused; `--program` together with `--` is refused; neither is refused.
 - [ ] **Step 2:** run `cargo test --test bdd`; they fail.
-- [ ] **Step 3: Implement.** Before any pack is installed or trusted, refuse a word that is neither a `#!` file (`read_bounded`, as `run_script` does now) nor `claims_application`. Refuse `--env` without words, and words with a folder or built file. Keep the existing refusal for `--detach`.
+- [ ] **Step 3: Implement.** Before any pack is installed or trusted, refuse a word that is neither a `#!` file (`read_bounded`, as `run_script` does now) nor in `claimed_applications`, with the same `NotAScript` error. Refuse `--env` without words, and words with a folder or built file. Keep the existing refusal for `--detach`.
 - [ ] **Step 4:** help text on the words and `--env` carries the readability sentence; add both command forms to the README's command list.
 - [ ] **Step 5:** `cargo test --workspace --locked` and `cargo clippy --workspace --all-targets -- -D warnings` pass; commit "Run a pack's application from the command line".
 
