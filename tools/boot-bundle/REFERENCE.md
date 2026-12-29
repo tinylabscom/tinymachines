@@ -556,7 +556,7 @@ alternated and the host was busy, so this shows no difference between them.
 The same cases under Firecracker are `native_alpine_runs_as_the_root_filesystem` in
 `tests/firecracker_cli.rs`. There the guest kernel checks the disk, so a changed block
 is expected to be a read error inside the guest (`cat` exits 1 and prints nothing), not
-the host's `DiskBlockRefused`. **The test has not been run:** no KVM host was used.
+the host's `DiskBlockRefused`. Both KVM workflows passed it on 2026-12-29.
 `tools/firecracker/vm-sandboxes.sh`, which both KVM workflows call, runs it. By hand, the
 guest directory is `fixtures/image` from `tools/seed/linux-fixtures.sh`, with the
 `--image` kernel, as `kernel`, and `initramfs.cpio`:
