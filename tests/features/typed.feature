@@ -67,3 +67,23 @@ Scenario: a program reads the software disk its signed pack brought
   When I run "package seal --program hello/app.c --config owner/owner-build.toml bare.tinymachine"
   Then it is refused
   And the output contains "selected workload base is unavailable"
+
+@linux
+Scenario: a pack's application runs with its arguments, without a script
+  Given a file "script" containing "#!/software/typed/show"
+  And a machine that runs the script "script"
+  And the pack is not yet named in that config
+  When I run "machine run --config owner/owner-build.toml --pack owner/typed.tinypack --key owner/pack-signer/state/keys/app.public --env K=v -- show one two"
+  Then it succeeds
+  And the output contains "one"
+  And the output contains "two"
+  And the output contains "K=v"
+  When I run "machine run --config owner/owner-build.toml --pack typed --env OTHER=v -- show"
+  Then it is refused
+  And the output contains "is not an environment value the application accepts"
+  When I run "--json package seal --config owner/owner-build.toml --pack typed --memory-mib 512 shown.tinymachine -- show sealed-word"
+  Then it succeeds
+  Given that sealed machine is installed
+  When I run "machine run shown.tinymachine"
+  Then it succeeds
+  And the output contains "sealed-word"
