@@ -1,6 +1,7 @@
 //! File and process boundary for development package commands.
 
 use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write as _};
@@ -79,8 +80,17 @@ enum Command {
 struct SealArgs {
     /// Linux program for the base's architecture, or a `#!` script whose
     /// interpreter is on a software disk.
-    #[arg(long)]
-    program: PathBuf,
+    #[arg(long, conflicts_with = "words", required_unless_present = "words")]
+    program: Option<PathBuf>,
+    /// A value the application accepts. Anyone holding the sealed machine can
+    /// read it, so never a credential.
+    #[arg(
+        long = "env",
+        value_name = "NAME=VALUE",
+        requires = "words",
+        conflicts_with = "program"
+    )]
+    env: Vec<String>,
     /// Override the local operator's owner-build.toml.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -95,6 +105,10 @@ struct SealArgs {
     memory_mib: Option<NonZeroU32>,
     /// New .tinymachine path (must not already exist).
     output: PathBuf,
+    /// After `--`, in place of --program: an application a `--pack` declares
+    /// and its arguments. Anyone holding the sealed machine can read them.
+    #[arg(last = true, value_name = "APPLICATION")]
+    words: Vec<OsString>,
 }
 
 impl SealArgs {
@@ -107,8 +121,15 @@ impl SealArgs {
             #[cfg(not(unix))]
             None => return Err("pass --config".into()),
         };
+        let program = self.program.as_deref().map_or_else(
+            || Program::Words {
+                words: &self.words,
+                env: &self.env,
+            },
+            Program::File,
+        );
         let mut sealed = Client::local().seal_program(
-            Program::File(&self.program),
+            program,
             &config,
             ProgramSelection {
                 memory_mib: self.memory_mib,

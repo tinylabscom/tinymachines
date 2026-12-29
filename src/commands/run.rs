@@ -1,5 +1,6 @@
 //! CLI translation for admitted local execution.
 
+use std::ffi::OsString;
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -35,9 +36,16 @@ pub(super) struct Args {
     /// A publisher's public key file; its packs are trusted without asking.
     #[arg(long = "key", value_name = "FILE", requires = "packs")]
     keys: Vec<PathBuf>,
-    /// After `--`: a `#!` script to seal with the packs and run.
-    #[arg(last = true, value_name = "SCRIPT")]
-    script: Vec<PathBuf>,
+    /// After `--`: an application a `--pack` declares and its arguments, or a
+    /// `#!` script to seal with the packs and run. A script sharing an
+    /// application's name is written `./NAME`. Anyone holding the built machine
+    /// can read the arguments.
+    #[arg(last = true, value_name = "APPLICATION or SCRIPT")]
+    words: Vec<OsString>,
+    /// A value the application accepts. Anyone holding the built machine can
+    /// read it, so never a credential.
+    #[arg(long = "env", value_name = "NAME=VALUE", requires = "words")]
+    env: Vec<String>,
     /// Give the program this file, or `-`, as its standard input. Data piped
     /// to this command is used without it.
     #[arg(long)]
@@ -55,13 +63,9 @@ pub(super) struct Args {
 
 impl Args {
     pub(super) fn run(self, output: Output) -> Result<(), Error> {
-        if !self.script.is_empty() && self.target.is_some() {
-            return Err("a script after -- names no other target".into());
+        if !self.words.is_empty() && self.target.is_some() {
+            return Err("what follows -- names no other target".into());
         }
-        if self.script.len() > 1 {
-            return Err("name one script after --; it cannot take arguments yet".into());
-        }
-        let script = self.script.first();
         let target = self.target.unwrap_or_else(|| ".".into());
         // A `.tinymachine` name always means a signed file: a directory wearing
         // one must not be built and signed here instead of verified.
@@ -70,7 +74,7 @@ impl Args {
             Some("toml") => true,
             _ => target.is_dir(),
         };
-        let builds = folder || script.is_some();
+        let builds = folder || !self.words.is_empty();
         if builds && self.detach {
             return Err(
                 "--detach takes a built file: run `tinymachine build`, then run that".into(),
@@ -90,11 +94,11 @@ impl Args {
                     keys: self.keys,
                 };
                 let input = self.input.as_deref();
-                return match script {
-                    Some(script) => {
-                        super::project::run_script(script, self.config, &packs, input, output)
-                    }
-                    None => super::project::run(&target, self.config, &packs, input, output),
+                return if self.words.is_empty() {
+                    super::project::run(&target, self.config, &packs, input, output)
+                } else {
+                    let (words, env) = (&self.words, &self.env);
+                    super::project::run_words(words, env, self.config, &packs, input, output)
                 };
             }
             #[cfg(not(unix))]
@@ -103,10 +107,10 @@ impl Args {
         if !self.packs.is_empty() {
             return Err(if target.extension() == Some("tinymachine".as_ref()) {
                 "a .tinymachine already holds its packs; build it again: \
-                 tinymachine machine run --pack … -- <script>"
+                 tinymachine machine run --pack … -- <application or script>"
             } else {
-                "--pack takes a project folder, or a script named after --: \
-                 tinymachine machine run --pack … -- <script>"
+                "--pack takes a project folder, or an application or script after --: \
+                 tinymachine machine run --pack … -- <application or script>"
             }
             .into());
         }

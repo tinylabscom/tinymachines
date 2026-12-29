@@ -1,15 +1,17 @@
 //! Running a project folder: build it, sign it with this machine's own key,
 //! and launch it through the same verification and admission as a file.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, IsTerminal as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use tm_client::{
-    BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalBackend, LocalPolicy, LocalRun,
-    MAX_KEY_BYTES, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
-    ProgramSelection, SealedMachine, TrustSource, add_pack, pack_names, read_bounded,
+    BuildEvidenceError, BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalBackend,
+    LocalPolicy, LocalRun, MAX_KEY_BYTES, ModelGrant, OperatorTrust, PackPublisher, PackageDigest,
+    Program, ProgramSelection, SealedMachine, TrustSource, add_pack, claimed_applications,
+    pack_names, read_bounded,
 };
 
 use super::reply::read_input;
@@ -116,24 +118,24 @@ pub(super) fn run(
     )
 }
 
-/// Seal the `#!` script with its packs, building nothing, and run it.
-pub(super) fn run_script(
-    script: &Path,
+/// Seal a pack's application or a `#!` script, building nothing, and run it.
+pub(super) fn run_words(
+    words: &[OsString],
+    env: &[String],
     config: Option<PathBuf>,
     packs: &Packs,
     input: Option<&Path>,
     output: Output,
 ) -> Result<(), Error> {
-    if !read_bounded(script, MAX_SCRIPT_BYTES)?.starts_with(b"#!") {
-        return Err(format!("{}: a script to run starts with #!", script.display()).into());
-    }
-    announce(&format!("Sealing {}", script.display()), output);
-    let input = input.map(read_input).transpose()?;
     let config = owner_config(config)?;
+    refuse_early(words, env, &config, packs)?;
+    let shown = Path::new(&words[0]).display();
+    announce(&format!("Sealing {shown}"), output);
+    let input = input.map(read_input).transpose()?;
     let names = packs.add(&config, output)?;
     let key = app_signing_key()?;
     let built = Client::local().seal_program(
-        Program::File(script),
+        Program::Words { words, env },
         &config,
         ProgramSelection {
             packs: &names,
@@ -142,6 +144,50 @@ pub(super) fn run_script(
         },
     )?;
     launch_built(built, None, &config, input, output)
+}
+
+/// Refuse a mistyped command before any pack is installed or publisher trusted.
+/// Sealing decides again, from what each pack's publisher signed.
+fn refuse_early(
+    words: &[OsString],
+    env: &[String],
+    config: &Path,
+    packs: &Packs,
+) -> Result<(), Error> {
+    let word = &words[0];
+    let script = match read_bounded(Path::new(word), MAX_SCRIPT_BYTES) {
+        Ok(bytes) => bytes.starts_with(b"#!"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if script && words.len() == 1 && env.is_empty() {
+        return Ok(());
+    }
+    let offered = claimed_applications(config, &packs.packs)?;
+    let claimed = word.to_str().is_some_and(|word| {
+        let (pack, name) = match word.split_once(':') {
+            Some((pack, name)) => (Some(pack), name),
+            None => (None, word),
+        };
+        offered.iter().any(|(owner, names)| {
+            pack.is_none_or(|pack| pack == owner) && names.iter().any(|other| other == name)
+        })
+    });
+    if claimed {
+        return Ok(());
+    }
+    let shown = word.to_string_lossy().into_owned();
+    Err(match (script, env.first()) {
+        (false, _) => BuildEvidenceError::NotAScript {
+            word: shown,
+            offered,
+        },
+        (true, Some(value)) if words.len() == 1 => {
+            BuildEvidenceError::ApplicationEnvironment(value.clone())
+        }
+        (true, _) => BuildEvidenceError::ApplicationArguments(shown),
+    }
+    .into())
 }
 
 /// Sign with this machine's trust, keep the archive, and launch it.
