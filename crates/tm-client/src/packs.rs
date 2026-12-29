@@ -366,6 +366,7 @@ mod tests {
             fs::write(&rootfs, cpio(body)).unwrap();
             let mut sealed = tm_build::seal_pack(
                 &PackSeal {
+                    applications: &[],
                     name,
                     publisher,
                     arch,

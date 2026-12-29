@@ -362,3 +362,13 @@ Scenario: what a script run cannot take is refused before anything is installed
   And the output contains "a .tinymachine already holds its packs"
   When I run "audit operations"
   Then the output does not contain "${publisher}"
+
+Scenario: a disk pack declares the programs it offers
+  Given a private directory "owner"
+  And a software disk
+  And a file "apps.toml" containing "application = [{ name = 'show', program = 'show' }]"
+  And a file "loader.toml" containing "application = [{ name = 'show', program = 'show', env = ['LD_PRELOAD'] }]"
+  When I run "package seal-pack --name tools --publisher tools --disk owner/disk.ext4 --applications apps.toml --key home/state/keys/app.pkcs8 tools.tinypack"
+  Then it succeeds
+  When I run "package seal-pack --name tools --publisher tools --disk owner/disk.ext4 --applications loader.toml --key home/state/keys/app.pkcs8 other.tinypack"
+  Then it is refused

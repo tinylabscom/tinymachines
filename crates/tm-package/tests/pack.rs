@@ -1,12 +1,14 @@
 //! Pack framing, signed declarations and trust positions, without a VM.
 
+use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
 
 use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
 use tm_package::pack::{
-    HEADER_BYTES, MAX_CONTRIBUTION_BYTES, MAX_MANIFEST_BYTES, MAX_PACK_BYTES, MAX_PACKS,
-    MAX_SOFTWARE_DISK_BYTES, MailboxBodyType, MailboxContract, PackDisk, PackEvidence, PackMembers,
-    SIGNATURE_BYTES, SoftwareDisk, VerifiedPack, manifest_length, merge_mailbox_contract,
+    Application, Contribution, HEADER_BYTES, MAX_CONTRIBUTION_BYTES, MAX_MANIFEST_BYTES,
+    MAX_PACK_BYTES, MAX_PACKS, MAX_SOFTWARE_DISK_BYTES, MailboxBodyType, MailboxContract,
+    PackDeclaration, PackDisk, PackEvidence, PackMembers, PackResources, SIGNATURE_BYTES,
+    SignedPack, SoftwareDisk, VerifiedPack, manifest_length, merge_mailbox_contract,
 };
 use tm_package::{Error, GuestArch, GuestTarget, PackageDigest, TrustEvidence};
 
@@ -638,4 +640,116 @@ fn every_limit_admits_its_own_value() {
         })
         .collect();
     assert_eq!(PackDisk::validate_all(&disks), Ok(()));
+}
+
+fn application(name: &str, program: &str) -> Application {
+    Application {
+        name: name.into(),
+        program: program.into(),
+        args: Vec::new(),
+        takes_args: false,
+        env: Vec::new(),
+        set: BTreeMap::new(),
+    }
+}
+
+fn declare(
+    applications: &[Application],
+    contribution: Contribution,
+) -> (Result<SignedPack, Error>, Publisher) {
+    let publisher = Publisher::new();
+    let key = publisher.key.to_pkcs8v1().unwrap();
+    let signed = PackDeclaration {
+        name: "tools",
+        publisher: "official",
+        target: GuestTarget::fixture(GuestArch::Aarch64),
+        contribution,
+        resources: PackResources::default(),
+        mailbox: None,
+        applications,
+    }
+    .sign(key.as_ref());
+    (signed, publisher)
+}
+
+fn disk() -> Contribution {
+    Contribution::SoftwareDisk(SoftwareDisk {
+        len: NonZeroU64::new(4096).unwrap(),
+        digest: PackageDigest::of(b"disk"),
+    })
+}
+
+/// The exact manifest inside a signed pack's prefix.
+fn manifest_of(signed: &SignedPack) -> &[u8] {
+    &signed.prefix[HEADER_BYTES..signed.prefix.len() - SIGNATURE_BYTES]
+}
+
+#[test]
+fn applications_round_trip_under_the_signature() {
+    let full = Application {
+        args: vec!["-I".into()],
+        takes_args: true,
+        env: vec!["SEED".into()],
+        set: BTreeMap::from([("LD_LIBRARY_PATH".into(), "/software/tools/lib".into())]),
+        ..application("python", "usr/bin/python3")
+    };
+    let declared = [full, application("pip", "usr/bin/pip")];
+    let (signed, publisher) = declare(&declared, disk());
+    let signed = signed.unwrap();
+    let verified = publisher
+        .verify(
+            manifest_of(&signed),
+            &GuestTarget::fixture(GuestArch::Aarch64),
+        )
+        .unwrap();
+    assert_eq!(verified.applications(), declared);
+}
+
+#[test]
+fn a_pack_without_applications_encodes_as_before() {
+    let signed = declare(&[], disk()).0.unwrap();
+    let text = std::str::from_utf8(manifest_of(&signed)).unwrap();
+    assert!(!text.contains("application"), "{text}");
+}
+
+#[test]
+fn unusable_applications_are_refused() {
+    let good = || application("show", "bin/show");
+    let env = |name: &str| Application {
+        env: vec![name.into()],
+        ..good()
+    };
+    let set = |name: &str, value: &str| Application {
+        set: BTreeMap::from([(name.into(), value.into())]),
+        ..good()
+    };
+    let mut cases = vec![
+        vec![application("Show", "bin/show")],
+        vec![application("a.b", "bin/show")],
+        vec![good(), good()],
+        vec![Application {
+            args: vec!["a\0b".into()],
+            ..good()
+        }],
+        vec![env("")],
+        vec![env("A=B")],
+        vec![env("LD_PRELOAD")],
+        vec![set("", "v")],
+        vec![set("A=B", "v")],
+        vec![set("K", "a\0b")],
+        vec![Application {
+            env: vec!["K".into()],
+            ..set("K", "v")
+        }],
+    ];
+    for program in ["", "/bin/x", "a/../b", "./a", "a//b", "a/", "a\0b"] {
+        cases.push(vec![application("show", program)]);
+    }
+    for case in cases {
+        let refused = declare(&case, disk()).0.map(|_| ()).unwrap_err();
+        assert_eq!(refused, Error::Manifest, "{case:?}");
+    }
+    let rootfs = Contribution::rootfs(b"abc");
+    let refused = declare(&[good()], rootfs).0.map(|_| ()).unwrap_err();
+    assert_eq!(refused, Error::Manifest);
 }

@@ -1,6 +1,7 @@
 //! Verification of signed publisher statements and bounded `.tinypack` framing.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
@@ -113,6 +114,49 @@ pub fn manifest_length(header: &[u8; HEADER_BYTES]) -> Result<usize, Error> {
     }
 }
 
+/// A program a software-disk pack offers by name.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Application {
+    /// The word a user runs it by.
+    pub name: String,
+    /// Path of the program, relative to the disk's root.
+    pub program: String,
+    /// Arguments always passed first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Whether the user may add arguments.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_args: bool,
+    /// Environment names the user may give values for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
+    /// Environment the publisher always sets. Last, as TOML puts tables.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, String>,
+}
+
+impl Application {
+    fn usable(&self) -> bool {
+        let variable = |name: &str| !name.is_empty() && !name.contains(['=', '\0']);
+        identifier(&self.name)
+            && !self.program.contains('\0')
+            && self
+                .program
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | ".."))
+            && self.args.iter().all(|arg| !arg.contains('\0'))
+            // A loader variable from the user would replace the publisher's code.
+            && self
+                .env
+                .iter()
+                .all(|name| variable(name) && !name.starts_with("LD_"))
+            && self.set.iter().all(|(name, value)| {
+                variable(name) && !value.contains('\0') && !self.env.contains(name)
+            })
+    }
+}
+
 /// Exact identity of a raw, separately framed read-only software disk.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -205,11 +249,34 @@ struct Manifest {
     resources: PackResources,
     #[serde(skip_serializing_if = "Option::is_none")]
     mailbox: Option<MailboxContract>,
+    #[serde(default, rename = "application", skip_serializing_if = "Vec::is_empty")]
+    applications: Vec<Application>,
 }
 
 impl Manifest {
+    /// Names are printed from unverified claims, so this also guards those.
+    fn check_applications(&self) -> Result<(), Error> {
+        let unique = |index: usize, name: &str| {
+            !self.applications[..index]
+                .iter()
+                .any(|other| other.name == name)
+        };
+        let usable = self
+            .applications
+            .iter()
+            .enumerate()
+            .all(|(index, app)| app.usable() && unique(index, &app.name));
+        let on_a_disk = self.contribution_kind == ContributionKind::SoftwareDisk;
+        if usable && (on_a_disk || self.applications.is_empty()) {
+            Ok(())
+        } else {
+            Err(Error::Manifest)
+        }
+    }
+
     /// Declarations every pack must satisfy, whoever signed it.
     fn check(&self) -> Result<(), Error> {
+        self.check_applications()?;
         if self.mailbox.is_some()
             && !crate::GuestArch::ALL
                 .iter()
@@ -264,6 +331,8 @@ pub struct PackDeclaration<'a> {
     pub resources: PackResources,
     /// Call contract; mailbox targets only.
     pub mailbox: Option<MailboxContract>,
+    /// Programs offered by name; software disks only.
+    pub applications: &'a [Application],
 }
 
 /// Signed evidence, framed so that only the contribution has to follow it.
@@ -324,6 +393,7 @@ impl PackDeclaration<'_> {
             contribution_digest,
             resources: self.resources,
             mailbox: self.mailbox,
+            applications: self.applications.to_vec(),
         };
         manifest.check()?;
         let manifest = toml::to_string(&manifest).map_err(|_| Error::Manifest)?;
@@ -428,6 +498,8 @@ pub struct PackClaims {
     pub software_disk: bool,
     /// The guest it says it was made for.
     pub target: GuestTarget,
+    /// The programs it says it offers.
+    pub applications: Vec<Application>,
 }
 
 /// Authenticated declaration for one contribution, not permission to use it.
@@ -464,6 +536,11 @@ impl VerifiedPack {
     /// Read the authenticated Call contract, when present.
     pub fn mailbox(&self) -> Option<MailboxContract> {
         self.manifest.mailbox
+    }
+
+    /// Read the authenticated programs.
+    pub fn applications(&self) -> &[Application] {
+        &self.manifest.applications
     }
 
     /// Read the authenticated memory default and requirement.
@@ -558,12 +635,14 @@ impl PackEvidence<'_> {
         if !identifier(&manifest.publisher.name) {
             return Err(Error::Manifest);
         }
+        manifest.check_applications()?;
         Ok(PackClaims {
             name: manifest.name,
             public_key,
             software_disk: manifest.contribution_kind == ContributionKind::SoftwareDisk,
             publisher: manifest.publisher,
             target: manifest.target,
+            applications: manifest.applications,
         })
     }
 

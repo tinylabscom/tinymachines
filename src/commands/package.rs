@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use serde_json::json;
 use tm_client::{
-    Client, Encoding, GuestArch, GuestTarget, MAX_MEMBER_BYTES, MailboxBodyType, MailboxContract,
-    PackContents, PackResources, PackSeal, PackageDigest, ProgramSelection, Role, TrustSource,
-    VerifiedPackage, read_bounded,
+    Application, Client, Encoding, GuestArch, GuestTarget, MAX_MEMBER_BYTES, MailboxBodyType,
+    MailboxContract, PackContents, PackResources, PackSeal, PackageDigest, ProgramSelection, Role,
+    TrustSource, VerifiedPackage, read_bounded,
 };
 
 use crate::{error::Error, local, output::Output};
@@ -175,6 +175,9 @@ struct SealPackArgs {
     /// Memory the software cannot run without.
     #[arg(long)]
     minimum_memory_mib: Option<NonZeroU32>,
+    /// TOML file of `[[application]]` tables naming the programs on the disk.
+    #[arg(long, value_name = "FILE")]
+    applications: Option<PathBuf>,
     /// New pack path (must not already exist).
     output: PathBuf,
 }
@@ -197,6 +200,18 @@ fn body_type(value: &str) -> Result<MailboxBodyType, &'static str> {
         .ok_or("expected empty or utf8")
 }
 
+fn read_applications(path: &Path) -> Result<Vec<Application>, Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        application: Vec<Application>,
+    }
+    let bytes = read_bounded(path, 64 * 1024)?;
+    let file: File = toml::from_str(std::str::from_utf8(&bytes)?)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(file.application)
+}
+
 impl SealPackArgs {
     fn run(self, format: Output) -> Result<(), Error> {
         local::unused_output(&self.output)?;
@@ -205,8 +220,15 @@ impl SealPackArgs {
             (None, Some(disk)) => PackContents::SoftwareDisk(disk),
             _ => return Err("name one of --rootfs and --disk".into()),
         };
+        let applications = self
+            .applications
+            .as_deref()
+            .map(read_applications)
+            .transpose()?
+            .unwrap_or_default();
         let mut sealed = Client::local().seal_pack(
             &PackSeal {
+                applications: &applications,
                 name: &self.name,
                 publisher: &self.publisher,
                 arch: self.arch,

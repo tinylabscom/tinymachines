@@ -40,7 +40,7 @@ pub use managed::{LogChunk, ManagedRunError, RunHandle, RunState, RunSummary};
 pub use packs::{InstalledPack, PackPublisher, add_pack, install_pack, pack_names};
 #[cfg(unix)]
 pub use senders::SenderList;
-pub use tm_package::pack::{MailboxBodyType, MailboxContract, PackResources};
+pub use tm_package::pack::{Application, MailboxBodyType, MailboxContract, PackResources};
 pub use tm_package::{
     Encoding, GuestArch, GuestTarget, MAX_MEMBER_BYTES, PackageDigest, Role, VerifiedPackage,
 };
