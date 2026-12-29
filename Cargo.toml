@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tm-audit", "crates/tm-build", "crates/tm-client", "crates/tm-contract", "crates/tm-keys", "crates/tm-package", "crates/tm-runtime", "crates/tm-telemetry", "crates/tm-vmm"]
+members = ["crates/tm-audit", "crates/tm-build", "crates/tm-client", "crates/tm-contract", "crates/tm-keys", "crates/tm-oci", "crates/tm-package", "crates/tm-runtime", "crates/tm-telemetry", "crates/tm-vmm"]
 resolver = "3"
 
 [workspace.package]

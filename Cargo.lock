@@ -702,6 +702,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tm-oci"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "tm-package"
 version = "0.1.0"
 dependencies = [
