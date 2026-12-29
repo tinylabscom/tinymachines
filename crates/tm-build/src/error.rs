@@ -28,6 +28,19 @@ pub enum BuildEvidenceError {
     ImageRoot,
     /// A pack selector does not name an independently provisioned pack.
     PackUnavailable,
+    /// The word after `--` is offered by more than one pack; lists how to say which.
+    AmbiguousApplication(String),
+    /// Arguments for an application or script that takes none.
+    ApplicationArguments(String),
+    /// A value the application does not accept from the user.
+    ApplicationEnvironment(String),
+    /// The word after `--` is neither a declared application nor a `#!` script.
+    NotAScript {
+        /// What was typed.
+        word: String,
+        /// Each pack's declared applications.
+        offered: Vec<(String, Vec<String>)>,
+    },
     /// Missing, malformed or incompatible owner configuration or builder manifest.
     Manifest,
     /// No usable host timestamp for current trust evidence.
@@ -89,6 +102,21 @@ impl fmt::Display for BuildEvidenceError {
                 "an image record needs a disk pack whose signed name is root (package seal-pack --name root --disk)"
             }
             Self::PackUnavailable => "selected pack is unavailable; no fallback",
+            Self::AmbiguousApplication(choices) => {
+                return write!(f, "more than one pack offers that application: write {choices}");
+            }
+            // What was typed is quoted, so it cannot drive the terminal.
+            Self::ApplicationArguments(name) => return write!(f, "{name:?} takes no arguments"),
+            Self::ApplicationEnvironment(value) => {
+                return write!(f, "{value:?} is not an environment value the application accepts");
+            }
+            Self::NotAScript { word, offered } => {
+                write!(f, "{word:?} is not an application of these packs or a #! script")?;
+                for (pack, names) in offered {
+                    write!(f, "; {pack} offers: {}", names.join(", "))?;
+                }
+                return Ok(());
+            }
             Self::Manifest => "invalid builder manifest or owner configuration",
             Self::Clock => "trusted build clock unavailable",
             Self::ArtifactTrust(error) => return error.fmt(f),

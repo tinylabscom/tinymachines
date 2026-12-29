@@ -14,7 +14,7 @@ pub use tm_audit::{
 pub use tm_build::rootfs::{MAX_ROOTFS_BYTES, PreparedRootfs};
 pub use tm_build::{
     BuildEvidenceError, BuildOverrides, BuilderSeal, BuiltApplication, BuiltBase, BuiltInit,
-    OperatorTrust, PackContents, PackSeal, ProgramSelection, SealedBuilder, SealedMachine,
+    OperatorTrust, PackContents, PackSeal, Program, ProgramSelection, SealedBuilder, SealedMachine,
     SealedPack,
 };
 pub use tm_keys::{
@@ -37,7 +37,9 @@ mod warm;
 #[cfg(unix)]
 pub use managed::{LogChunk, ManagedRunError, RunHandle, RunState, RunSummary};
 #[cfg(unix)]
-pub use packs::{InstalledPack, PackPublisher, add_pack, install_pack, pack_names};
+pub use packs::{
+    InstalledPack, PackPublisher, add_pack, claimed_applications, install_pack, pack_names,
+};
 #[cfg(unix)]
 pub use senders::SenderList;
 pub use tm_package::pack::{Application, MailboxBodyType, MailboxContract, PackResources};
@@ -236,7 +238,7 @@ impl Client {
     /// and overlapping signers.
     pub fn seal_program(
         &self,
-        program: &Path,
+        program: Program<'_>,
         owner_config: &Path,
         selection: ProgramSelection<'_>,
     ) -> Result<SealedMachine, BuildEvidenceError> {

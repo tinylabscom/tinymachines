@@ -11,8 +11,8 @@ use clap::Subcommand;
 use serde_json::json;
 use tm_client::{
     Application, Client, Encoding, GuestArch, GuestTarget, MAX_MEMBER_BYTES, MailboxBodyType,
-    MailboxContract, PackContents, PackResources, PackSeal, PackageDigest, ProgramSelection, Role,
-    TrustSource, VerifiedPackage, read_bounded,
+    MailboxContract, PackContents, PackResources, PackSeal, PackageDigest, Program,
+    ProgramSelection, Role, TrustSource, VerifiedPackage, read_bounded,
 };
 
 use crate::{error::Error, local, output::Output};
@@ -108,7 +108,7 @@ impl SealArgs {
             None => return Err("pass --config".into()),
         };
         let mut sealed = Client::local().seal_program(
-            &self.program,
+            Program::File(&self.program),
             &config,
             ProgramSelection {
                 memory_mib: self.memory_mib,

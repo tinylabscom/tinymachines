@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 use tm_client::{
     BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalBackend, LocalPolicy, LocalRun,
-    MAX_KEY_BYTES, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, ProgramSelection,
-    SealedMachine, TrustSource, add_pack, pack_names, read_bounded,
+    MAX_KEY_BYTES, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
+    ProgramSelection, SealedMachine, TrustSource, add_pack, pack_names, read_bounded,
 };
 
 use super::reply::read_input;
@@ -133,7 +133,7 @@ pub(super) fn run_script(
     let names = packs.add(&config, output)?;
     let key = app_signing_key()?;
     let built = Client::local().seal_program(
-        script,
+        Program::File(script),
         &config,
         ProgramSelection {
             packs: &names,
