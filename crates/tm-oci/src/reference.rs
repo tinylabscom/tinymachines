@@ -153,7 +153,7 @@ impl ImageReference {
     }
 }
 
-fn validate_digest(d: &str) -> Result<(), Error> {
+pub(crate) fn validate_digest(d: &str) -> Result<(), Error> {
     // Format: `<algorithm>:<hex>` where `<algorithm>` is sha256 in
     // v1 and `<hex>` is the canonical lowercase hex digest. The OCI
     // spec allows multi-algorithm refs; we narrow on purpose and

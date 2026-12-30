@@ -2,9 +2,12 @@
 
 pub mod ext4;
 mod flatten;
+mod guard;
+mod http;
 mod manifest;
 mod record;
 mod reference;
+mod registry;
 
 use std::path::PathBuf;
 
@@ -15,6 +18,7 @@ pub use manifest::{
 };
 pub use record::launch_record;
 pub use reference::ImageReference;
+pub use registry::{Registry, Resolved};
 
 /// Why an image could not be named, fetched or converted.
 #[derive(Debug)]
@@ -103,6 +107,39 @@ pub enum Error {
         /// The limit.
         limit: u64,
     },
+    /// A server could not be reached, or stopped sending in time.
+    Unreachable {
+        /// The server.
+        host: String,
+        /// Why.
+        error: std::io::Error,
+    },
+    /// A server is not one an image may be downloaded from.
+    Forbidden {
+        /// The server.
+        host: String,
+        /// What is wrong with it.
+        why: &'static str,
+    },
+    /// A server answered with a status that is not success.
+    Status {
+        /// The server.
+        host: String,
+        /// The HTTP status.
+        code: u16,
+    },
+    /// A server's answer is malformed or over a limit.
+    BadResponse(&'static str),
+    /// Downloaded content is not what this digest names.
+    WrongDigest {
+        /// The digest it should have.
+        expected: String,
+    },
+    /// The image is not built for Linux on this architecture.
+    NoPlatform {
+        /// The architecture asked for.
+        arch: String,
+    },
     /// Reading or writing a host file failed.
     Io(std::io::Error),
 }
@@ -153,6 +190,14 @@ impl std::fmt::Display for Error {
                 write!(f, "image has more than {limit} files and folders")
             }
             Error::TooManyBytes { limit } => write!(f, "image unpacks to over {limit} bytes"),
+            Error::Unreachable { host, error } => write!(f, "cannot download from {host}: {error}"),
+            Error::Forbidden { host, why } => write!(f, "refusing to connect to {host}: {why}"),
+            Error::Status { host, code } => write!(f, "{host} answered HTTP {code}"),
+            Error::BadResponse(why) => write!(f, "bad registry response: {why}"),
+            Error::WrongDigest { expected } => {
+                write!(f, "downloaded content does not match {expected}")
+            }
+            Error::NoPlatform { arch } => write!(f, "image is not built for linux/{arch}"),
             Error::Io(error) => error.fmt(f),
         }
     }

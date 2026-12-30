@@ -725,9 +725,12 @@ dependencies = [
 name = "tm-oci"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "rustls",
  "serde",
  "serde_json",
  "tar",
+ "webpki-roots",
 ]
 
 [[package]]
