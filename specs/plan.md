@@ -3117,3 +3117,56 @@ in `specs/` refer to it.
 - `fixture-sources` holds `source-*.tar` for every GPL, LGPL and MPL Alpine
   package, and `publish-sources.sh` adds them for new pins. The demo kernel's
   source is in `kernel-source-1e0d5d967b1b`.
+
+## Later: 11. Workflows: machines as nodes
+
+**Not being worked on (owner, 2026-12-29).** The last slice. Do not start it
+until the owner asks, and not before slices 9 and 10; only the fleet item needs a
+second host. A user connects machines into a graph: a trigger starts a run, each
+node does one step, and its output goes to the next.
+
+A node is an admitted `.tinymachine` run through its declared entrypoint. An
+unmodified program is enough: input on standard input, output on standard output
+and an exit status. No node SDK, plugin interface or second packaging format. A
+workflow is not another authority: each step passes the same admission, mailbox
+grants and audit as a single run, and the graph cannot widen any node's policy.
+Machines are never merged and have no direct link; the host carries each edge.
+
+- [ ] **Design first.** Record in the [design decisions](adrs/decisions.md) the
+  file format, run states, what crosses an edge, restart and retry rules, and
+  which host component owns a run. The client and CLI drive it through
+  `tm_client::Client`; admission and routing stay in `tm-runtime`.
+- [ ] **Declare a graph in one file.** Name each node's archive by digest and
+  each edge's source and destination, with the same strict parser rules as
+  `tinymachine.toml`. An edge passes bytes unchanged. Refuse unknown nodes,
+  cycles, unpinned archives and a route no owner granted, before anything runs.
+- [ ] **Run a chain locally.** One command runs three nodes on native backends
+  and returns the last output, with a run ID that links every step's signed
+  receipt and verifies offline. A failed node stops its downstream nodes. Lift
+  the two-workload and queue bounds only as far as resource admission allows,
+  and witness refusal when the host cannot hold the next node.
+- [ ] **Survive a restart.** Keep run state in the existing journal. After the
+  owner is killed, completed steps do not run again. A step with an `unknown`
+  outcome holds the run for an operator, unless its declaration says it is safe
+  to repeat. Witness cancel and both restart cases.
+- [ ] **Branch, fan out and join.** The host chooses a branch from a node's exit
+  status or a declared field of its output, inside the existing bounds. No
+  expression language and no loops until a workflow needs them.
+- [ ] **Triggers.** Manual first, then a schedule, then an authenticated inbound
+  webhook. The webhook listener is host-side and is new inbound exposure: it
+  needs its own threat model, replay and size refusals, and it is off unless the
+  operator configures it. A trigger supplies input, never grants.
+- [ ] **Actions on outside services** use the slice 9 typed connectors and the
+  host-held model key, with credentials on the host. Each new service needs a
+  named operation and owner grant. A shared connector catalog needs a new design
+  decision, because the current rules refuse a generic connector framework.
+- [ ] **Wait for a person.** A step can hold the run for an approval, using the
+  mailbox's open question. It survives restart and refuses a wrong or stale
+  answer.
+- [ ] **One graph across a fleet.** Place nodes through `tinymachinesd`, with the
+  destination admitting each one. Witness one edge between two hosts, and a lost
+  host leaving its step `unknown` rather than running it twice.
+- [ ] **Editors and callers.** A visual editor belongs to Studio; it reads and
+  writes the same file and watches runs through the same client. MCP and A2A may
+  expose a whole workflow as one operation. Hosted multi-tenant service, billing
+  and a node marketplace are not part of this slice.
