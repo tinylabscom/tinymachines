@@ -2467,7 +2467,8 @@ The guest startup change comes first, because the rest depends on it.
   - Download over HTTPS from `tinymachine` itself, with no host tools, only
     while building. A built machine runs offline. Record the dependency cost.
   This brings fetch by name, from release downloads, out of the deferred
-  registry work. Search and a hosted registry stay deferred.
+  registry work. A hosted registry stays deferred. `package search` lists
+  the same built-in packs `--pack NAME` can fetch (owner, 2026-12-29).
 - [ ] Replace a publisher key: the operator confirms the new key and revokes
   the old; a planned change accepts both for an overlap. Affected machines are
   rebuilt.

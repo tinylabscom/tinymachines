@@ -33,6 +33,16 @@ enum Command {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
+    /// Search the published packs that `--pack NAME` can fetch on this host.
+    ///
+    /// The list is built into this program, so it works offline and a new pack
+    /// needs a new release. Downloads, installs and trusts nothing.
+    #[cfg(unix)]
+    Search {
+        /// Part of a pack's name; all packs if omitted.
+        #[arg(default_value = "", hide_default_value = true)]
+        query: String,
+    },
     /// Seal a known Linux development application fixture.
     SealFixture {
         /// Application fixture bytes (not a bootable filesystem image).
@@ -377,6 +387,8 @@ impl Command {
     fn run(self, format: Output) -> Result<(), Error> {
         match self {
             Self::List { dir } => list(dir, format),
+            #[cfg(unix)]
+            Self::Search { query } => search(&query, format),
             Self::SealFixture {
                 app,
                 base_digest,
@@ -483,6 +495,22 @@ fn list(dir: Option<PathBuf>, format: Output) -> Result<(), Error> {
             }))
         }
     }
+}
+
+#[cfg(unix)]
+fn search(query: &str, format: Output) -> Result<(), Error> {
+    let packs = tm_client::search_packs(query);
+    let mut text = format!("{} published pack(s) for this host", packs.len());
+    for (name, url) in &packs {
+        write!(text, "\n{name} {url}")?;
+    }
+    format.summary(format_args!("{text}"), || {
+        let packs: Vec<_> = packs
+            .iter()
+            .map(|(name, url)| json!({ "name": name, "url": url }))
+            .collect();
+        json!({ "status": "discovered", "packs": packs })
+    })
 }
 
 impl VerifyArgs {

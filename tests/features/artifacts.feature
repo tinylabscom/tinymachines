@@ -73,6 +73,19 @@ Scenario: packages in a directory are listed
   When I run "package list --dir absent"
   Then it is refused
 
+Scenario: the published packs are searched by name
+  When I run "package search PYTH"
+  Then it succeeds
+  And the output contains "python https://"
+  When I run "package search no-such-pack"
+  Then it succeeds
+  And the output contains "0 published pack(s)"
+  When I run "--json package search"
+  Then it succeeds
+  And the field "status" is "discovered"
+  When I run "package search python claude"
+  Then it is refused
+
 Scenario: an init is not built without a builder or its sources
   When I run "base build-init --sources absent --config absent init"
   Then it is refused

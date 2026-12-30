@@ -741,10 +741,30 @@ int main(void)
 "##,
     )
     .expect("write image record harness");
+    // A 39-bit kernel (Raspberry Pi 4) has no room for AddressSanitizer's heap.
+    let probe = work.join("probe.c");
+    fs::write(&probe, "int main(void){return 0;}").expect("write sanitizer probe");
+    let probed = Command::new("cc")
+        .arg("-fsanitize=address")
+        .arg(&probe)
+        .arg("-o")
+        .arg(&binary)
+        .status()
+        .expect("compile sanitizer probe");
+    assert!(probed.success(), "compile with AddressSanitizer");
+    let started = Command::new(&binary).output().expect("run sanitizer probe");
+    let sanitizers = if String::from_utf8_lossy(&started.stderr).contains("sanitizer_allocator") {
+        eprintln!(
+            "AddressSanitizer cannot start on this kernel; checking undefined behaviour only"
+        );
+        "-fsanitize=undefined"
+    } else {
+        "-fsanitize=address,undefined"
+    };
     let compiled = Command::new("cc")
         .current_dir(root)
         .args(["-std=c17", "-Wall", "-Wextra", "-Werror"])
-        .args(["-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
+        .args([sanitizers, "-fno-sanitize-recover=all"])
         .args(["-I", "tools/boot-bundle"])
         .arg(&harness)
         .args(["-lz", "-o"])
