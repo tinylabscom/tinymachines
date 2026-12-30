@@ -15,7 +15,7 @@ bootstrap:
     bash proofs/check.sh --bootstrap
 
 # Build the optimized CLI without optional exporters.
-build:
+build: && _sign
     cargo build --locked --release
 
 # Build the optimized CLI with the FIPS-validated crypto module. Linux only.
@@ -23,8 +23,17 @@ build-fips:
     cargo build --locked --release --features fips
 
 # Build the optimized CLI with the opt-in OTLP path.
-build-otlp:
+build-otlp: && _sign
     cargo build --locked --release --features otlp
+
+# macOS refuses to start a VM from a binary without the hypervisor entitlement.
+[private]
+_sign:
+    #!/bin/sh
+    set -eu
+    if [ "$(uname -sm)" = "Darwin arm64" ]; then
+        codesign --force --sign - --entitlements crates/tm-vmm/examples/hvf.entitlements "${CARGO_TARGET_DIR:-target}/release/tinymachine"
+    fi
 
 # Check readiness using a development-entitled copy on Apple Silicon.
 [positional-arguments]
@@ -217,7 +226,7 @@ clean-bitbake-fixtures:
     printf 'Removed the BitBake builder from %s.\n' "$store"
 
 # Build the Nix builder here and select it for `build` and `run`, on Apple Silicon.
-builder:
+builder: && _sign
     #!/bin/sh
     set -eu
     home="${TINYMACHINES_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/tinymachines}"
@@ -342,7 +351,7 @@ _coverage mode:
         if ! verify_fixtures; then
             # Build our own fixtures, but never replace ones the caller supplied.
             case "$bad" in "$fixtures"/*) ;; *) exit 1 ;; esac
-            printf 'Preparing coverage fixtures in %s. The first build of the kernels takes about 25 minutes; the results use up to about 7 GB.\n' "$store" >&2
+            printf 'Preparing coverage fixtures in %s. The first build of the kernels takes about 20 minutes; the results use up to about 7 GB.\n' "$store" >&2
             # Once someone has built the BitBake builder, keep renewing it.
             if [ -d "$store/stage/base-bitbake" ]; then partial=; fi
             bash tools/seed/coverage-fixtures.sh ${partial:+--without-bitbake} "$store"
