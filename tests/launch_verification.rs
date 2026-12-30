@@ -1187,61 +1187,74 @@ fn composed_packs_need_an_embedded_base_current_trust_and_their_memory_minimum()
         application: &machine,
         boot_bundle: None,
     };
-    let verify = |memory: Option<u32>| -> Result<_, Box<dyn Error>> {
-        let application = tm_package::seal_fixture_with_packs(
-            GuestArch::Aarch64,
-            b"app",
-            fixture.boot_pin,
-            &fixture.app_key.secret,
-            &[tm_package::pack::PackEvidence {
-                manifest: manifest.as_bytes(),
-                signature: signature.as_ref(),
-            }],
-            memory.map(TryInto::try_into).transpose()?,
-        )?;
-        fs::write(
-            &machine,
-            tm_runtime::machine::MachineMembers {
-                application: &application,
-                boot_base: &fs::read(&fixture.boot)?,
-            }
-            .encode()?,
-        )?;
-        let trust = LaunchTrust {
-            expected_application: PackageDigest::of(&application),
-            packs: &packs,
-            ..fixture.policy()
-        };
-        // A composed application is never paired with a sidecar base.
-        let sidecar = LaunchRequest {
-            application: &fixture.dir.0.join("sidecar.app"),
-            boot_bundle: Some(&fixture.boot),
-        };
-        fs::write(sidecar.application, &application)?;
-        assert!(matches!(
-            verify_for_launch(
-                &sidecar,
+    let sealed =
+        |manifest: &str, signature: &[u8], memory: Option<u32>| -> Result<_, Box<dyn Error>> {
+            let application = tm_package::seal_fixture_with_packs(
+                GuestArch::Aarch64,
+                b"app",
+                fixture.boot_pin,
+                &fixture.app_key.secret,
+                &[tm_package::pack::PackEvidence {
+                    manifest: manifest.as_bytes(),
+                    signature,
+                }],
+                memory.map(TryInto::try_into).transpose()?,
+            )?;
+            fs::write(
+                &machine,
+                tm_runtime::machine::MachineMembers {
+                    application: &application,
+                    boot_base: &fs::read(&fixture.boot)?,
+                }
+                .encode()?,
+            )?;
+            let trust = LaunchTrust {
+                expected_application: PackageDigest::of(&application),
+                packs: &packs,
+                ..fixture.policy()
+            };
+            // A composed application is never paired with a sidecar base.
+            let sidecar = LaunchRequest {
+                application: &fixture.dir.0.join("sidecar.app"),
+                boot_bundle: Some(&fixture.boot),
+            };
+            fs::write(sidecar.application, &application)?;
+            assert!(matches!(
+                verify_for_launch(
+                    &sidecar,
+                    &trust,
+                    &fixture.dir.0,
+                    &fixture.evidence_key.secret
+                ),
+                Err(VerifyLaunchError::Refused {
+                    reason: Refusal::ApplicationUnverified,
+                    ..
+                })
+            ));
+            Ok(verify_for_launch(
+                &request,
                 &trust,
                 &fixture.dir.0,
-                &fixture.evidence_key.secret
-            ),
-            Err(VerifyLaunchError::Refused {
-                reason: Refusal::ApplicationUnverified,
-                ..
-            })
-        ));
-        Ok(verify_for_launch(
-            &request,
-            &trust,
-            &fixture.dir.0,
-            &fixture.evidence_key.secret,
-        )
-        .map(drop)
-        .map_err(|error| match error {
-            VerifyLaunchError::Refused { reason, .. } => Some(reason),
-            VerifyLaunchError::EvidenceUnavailable { .. } => None,
-        }))
+                &fixture.evidence_key.secret,
+            )
+            .map(drop)
+            .map_err(|error| match error {
+                VerifyLaunchError::Refused { reason, .. } => Some(reason),
+                VerifyLaunchError::EvidenceUnavailable { .. } => None,
+            }))
+        };
+    let verify = |memory: Option<u32>| -> Result<_, Box<dyn Error>> {
+        sealed(&manifest, signature.as_ref(), memory)
     };
+    // A machine built before packs had versions says what to do about it.
+    let unversioned = manifest.replace("pack_version = '1'\n", "");
+    let old = key
+        .sign_msg(&[b"tinymachines/pack/manifest/v1\0", unversioned.as_bytes()].concat())
+        .map_err(|_| "fixture signature")?;
+    assert_eq!(
+        sealed(&unversioned, old.as_ref(), Some(64))?,
+        Err(Some(Refusal::OlderPack))
+    );
     assert_eq!(verify(Some(64))?, Ok(()));
     for too_small in [None, Some(32)] {
         assert_eq!(

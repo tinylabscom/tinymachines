@@ -15,7 +15,7 @@ pub enum Error {
     Version,
     /// Invalid or unsupported manifest fields.
     Manifest,
-    /// A pack signed before packs carried their publisher's key.
+    /// A pack signed before packs carried their publisher's key and version.
     OlderPack,
     /// Invalid, missing, stale or revoking trust evidence.
     TrustEvidence,

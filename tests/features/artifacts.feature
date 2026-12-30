@@ -158,8 +158,10 @@ Scenario: a publisher's pack is installed once its key ID is given
   Then it is refused
   And the output contains "already names a pack tools"
   When I run "package seal-pack --pack-version 1 --name more --publisher tools-publisher --arch x86_64 --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 more.tinypack"
-  And I run "package install more.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
+  Then the output contains "version: 1"
+  When I run "package install more.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
   Then it succeeds
+  And the output contains "installed pack more 1 from tools-publisher"
   When I run "package seal --program script --pack more --pack typed --config owner/owner-build.toml more.tinymachine"
   Then it succeeds
 

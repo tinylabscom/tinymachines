@@ -249,8 +249,10 @@ picks between two packs. `--env NAME=VALUE` gives a value the application
 accepts. Arguments and values are stored in the machine, where anyone holding it
 can read them, so never pass a credential. A publisher declares applications with
 `package seal-pack --applications FILE`, a TOML list of `[[application]]`
-tables. Every pack is sealed with `--pack-version VERSION`. Another version of an
-installed pack is refused until its `[pack_sources]` entry is removed. No published pack declares one yet.
+tables. No published pack declares one yet.
+
+Every pack is sealed with `--pack-version VERSION`. Another version of an
+installed pack is refused until its `[pack_sources]` entry is removed.
 
 It adds the pack, seals the script with it, signs the machine with this
 machine's key and runs it. A publisher not yet trusted here is shown with its
