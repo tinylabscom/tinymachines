@@ -743,4 +743,43 @@ mod tests {
         assert!(tls("registry.example").is_ok());
         assert!(tls("not a name").is_err());
     }
+
+    #[test]
+    fn a_damaged_answer_is_bounded() {
+        for seed in [
+            "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nabc",
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3;x\r\nabc\r\n0\r\nt: u\r\n\r\n",
+        ] {
+            crate::fuzz_support::fuzz(seed.as_bytes(), |bytes| {
+                let Ok(response) = read(bytes) else { return };
+                let mut got = 0;
+                let _ = response.body(64, &mut |part| {
+                    got += part.len();
+                    Ok(())
+                });
+                assert!(got <= 64, "{bytes:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_damaged_url_or_redirect_keeps_its_parts_clean() {
+        let base = url("https://a:5/b/c?d=/e");
+        for seed in ["https://u.example:8443/a/b?c=d#e", "//x/y", "/y?z", "../y"] {
+            crate::fuzz_support::fuzz(seed.as_bytes(), |bytes| {
+                let Ok(text) = std::str::from_utf8(bytes) else {
+                    return;
+                };
+                for url in [Url::parse(text), base.join(text)].into_iter().flatten() {
+                    // Both are written into the request as they stand.
+                    for part in [url.authority(), url.path] {
+                        assert!(
+                            !part.contains(|c: char| c.is_whitespace() || c.is_control()),
+                            "{text:?}"
+                        );
+                    }
+                }
+            });
+        }
+    }
 }

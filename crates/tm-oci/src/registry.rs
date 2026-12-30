@@ -843,4 +843,16 @@ pub(crate) mod tests {
         registry.request = Duration::from_millis(300);
         times_out(registry, &server);
     }
+
+    #[test]
+    fn a_damaged_challenge_does_not_panic() {
+        let seed = br#"realm="https://a/token",service="r",scope="repository:a:pull""#;
+        crate::fuzz_support::fuzz(seed, |bytes| {
+            let text = String::from_utf8_lossy(bytes);
+            for name in ["realm", "service", "scope"] {
+                let value = parameter(&text, name);
+                assert!(value.is_none_or(|v| text.contains(v)), "{text:?}");
+            }
+        });
+    }
 }

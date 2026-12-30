@@ -348,4 +348,41 @@ mod tests {
             refused(&format!("alpine@{digest}"));
         }
     }
+
+    #[test]
+    fn a_damaged_name_is_refused_or_stays_in_its_parts() {
+        for seed in [
+            "alpine",
+            "ghcr.io/a/b:v1.2",
+            "localhost:5000/a__b/c-d@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "[::1]:5000/a:latest",
+        ] {
+            crate::fuzz_support::fuzz(seed.as_bytes(), |bytes| {
+                let Ok(text) = std::str::from_utf8(bytes) else {
+                    return;
+                };
+                let Ok(image) = ImageReference::parse(text) else {
+                    return;
+                };
+                // These go into URLs and cache file names.
+                let parts = [&image.registry, &image.repository];
+                for part in parts.into_iter().chain(&image.tag).chain(&image.digest) {
+                    assert!(!part.is_empty(), "{text:?}");
+                    assert!(
+                        !part.contains(|c: char| c.is_whitespace()
+                            || c.is_control()
+                            || "?#%\\".contains(c)),
+                        "{text:?}"
+                    );
+                }
+                assert!(
+                    image
+                        .repository
+                        .split('/')
+                        .all(|p| !["", ".", ".."].contains(&p)),
+                    "{text:?}"
+                );
+            });
+        }
+    }
 }

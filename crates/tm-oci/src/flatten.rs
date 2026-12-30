@@ -1695,4 +1695,82 @@ pub(crate) mod tests {
         let opaque = Layer::new().file(".wh..wh..opq", "");
         assert!(listing("aufs-opaque", vec![old, opaque]).is_empty());
     }
+
+    /// Gives each header its right checksum again, so that damage to the other
+    /// fields reaches the code that reads them.
+    fn seal(layer: &mut [u8]) {
+        for header in layer.as_chunks_mut::<512>().0 {
+            if &header[257..262] == b"ustar" {
+                header[148..156].fill(b' ');
+                let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+                header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_layer_is_refused_or_makes_a_disk() {
+        let under = Layer::new()
+            .dir("etc")
+            .file("etc/passwd", "root:x:0:0::/root:/bin/sh\n")
+            .dir("a")
+            .file("a/b", "1")
+            .symlink("l", "a")
+            .bytes();
+        let long = "n".repeat(120);
+        let over = Layer::new()
+            .file("a/.wh.b", "")
+            .file("a/.wh..wh..opq", "")
+            .file("l/c", "2")
+            .hardlink("h", "a/c")
+            .pax(&[("path", b"p/q"), ("linkpath", b"a"), ("uid", b"7")])
+            .symlink("s", "t")
+            .add(
+                Kind::GNULongName,
+                "././@LongLink",
+                "",
+                long.as_bytes(),
+                |_| {},
+            )
+            .dir("x")
+            .bytes();
+        let spool = Spool::new("flatten-fuzz");
+        // Trees are files, so only every twentieth case is run.
+        let mut case = 0_u32;
+        let mut check = |layer: &[u8]| {
+            case += 1;
+            if !case.is_multiple_of(20) {
+                return;
+            }
+            let mut tree = Tree::new(&spool.0);
+            tree.apply(under.as_slice()).unwrap();
+            if tree.apply(layer).is_ok() {
+                // What the merge accepts, the writer must take or refuse.
+                let _ = emit_image(tree.into_nodes(), &BuildOptions::default(), |_, _| Ok(()));
+            }
+            for entry in std::fs::read_dir(&spool.0).unwrap() {
+                std::fs::remove_file(entry.unwrap().path()).unwrap();
+            }
+        };
+        let mut layer = Vec::new();
+        crate::fuzz_support::fuzz(&over, |bytes| {
+            layer.clear();
+            layer.extend_from_slice(bytes);
+            seal(&mut layer);
+            check(&layer);
+        });
+        let gzipped = {
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+            std::io::Write::write_all(&mut gzip, &over).unwrap();
+            gzip.finish().unwrap()
+        };
+        crate::fuzz_support::fuzz(&gzipped, |bytes| {
+            layer.clear();
+            let limit = 1 << 20;
+            let mut decoder = std::io::Read::take(flate2::read::MultiGzDecoder::new(bytes), limit);
+            if std::io::Read::read_to_end(&mut decoder, &mut layer).is_ok() {
+                check(&layer);
+            }
+        });
+    }
 }
