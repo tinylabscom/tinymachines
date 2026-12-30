@@ -39,7 +39,7 @@ pub use managed::{LogChunk, ManagedRunError, RunHandle, RunState, RunSummary};
 #[cfg(unix)]
 pub use packs::{
     InstalledPack, PackPublisher, add_pack, add_published_pack, claimed_applications, install_pack,
-    pack_names,
+    pack_names, search_packs,
 };
 #[cfg(unix)]
 pub use senders::SenderList;
