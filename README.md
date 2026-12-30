@@ -960,9 +960,10 @@ needed. Missing prerequisites fail the selected suite; they do not downgrade it.
 Linux profiles include parent-side setup, not counters from pre-exec children
 that terminate with `_exit`.
 
-**Workspace checks** and **Linux coverage** run on GitHub's runners for pull
-requests, and on self-hosted Linux x86-64 runners for the merge queue and `main`,
-so that the queue does not wait behind pull requests. Each of ours needs a C and
+**Workspace checks** run on GitHub's runners for pull requests, and on
+self-hosted Linux x86-64 runners for the merge queue and `main`, so that the queue
+does not wait behind pull requests. **Linux coverage** always uses ours, except for
+fork and Dependabot pull requests, which use GitHub's for both. Each of ours needs a C and
 C++ compiler, CMake, curl and git, and a service that runs as an ordinary user:
 the checks refuse root. The workflow keeps its own Rust, Go and crate downloads
 in the runner's tool cache. If the runners are down, set the repository Actions

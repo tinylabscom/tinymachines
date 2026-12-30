@@ -69,8 +69,12 @@ jobs:
 
   coverage:
     name: Linux coverage
+    # Not GitHub's for our own pull requests: without warm VMs its runners fall
+    # just short of the coverage floor.
     runs-on: >-
-      ${{ fromJSON(github.event_name == 'pull_request' && '"ubuntu-24.04"' ||
+      ${{ fromJSON((github.event_name == 'pull_request' &&
+      (github.event.pull_request.head.repo.full_name != github.repository ||
+      github.event.pull_request.user.login == 'dependabot[bot]')) && '"ubuntu-24.04"' ||
       vars.TM_LINUX_RUNNER || '["self-hosted", "Linux", "X64"]') }}
     timeout-minutes: 30
     steps:
