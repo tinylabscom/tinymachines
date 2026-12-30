@@ -251,6 +251,14 @@ fn vmm_args(cmd: &mut Command, payload: Payload) {
 pub(super) mod negative_qualification;
 
 pub(super) fn launch(program: &Path, state: &StateDir, payload: Payload) -> io::Result<Process> {
+    // A program that does not answer the setup argument runs from its start
+    // instead. If that launches, it would start itself again without end.
+    if std::env::args_os().nth(1).as_deref() == Some(namespace::SANDBOX_SETUP_ARG.as_ref()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this program does not answer the sandbox setup argument",
+        ));
+    }
     // What the pinned process must be running once setup is over.
     let executable = fs::File::open(match payload {
         Payload::Readiness => program.into(),
@@ -593,6 +601,24 @@ mod tests {
             assert_eq!(probe(&root.path, &program).unwrap_err().kind(), expected);
             assert_eq!(fs::read_dir(&root.path).expect("read root").count(), 0);
         }
+    }
+
+    /// Like any test binary, this one runs its tests when started as the setup.
+    #[test]
+    fn a_program_started_as_the_setup_does_not_start_another() {
+        if std::env::args().nth(1).as_deref() == Some(namespace::SANDBOX_SETUP_ARG) {
+            let error = probe(&std::env::temp_dir(), Path::new("/usr/bin/false")).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            return;
+        }
+        let name = "a_program_started_as_the_setup_does_not_start_another";
+        let nested = Command::new(SELF)
+            .args([namespace::SANDBOX_SETUP_ARG, name])
+            .output()
+            .expect("run this test binary");
+        let output = String::from_utf8_lossy(&nested.stdout);
+        assert!(nested.status.success(), "{output}");
+        assert!(output.contains("1 passed"), "{output}");
     }
 
     #[test]
