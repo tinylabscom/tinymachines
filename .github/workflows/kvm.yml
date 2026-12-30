@@ -57,4 +57,7 @@ jobs:
       - run: just bdd
       - name: Boot the README example with one command
         run: test "$(just run < /dev/null)" = hello
+      # Uses the base the step above made. Pulls from Docker Hub.
+      - name: Run public images
+        run: just images
       - run: just sandbox-vms
