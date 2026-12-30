@@ -938,7 +938,7 @@ fn leaf_name(path: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{BuildOptions, Node, Owner, emit_image};
@@ -960,10 +960,10 @@ mod tests {
     }
 
     /// A directory of host files, removed on drop.
-    struct Spool(PathBuf);
+    pub(crate) struct Spool(pub(crate) PathBuf);
 
     impl Spool {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("tm-oci-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&dir).expect("spool");
             Self(dir)

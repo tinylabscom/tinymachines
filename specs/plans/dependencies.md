@@ -14,6 +14,7 @@ Each direct external dependency and why this repository does not write it.
 | serde | Typed decoding of configuration, manifests and receipts. |
 | serde_json | Machine-readable output and local control messages. |
 | sha2 | SHA-384 for the required UOR content address in `tm-contract`, which must also build for Wasm. |
+| tar | Parses the tar headers, long names and PAX records of an image's layers. Only its reader is used; it never writes to the host. |
 | toml | Parses operator and project configuration. |
 | tracing | Span and event interface for diagnostics. |
 | tracing-subscriber | Formats and filters local traces. |

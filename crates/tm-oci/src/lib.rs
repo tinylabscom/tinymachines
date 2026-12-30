@@ -1,11 +1,13 @@
 //! Turns a public OCI image into an ext4 disk a TinyMachine can boot.
 
 pub mod ext4;
+mod flatten;
 mod manifest;
 mod reference;
 
 use std::path::PathBuf;
 
+pub use flatten::Tree;
 pub use manifest::{
     ContentDescriptor, ImageIndexManifest, ImageManifest, ManifestDescriptor, OciManifest,
     PlatformDescriptor,
@@ -66,6 +68,30 @@ pub enum Error {
         /// Why reading failed; `None` when the file is longer than planned.
         error: Option<std::io::Error>,
     },
+    /// A layer is not a readable tar.
+    BadLayer(std::io::Error),
+    /// A layer entry is of a kind, or has a field, that is not accepted.
+    BadEntry {
+        /// Its path in the image.
+        path: String,
+        /// What is wrong with it.
+        why: &'static str,
+    },
+    /// A path is longer than Linux can open. Only the length is reported.
+    PathTooLong {
+        /// Bytes in the path.
+        len: usize,
+    },
+    /// The layers hold more entries than this many.
+    TooManyEntries {
+        /// The limit.
+        limit: u64,
+    },
+    /// The layers hold more bytes than this many.
+    TooManyBytes {
+        /// The limit.
+        limit: u64,
+    },
     /// Reading or writing a host file failed.
     Io(std::io::Error),
 }
@@ -104,6 +130,13 @@ impl std::fmt::Display for Error {
             Error::BadSymlinkTarget { len } => {
                 write!(f, "bad symlink target of {len} bytes")
             }
+            Error::BadLayer(error) => write!(f, "bad image layer: {error}"),
+            Error::BadEntry { path, why } => write!(f, "bad layer entry {path:?}: {why}"),
+            Error::PathTooLong { len } => write!(f, "a path of {len} bytes is too long"),
+            Error::TooManyEntries { limit } => {
+                write!(f, "image has more than {limit} files and folders")
+            }
+            Error::TooManyBytes { limit } => write!(f, "image unpacks to over {limit} bytes"),
             Error::Io(error) => error.fmt(f),
         }
     }
