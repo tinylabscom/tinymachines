@@ -176,13 +176,22 @@ impl Evidence {
 
 /// This user's application signing key, made and recorded on first use.
 pub fn app_signing_key() -> io::Result<Vec<u8>> {
-    let state = local_root(LocalTree::State)?;
-    private_root(&state)?;
+    Ok(own_key(chosen_home().as_deref(), "app")?.1)
+}
+
+/// This user's signing key for `role` under `home`, made and recorded on first
+/// use: the directory of keys, its stored form and its signer.
+pub(crate) fn own_key(
+    home: Option<&Path>,
+    role: &str,
+) -> io::Result<(PathBuf, Vec<u8>, crate::Signer)> {
+    let state = root_in(home, LocalTree::State)?;
+    private_root_in(&state, home.is_some())?;
     let keys = state.join("keys");
     private_dir(&keys)?;
-    let (key, _, _) = signing_identity(&keys, "app", |_, created| record(created))?;
+    let (key, _, signer) = signing_identity(&keys, role, |_, created| record_in(home, created))?;
     sync_directory(&keys)?;
-    Ok(key)
+    Ok((keys, key, signer))
 }
 
 /// This user's sender key, which signs what is sent from here. A machine
@@ -303,24 +312,29 @@ pub fn create_key(secret: &Path, public: &Path) -> io::Result<(PackageDigest, &'
 /// that trust file and whether this call wrote it.
 #[cfg(unix)]
 pub fn enroll_developer() -> io::Result<(PathBuf, bool)> {
-    let keys = keys_dir()?;
-    let (key, _, _) = signing_identity(&keys, "app", |_, created| record(created))?;
-    sync_directory(&keys)?;
+    let home = chosen_home();
+    let (keys, _, signer) = own_key(home.as_deref(), "app")?;
     let trust = keys.join("app.trust");
-    if fs::symlink_metadata(&trust).is_ok() {
-        private_file(&trust)?;
-        return Ok((trust, false));
+    let written = enroll_own(home.as_deref(), &trust, "fixture", &signer)?;
+    Ok((trust, written))
+}
+
+/// Trust `signer`, a key [`own_key`] made, as `publisher` in the file `trust`,
+/// unless the file is there. Returns whether this call wrote it.
+#[cfg(unix)]
+pub(crate) fn enroll_own(
+    home: Option<&Path>,
+    trust: &Path,
+    publisher: &str,
+    signer: &crate::Signer,
+) -> io::Result<bool> {
+    if fs::symlink_metadata(trust).is_ok() {
+        private_file(trust)?;
+        return Ok(false);
     }
-    let signer = crate::Signer::load(&key).map_err(|_| invalid("invalid local app signer"))?;
     // `check` accepts anything: this machine made the key.
-    enroll(
-        chosen_home().as_deref(),
-        &trust,
-        "fixture",
-        signer.public_key().as_slice(),
-        |_| Ok(()),
-    )?;
-    Ok((trust, true))
+    enroll(home, trust, publisher, signer.public_key(), |_| Ok(()))?;
+    Ok(true)
 }
 
 /// Write a trust file at `trust` for the holder of `public_key` as `publisher`,
@@ -379,15 +393,6 @@ pub fn developer_dir() -> io::Result<PathBuf> {
     let dir = state.join("dev");
     private_dir(&dir)?;
     Ok(dir)
-}
-
-#[cfg(unix)]
-fn keys_dir() -> io::Result<PathBuf> {
-    let state = local_root(LocalTree::State)?;
-    private_root(&state)?;
-    let keys = state.join("keys");
-    private_dir(&keys)?;
-    Ok(keys)
 }
 
 /// Load or create a local signer, returned with its stored form and, when

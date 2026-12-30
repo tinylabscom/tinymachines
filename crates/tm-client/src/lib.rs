@@ -14,12 +14,14 @@ pub use tm_audit::{
 pub use tm_build::rootfs::{MAX_ROOTFS_BYTES, PreparedRootfs};
 pub use tm_build::{
     BuildEvidenceError, BuildOverrides, BuilderSeal, BuiltApplication, BuiltBase, BuiltInit,
-    OperatorTrust, PackContents, PackSeal, ProgramSelection, SealedBuilder, SealedMachine,
-    SealedPack,
+    ImageRoot, OperatorTrust, PackContents, PackSeal, ProgramSelection, SealedBuilder,
+    SealedMachine, SealedPack,
 };
 pub use tm_keys::{
     Error as KeyError, MAX_KEY_BYTES, PUBLIC_KEY_LEN, Signer, generate as generate_key,
 };
+#[cfg(unix)]
+mod image;
 #[cfg(unix)]
 mod ipc;
 pub mod local;
@@ -240,7 +242,10 @@ impl Client {
         owner_config: &Path,
         selection: ProgramSelection<'_>,
     ) -> Result<SealedMachine, BuildEvidenceError> {
-        let sealed = tm_build::seal_program(program, owner_config, selection)?;
+        self.sealed(tm_build::seal_program(program, owner_config, selection)?)
+    }
+
+    fn sealed(&self, sealed: SealedMachine) -> Result<SealedMachine, BuildEvidenceError> {
         self.record(Operation::MachineBuilt {
             application: sealed.application.to_string(),
             base: sealed.base.to_string(),

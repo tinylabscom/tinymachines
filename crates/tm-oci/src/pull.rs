@@ -1,14 +1,16 @@
 //! Turns an image name into a disk and a launch record, kept in a cache.
 //!
-//! The cache holds `<manifest digest>/{root.ext4,record}`, and in `refs` the
+//! The cache holds `<manifest digest>/{root.ext4,record}`, where `tm-client` adds
+//! the disk it signed as `root.tinypack`, and in `refs` the
 //! digest each name and architecture last led to. Both are renamed into place
 //! whole. `partial` is the pull under way, by whoever holds `lock`.
 
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, BufReader, Read, Seek};
-use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use flate2::bufread::MultiGzDecoder;
 
 use crate::ext4::{BuildOptions, emit_image};
@@ -16,8 +18,8 @@ use crate::reference::validate_digest;
 use crate::registry::sha256;
 use crate::{Error, ImageReference, PlatformDescriptor, Registry, Tree, launch_record};
 
-/// The longest software disk a machine takes, as in `tm-package`.
-const MAX_DISK: u64 = 512 << 20;
+/// The longest disk [`pull`] makes: `tm-client` checks it is what a machine takes.
+pub const MAX_DISK: u64 = 512 << 20;
 /// Most bytes all layers may unpack to. Over what [`Tree`] accepts, headers
 /// included: it stops what a layer holds after its tar ends.
 const MAX_UNPACKED: u64 = 4 << 30;
@@ -39,7 +41,8 @@ pub struct Image {
 ///
 /// # Errors
 /// Fails if the image is refused or cannot be downloaded, and if `cache` exists
-/// and other users may enter it. The cache then holds what it held before.
+/// and belongs to another user or lets one in. The cache then holds what it held
+/// before.
 pub fn pull(reference: &str, arch: &str, cache: &Path, fresh: bool) -> Result<Image, Error> {
     let image = ImageReference::parse(reference)?;
     pull_from(&Registry::new(), &image, arch, cache, fresh, MAX_DISK)
@@ -218,6 +221,26 @@ fn make_private(path: &Path) -> Result<(), Error> {
         return Err(Error::Io(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{path:?} is open to other users; make its mode 0700"),
+        )));
+    }
+    check_owner(path)
+}
+
+/// Refuses a directory of another user, who could change what is in it. Only
+/// root gets this far into a private one.
+fn check_owner(path: &Path) -> Result<(), Error> {
+    // A file made now is this user's; one found there, such as `lock`, may not be.
+    let mut nonce = [0; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| io::Error::other("no random name for a file"))?;
+    let probe = path.join(format!(".owner-{:032x}", u128::from_be_bytes(nonce)));
+    let own = File::create_new(&probe)?.metadata()?.uid();
+    fs::remove_file(&probe)?;
+    if fs::metadata(path)?.uid() != own {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{path:?} belongs to another user"),
         )));
     }
     Ok(())
@@ -551,6 +574,29 @@ mod tests {
             assert!(matches!(got, Err(Error::Io(_))), "{got:?}");
         }
         assert_eq!(world.requests(), 0);
+    }
+
+    #[test]
+    fn a_directory_of_another_user_is_refused() {
+        let own = Spool::new("owner");
+        check_owner(&own.0).unwrap();
+        assert_eq!(std::fs::read_dir(&own.0).unwrap().count(), 0);
+        // Root's, and anyone may write in it. The mode check comes before this one.
+        let shared = Path::new("/tmp");
+        let uid = |path: &Path| std::fs::metadata(path).unwrap().uid();
+        if uid(shared) != uid(&own.0) {
+            let error = check_owner(shared).unwrap_err().to_string();
+            assert!(error.contains("another user"), "{error}");
+        }
+    }
+
+    #[test]
+    fn too_many_bytes_names_the_disk_limit_too() {
+        let text = Error::TooManyBytes { limit: 1 << 30 }.to_string();
+        assert!(
+            text.contains("1073741824") && text.contains("536870912"),
+            "{text}"
+        );
     }
 
     /// The names in a layer read with room for `left` unpacked bytes.

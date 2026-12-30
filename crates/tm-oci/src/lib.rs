@@ -17,7 +17,7 @@ pub use manifest::{
     ContentDescriptor, ImageIndexManifest, ImageManifest, ManifestDescriptor, OciManifest,
     PlatformDescriptor,
 };
-pub use pull::{Image, pull};
+pub use pull::{Image, MAX_DISK, pull};
 pub use record::launch_record;
 pub use reference::ImageReference;
 pub use registry::{Registry, Resolved};
@@ -210,7 +210,10 @@ impl std::fmt::Display for Error {
             Error::TooManyEntries { limit } => {
                 write!(f, "image has more than {limit} files and folders")
             }
-            Error::TooManyBytes { limit } => write!(f, "image unpacks to over {limit} bytes"),
+            Error::TooManyBytes { limit } => write!(
+                f,
+                "image unpacks to over {limit} bytes; its disk may have at most {MAX_DISK}"
+            ),
             Error::Unreachable { host, error } => write!(f, "cannot download from {host}: {error}"),
             Error::Forbidden { host, why } => write!(f, "refusing to connect to {host}: {why}"),
             Error::Status { host, code } => write!(f, "{host} answered HTTP {code}"),

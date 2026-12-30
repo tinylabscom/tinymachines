@@ -26,6 +26,8 @@ pub enum BuildEvidenceError {
     ImageBase,
     /// An image launch record has no disk pack whose signed name is `root`.
     ImageRoot,
+    /// This machine could not sign a pulled image, or its cached files changed since.
+    Image(io::Error),
     /// A pack selector does not name an independently provisioned pack.
     PackUnavailable,
     /// Missing, malformed or incompatible owner configuration or builder manifest.
@@ -102,7 +104,7 @@ impl fmt::Display for BuildEvidenceError {
             Self::Program => "the program is not a Linux ELF for the selected base, a #! script, or an image record",
             Self::Entrypoint => "builder output is not a supported static Linux entrypoint",
             Self::Scratch(_) => "could not prepare private disposable builder scratch",
-            Self::Unrecorded(error) => return error.fmt(f),
+            Self::Unrecorded(error) | Self::Image(error) => return error.fmt(f),
             Self::Input(path, kind) => {
                 f.write_str("cannot read ")?;
                 // A project can name a path, so it must not drive the terminal.
@@ -131,7 +133,10 @@ impl fmt::Display for BuildEvidenceError {
 impl std::error::Error for BuildEvidenceError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(error) | Self::Scratch(error) | Self::Unrecorded(error) => Some(error),
+            Self::Io(error)
+            | Self::Scratch(error)
+            | Self::Unrecorded(error)
+            | Self::Image(error) => Some(error),
             Self::Config(error) => Some(error),
             Self::ArtifactTrust(error) => Some(error),
             Self::Rootfs(error) => Some(error),

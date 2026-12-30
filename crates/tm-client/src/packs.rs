@@ -321,7 +321,7 @@ fn install(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -363,7 +363,12 @@ mod tests {
             body: &[u8],
         ) -> (PathBuf, Vec<u8>) {
             let rootfs = self.0.join("rootfs.cpio");
-            fs::write(&rootfs, cpio(body)).unwrap();
+            let files = [
+                ("opt", 0o040_755, &[][..]),
+                ("opt/tinymachine", 0o040_755, &[]),
+                ("opt/tinymachine/tool", 0o100_755, body),
+            ];
+            fs::write(&rootfs, cpio(&files)).unwrap();
             let mut sealed = tm_build::seal_pack(
                 &PackSeal {
                     name,
@@ -420,7 +425,7 @@ mod tests {
         }
     }
 
-    fn host() -> GuestArch {
+    pub(crate) fn host() -> GuestArch {
         if cfg!(target_arch = "aarch64") {
             GuestArch::Aarch64
         } else {
@@ -437,17 +442,12 @@ mod tests {
         )
     }
 
-    fn cpio(body: &[u8]) -> Vec<u8> {
+    pub(crate) fn cpio(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
         let mut output = Vec::new();
-        for (name, mode, data) in [
-            ("opt", 0o040_755, &[][..]),
-            ("opt/tinymachine", 0o040_755, &[]),
-            ("opt/tinymachine/tool", 0o100_755, body),
-            ("TRAILER!!!", 0, &[]),
-        ] {
+        for (name, mode, data) in entries.iter().chain(&[("TRAILER!!!", 0, &[][..])]) {
             let mut header = String::from("070701");
             let (size, name_len) = (data.len() as u32, name.len() as u32 + 1);
-            for field in [0, mode, 0, 0, 1, 0, size, 0, 0, 0, 0, name_len, 0] {
+            for field in [0, *mode, 0, 0, 1, 0, size, 0, 0, 0, 0, name_len, 0] {
                 header.push_str(&format!("{field:08x}"));
             }
             output.extend(header.bytes().chain(name.bytes()).chain([0]));
