@@ -2366,17 +2366,21 @@ The guest startup change comes first, because the rest depends on it.
   of 100: median ready 122/124 ms against 126/125 ms cold fresh, 66/63 against
   62/63 ms cold repeat, 24/28 against 28/27 ms warm. Both had occasional slow
   launches.
-- [ ] Change the signed pack manifest once, before outside publishers exist.
-  It declares named applications (command, whether it takes arguments, and the
-  environment names it accepts; none by default, official packs included), what
-  it needs from the base, and a list of components and licenses. Pack identity
-  is `publisher/pack`, and the pack carries its publisher's public key.
-- [ ] The same manifest declares what a pack needs at run time: environment
-  names; other packs, each by publisher, name and key ID; and named services
-  with their ports. Refuse a missing one before boot by name. A required pack
-  is added by the same command only from installed packs, files given to it and
-  the sources of publishers already trusted, sits side by side, and needs its own publisher's trust. A credential is never
-  a declared environment value: it belongs to a service.
+- [ ] Require a signed pack version before outside publishers exist
+  ([design](plans/pack-version.md)). Pack identity is
+  `publisher/pack`, and the pack already carries its publisher's public key and
+  its named applications. No component and license list (owner, 2026-12-29):
+  nothing would read or check it, and a pack's disk carries its license texts.
+- [ ] Add what a pack needs, each field together with the code that enforces it,
+  as optional manifest fields: what it needs from the base, with the base
+  contract; and at run time, with forwarding: other packs, each by publisher,
+  name and key ID, and named services with their ports. Refuse a missing one
+  before boot by name. A required pack is added by the same command only from
+  installed packs, files given to it and the sources of publishers already
+  trusted, sits side by side, and needs its own publisher's trust. A credential
+  is never a declared environment value: it belongs to a service. This replaces
+  the earlier plan to change the manifest once: a field nothing checks would
+  promise what is not true, and an optional one leaves existing packs valid.
 - [ ] Prerequisites for forwarding, in either direction:
   - several vsock streams at once, with flow control, on HVF and Firecracker;
     the HVF device refuses a second stream today. The host treats everything
@@ -2452,8 +2456,8 @@ The guest startup change comes first, because the rest depends on it.
   `--pack python/3.14.11-r0` is the official publisher, from the releases of
   `tinylabscom/tinymachines-packs`; `publisher/pack/version` is anyone else;
   `./file.tinypack` is a local file. The guest architecture picks the variant.
-  - Sign the version into the pack manifest and refuse a download whose name or
-    version differs from the request. A published version never changes.
+  - Refuse a download whose name or signed version differs from the request.
+    A published version never changes.
   - With no version, take the newest the source lists and record the exact one.
     A source can withhold a newer version; only the signed revocation feed,
     still deferred, addresses a bad old one.
