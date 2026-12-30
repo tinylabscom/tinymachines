@@ -384,7 +384,7 @@ impl<R: Read> Read for Counted<R> {
 }
 
 /// One line without its terminator; `None` at a clean end of stream.
-fn read_line(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>, Error> {
+pub(crate) fn read_line(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>, Error> {
     let mut line = Vec::new();
     let n = reader
         .take(MAX_LINE as u64 + 1)
@@ -442,14 +442,14 @@ fn read_response(
 }
 
 /// Decodes HTTP/1.1 chunked framing.
-struct Chunked<R> {
+pub(crate) struct Chunked<R> {
     inner: R,
     left: u64,
     done: bool,
 }
 
 impl<R: BufRead> Chunked<R> {
-    fn new(inner: R) -> Self {
+    pub(crate) fn new(inner: R) -> Self {
         Self {
             inner,
             left: 0,
