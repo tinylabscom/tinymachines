@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 
-# One Mac: a new push replaces its pull request's old run. On main, the current run
+# One runner for pull requests and main: a new push replaces its pull request's old run. On main, the current run
 # finishes and only the newest waiting one is kept.
 concurrency:
   group: native-coverage-${{ github.event.pull_request.number || github.ref }}
@@ -52,7 +52,11 @@ jobs:
       vars.TM_NATIVE_COVERAGE == '1' &&
       (github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, macOS, ARM64, tinymachines-hvf]
+    # The merge queue has a runner of its own, so it never waits behind a pull request.
+    runs-on: >-
+      ${{ fromJSON(github.event_name == 'merge_group' &&
+      '["self-hosted", "macOS", "ARM64", "tinymachines-hvf-queue"]' ||
+      '["self-hosted", "macOS", "ARM64", "tinymachines-hvf"]') }}
     # The first run builds three kernels, which takes about 25 minutes.
     timeout-minutes: 60
     steps:
@@ -75,7 +79,9 @@ jobs:
           rustup component add llvm-tools
           # Kept apart so that main does not sign or boot what pull request code wrote.
           # Both run as one user, so this stops carry-over, not an attacker.
+          # The queue's runner can run beside the other, so it shares no directory.
           trust=pr
+          [ "$GITHUB_EVENT_NAME" != merge_group ] || trust=queue
           [ "$GITHUB_REF" != refs/heads/main ] || trust=main
           echo "TM_COVERAGE_FIXTURES=${TM_COVERAGE_FIXTURES:-$HOME/tinymachines-fixtures}/$trust" >> "$GITHUB_ENV"
       - name: Verify native runner and fixture configuration

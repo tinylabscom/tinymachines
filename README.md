@@ -960,17 +960,15 @@ needed. Missing prerequisites fail the selected suite; they do not downgrade it.
 Linux profiles include parent-side setup, not counters from pre-exec children
 that terminate with `_exit`.
 
-**Workspace checks** and **Linux coverage** run on self-hosted Linux x86-64
-runners. Each needs a C and C++ compiler, CMake, curl and git, and a service that
-runs as an ordinary user: the checks refuse root. The workflow keeps its own
-Rust, Go and crate downloads in the runner's tool cache, separately for pull
-requests and for `main`. Build output is kept between pull request runs only. Fork and Dependabot pull requests run on GitHub's
-runners instead, and skip the ARM64 tests, so that code nobody here wrote does not
-run on these machines before review. If the runners are down,
-pull requests wait for them; set the repository Actions variable
-`TM_LINUX_RUNNER` to `"ubuntu-24.04"`, quotes included, to use GitHub's instead.
-The warning below about unreviewed branch code applies to these machines too:
-a pull request can edit the workflow that routes it.
+**Workspace checks** and **Linux coverage** run on GitHub's runners for pull
+requests, and on self-hosted Linux x86-64 runners for the merge queue and `main`,
+so that the queue does not wait behind pull requests. Each of ours needs a C and
+C++ compiler, CMake, curl and git, and a service that runs as an ordinary user:
+the checks refuse root. The workflow keeps its own Rust, Go and crate downloads
+in the runner's tool cache. If the runners are down, set the repository Actions
+variable `TM_LINUX_RUNNER` to `"ubuntu-24.04"`, quotes included, to use GitHub's
+instead. The warning below about unreviewed branch code applies to these machines
+too: a pull request can edit the workflow that routes it.
 
 The **ARM64 Linux** workflow runs the workspace tests. On GitHub's runners it also
 runs the `landlock` fixture; Raspberry Pi OS builds its kernel without Landlock, so
@@ -992,8 +990,10 @@ python3 xz-utils zlib1g-dev`. Do not make it a required check either.
 The separate **Native coverage** workflow runs `just coverage-fixtures` and
 `just coverage-check` on an Apple Silicon Mac you provide, for pull requests from
 this repository, merge queues and updates to `main`. It is off until you enable
-it. Pull requests that change only Markdown skip it, because there is one Mac and
-runs queue for it; the tests that read Markdown also run in **Workspace checks**.
+it. Pull requests that change only Markdown skip it, because runs queue for the
+Mac; the tests that read Markdown also run in **Workspace checks**. The merge
+queue has its own runner, labelled `tinymachines-hvf-queue`, which may be a second
+runner on the same Mac.
 
 **It runs unreviewed branch code on that Mac.** Anyone who can push a branch can
 run commands there, because a pull request runs its own copy of the workflow
@@ -1007,7 +1007,8 @@ signing keys or other credentials, and never one that builds releases.
 1. On that Mac, install rustup, `just`, and `brew install dtc e2fsprogs openssl@3`.
    The workflow installs `cargo-llvm-cov` and the pinned toolchain's `llvm-tools`.
 2. Register it as a self-hosted runner for this repository with the extra label
-   `tinymachines-hvf`. Fixtures go in `tinymachines-fixtures` in the runner
+   `tinymachines-hvf`, and a second one, in its own directory, with the label
+   `tinymachines-hvf-queue`. Fixtures go in `tinymachines-fixtures` in the runner
    account's home, and need about 8 GB free. To move them, set
    `TM_COVERAGE_FIXTURES` in the runner's environment to an absolute path outside
    its work directory.
