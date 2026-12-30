@@ -1027,8 +1027,8 @@ static int keep_stdio(void)
     return fd < 0 ? -1 : 0;
 }
 
-/* A model turn's app talks to its software over loopback only: bring up `lo`.
- * The machine has no network device, so nothing else can be reached. */
+/* Programs talk to each other over loopback only: bring up `lo`. The machine
+ * has no network device, so nothing else can be reached. */
 static int loopback_up(void)
 {
     struct ifreq request = { .ifr_name = "lo" };
@@ -1047,18 +1047,25 @@ static int mount_processes(void)
 {
     /* Software resolves paths through /proc/self/fd, so it needs procfs. Keep
        global CPU, boot, device-tree and interrupt metadata out of that view. */
-    return loopback_up() == 0 && (mkdir("/proc", 0555) == 0 || errno == EEXIST) &&
+    return (mkdir("/proc", 0555) == 0 || errno == EEXIST) &&
            mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC,
                  "hidepid=2,subset=pid") == 0 ? 0 : -1;
 }
 
 /* The host puts `TM_SOFTWARE=a,b` on the kernel command line from the signed
  * packs and has checked the names: lowercase letters, digits, `-` and `_`.
- * Each disk is mounted at /software/NAME. A machine without one is unchanged.
+ * Each disk is mounted at /software/NAME.
  *
  * With `TM_VERITY` the host has not checked the blocks: the command line also
  * had the kernel build, for disk i, a linear device 2i and over it the
  * dm-verity device 2i+1. Only the latter is ever mounted. */
+/* Every machine has a /tmp, held in memory and gone at stop, and loopback. */
+static int prepare_machine(void)
+{
+    return (mkdir("/tmp", 0700) == 0 || errno == EEXIST) && chmod("/tmp", 01777) == 0 &&
+           loopback_up() == 0 ? 0 : -1;
+}
+
 static int mount_software(void)
 {
     const char *names = getenv("TM_SOFTWARE");
@@ -1067,7 +1074,6 @@ static int mount_software(void)
     int verity = getenv("TM_VERITY") != NULL;
     if ((mkdir("/dev", 0755) != 0 && errno != EEXIST) ||
         mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, NULL) != 0 ||
-        (mkdir("/tmp", 0700) != 0 && errno != EEXIST) || chmod("/tmp", 01777) != 0 ||
         mkdir("/software", 0755) != 0)
         return -1;
     for (int index = 0; *names != '\0'; index++) {
@@ -1184,12 +1190,12 @@ int main(void)
 {
     /* The kernel hands PID 1 unknown NAME=value boot arguments as environment. */
     if (getenv("TM_HOST_CONNECTS") != NULL) {
-        if (keep_stdio() == 0 && mount_software() == 0)
+        if (keep_stdio() == 0 && prepare_machine() == 0 && mount_software() == 0)
             boot();
         reboot(RB_AUTOBOOT);
         return 125;
     }
-    if (keep_stdio() != 0 || mount_software() != 0) {
+    if (keep_stdio() != 0 || prepare_machine() != 0 || mount_software() != 0) {
         reboot(RB_AUTOBOOT);
         return 125;
     }

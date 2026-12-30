@@ -262,7 +262,7 @@ fn native_sealed_software_fixture(
     )?;
     let init = pinned(
         "mailbox-init",
-        "53b737e899086784206e81350d2fe97e5e606198015a6b2893f0c274933b56968c961c1b0480f607a5d2d339b6c9c7f5".parse()?,
+        "e2a3afdf65fa43681d1eb0834c718a0f3c54dccdcbd2458ce6081a51a15f0897b4476bce66a6ddc502d2ba5e20098b25".parse()?,
     )?;
     let scratch = Scratch::new()?;
     let bin = scratch.entitled_cli()?;
