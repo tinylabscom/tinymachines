@@ -83,3 +83,4 @@ The field breaks every constructor, so the library, the command and the callers 
 - [ ] **Step 2:** set `python/tinymachines.rev` to the merged TinyMachines commit.
 - [ ] **Step 3:** the repository's `Check` workflow passes; commit "Sign the pack's version" and open a pull request.
 - [ ] **Step 4 (owner):** approve the Release disks run that publishes `r3`.
+- [ ] **Step 5:** in TinyMachines, move the pinned download URLs, digests and sizes in `crates/tm-client/src/packs.rs` (`PUBLISHED`) to `r3`. Until then `--pack python` downloads `r2`, which is refused.
