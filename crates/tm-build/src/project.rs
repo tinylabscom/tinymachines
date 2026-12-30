@@ -1106,6 +1106,60 @@ const DISK_BASE: &str = "disk-packs";
 /// The base it provisions for programs that run on a container image's filesystem.
 const IMAGE_BASE: &str = "image";
 
+/// The base at `archive`, verified for the first of `arches` it is built for.
+fn verified_base(
+    root: &Path,
+    archive: &Path,
+    trust: &Trust,
+    arches: &[GuestArch],
+    now: u64,
+) -> Result<(boot::VerifiedBootBundle, GuestArch), BuildEvidenceError> {
+    let bytes = read_bounded(&root.join(archive), boot::MAX_BOOT_BUNDLE_BYTES)
+        .map_err(BuildEvidenceError::Io)?;
+    let evidence = load_trust(root, trust)?;
+    let mut verified = Err(tm_package::Error::Target);
+    let mut found = None;
+    for &arch in arches {
+        verified = boot::verify(
+            &bytes,
+            &evidence,
+            &trust.publisher,
+            &GuestTarget::fixture(arch),
+            now,
+            trust.minimum_generation,
+        );
+        if !matches!(verified, Err(tm_package::Error::Target)) {
+            found = Some(arch);
+            break;
+        }
+    }
+    let base = verified.map_err(BuildEvidenceError::ArtifactTrust)?;
+    let arch = found.ok_or(BuildEvidenceError::ArtifactTrust(tm_package::Error::Target))?;
+    Ok((base, arch))
+}
+
+/// Refuse the base `image` of `owner_config` if it is no longer trusted now. A
+/// machine kept from an earlier build needs this: expiry changes no file.
+///
+/// # Errors
+/// Refuses a missing base, and one that does not verify.
+pub fn check_image_base(owner_config: &Path) -> Result<(), BuildEvidenceError> {
+    let root = owner_config.parent().ok_or(BuildEvidenceError::Manifest)?;
+    let owner: OwnerConfig = read_toml(owner_config)?;
+    let base = owner
+        .custom_bases
+        .get(IMAGE_BASE)
+        .ok_or(BuildEvidenceError::BaseUnavailable)?;
+    verified_base(
+        root,
+        &base.archive,
+        &base.trust,
+        &GuestArch::ALL,
+        unix_now()?,
+    )
+    .map(drop)
+}
+
 /// Verify the operator's selected base, signing key and packs.
 #[allow(clippy::too_many_arguments)]
 fn select(
@@ -1159,27 +1213,7 @@ fn select(
         }
         Some(_) => return Err(BuildEvidenceError::BaseUnavailable),
     };
-    let bytes = read_bounded(&root.join(archive), boot::MAX_BOOT_BUNDLE_BYTES)
-        .map_err(BuildEvidenceError::Io)?;
-    let evidence = load_trust(root, trust)?;
-    let mut verified = Err(tm_package::Error::Target);
-    let mut found = None;
-    for &arch in arches {
-        verified = boot::verify(
-            &bytes,
-            &evidence,
-            &trust.publisher,
-            &GuestTarget::fixture(arch),
-            now,
-            trust.minimum_generation,
-        );
-        if !matches!(verified, Err(tm_package::Error::Target)) {
-            found = Some(arch);
-            break;
-        }
-    }
-    let workload_base = verified.map_err(BuildEvidenceError::ArtifactTrust)?;
-    let arch = found.ok_or(BuildEvidenceError::ArtifactTrust(tm_package::Error::Target))?;
+    let (workload_base, arch) = verified_base(root, archive, trust, arches, now)?;
     if workload_base.digest() != pin {
         return Err(BuildEvidenceError::Digest);
     }
