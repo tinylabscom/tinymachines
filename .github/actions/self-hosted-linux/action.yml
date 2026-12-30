@@ -57,6 +57,9 @@ runs:
           mv "$unpack/go" "$go"
         fi
         echo "$go/bin" >> "$GITHUB_PATH"
+        # A cancelled job cannot stop its VMs, and GitHub's own cleanup cannot see them
+        # because tinymachine hides its environment. A machine here runs one job at a time.
+        pkill -KILL -u "$(id -u)" -f "^${RUNNER_WORKSPACE%/*}/.*/tinymachine [^_]" || [ $? = 1 ]
         # Tests sync many small files, which takes minutes on a slow disk, so keep
         # them in memory. The path is short because socket paths have a limit.
         if [ "$RUNNER_ARCH" = X64 ] && [ -w /dev/shm ]; then
