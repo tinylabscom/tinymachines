@@ -217,7 +217,9 @@ fn validate_registry(registry: &str) -> Result<(), Error> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     });
-    if !host_ok || port.is_some_and(|port| port.parse::<u16>().is_err()) {
+    let port_ok = port
+        .is_none_or(|port| port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok());
+    if !host_ok || !port_ok {
         return Err(Error::InvalidReference(format!(
             "bad registry host: {registry:?}"
         )));
@@ -296,6 +298,7 @@ mod tests {
             "docker.io/:tag",
             "ghcr.io:x/a",
             "ghcr.io:99999/a",
+            "ghcr.io:+80/a",
             "u@evil.com/a",
             "evil.com?x/a",
             "a..b.com/x",

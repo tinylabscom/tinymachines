@@ -20,7 +20,11 @@ pub(super) fn emit_host_file_blocks<F>(
 where
     F: FnMut(u64, &[u8]) -> std::io::Result<()>,
 {
-    let changed = |_| Error::HostFileChanged(source.to_path_buf());
+    let failed = |error| Error::HostFileChanged {
+        path: source.to_path_buf(),
+        error,
+    };
+    let changed = |error| failed(Some(error));
     let mut file = std::fs::File::open(source).map_err(changed)?;
     let mut buf = vec![0u8; BLOCK_SIZE_USIZE];
     let mut left = len;
@@ -37,7 +41,7 @@ where
         }
     }
     if file.read(&mut buf[..1]).map_err(changed)? != 0 {
-        return Err(Error::HostFileChanged(source.to_path_buf()));
+        return Err(failed(None));
     }
     Ok(())
 }

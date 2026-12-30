@@ -22,6 +22,17 @@ pub enum Error {
         /// Data blocks needed.
         blocks: u64,
     },
+    /// A file is too long for a filesystem without the large-file feature.
+    FileTooLarge {
+        /// Its length in bytes.
+        len: u64,
+    },
+    /// A symlink target is empty, has a NUL, or does not fit in one block. Only
+    /// the length is reported.
+    BadSymlinkTarget {
+        /// Bytes in the target.
+        len: usize,
+    },
     /// A file needs more extents than a depth-1 extent tree addresses.
     FileTooFragmented {
         /// Inode of the file.
@@ -49,7 +60,12 @@ pub enum Error {
         ino: u32,
     },
     /// A spooled file could not be read at the length it was planned with.
-    HostFileChanged(PathBuf),
+    HostFileChanged {
+        /// The host file.
+        path: PathBuf,
+        /// Why reading failed; `None` when the file is longer than planned.
+        error: Option<std::io::Error>,
+    },
     /// Reading or writing a host file failed.
     Io(std::io::Error),
 }
@@ -67,21 +83,27 @@ impl std::fmt::Display for Error {
                     "inode {ino} needs {extents} extents, too many for one file"
                 )
             }
-            Error::MissingParent(path) => write!(f, "{path} has no parent directory"),
+            Error::MissingParent(path) => write!(f, "{path:?} has no parent directory"),
             Error::BadPath(path) => write!(f, "bad path {path:?}"),
-            Error::NotADirectory(path) => write!(f, "parent of {path} is not a directory"),
-            Error::DuplicatePath(path) => write!(f, "duplicate path {path}"),
+            Error::NotADirectory(path) => write!(f, "parent of {path:?} is not a directory"),
+            Error::DuplicatePath(path) => write!(f, "duplicate path {path:?}"),
             Error::NameTooLong { len } => {
                 write!(f, "a path component of {len} bytes is longer than 255")
             }
             Error::TooManySubdirectories { ino } => {
                 write!(f, "directory inode {ino} has too many subdirectories")
             }
-            Error::HostFileChanged(path) => write!(
-                f,
-                "host file {} changed or became unreadable",
-                path.display()
-            ),
+            Error::HostFileChanged { path, error } => {
+                write!(f, "host file {path:?} changed or became unreadable")?;
+                match error {
+                    Some(error) => write!(f, ": {error}"),
+                    None => Ok(()),
+                }
+            }
+            Error::FileTooLarge { len } => write!(f, "a file of {len} bytes is too large"),
+            Error::BadSymlinkTarget { len } => {
+                write!(f, "bad symlink target of {len} bytes")
+            }
             Error::Io(error) => error.fmt(f),
         }
     }

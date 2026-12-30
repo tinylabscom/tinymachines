@@ -24,6 +24,10 @@ use crate::Error;
 pub const BLOCK_SIZE: u32 = 4096;
 /// Longest directory entry name: the dirent's `name_len` is one byte.
 const MAX_NAME_LEN: usize = 255;
+/// ext4's `EXT4_LINK_MAX`, without the `dir_nlink` feature.
+const MAX_LINKS: u16 = 65_000;
+/// A longer file needs the `large_file` feature.
+const MAX_FILE_LEN: u64 = i32::MAX as u64;
 const BLOCK_SIZE_USIZE: usize = BLOCK_SIZE as usize;
 const INODE_SIZE: u16 = 256;
 const EXT4_MAGIC: u16 = 0xEF53;
@@ -118,19 +122,13 @@ impl Owner {
     }
 }
 
-/// Deterministic superblock metadata to stamp into a built image, and the
-/// free space a writable image is built with.
+/// Deterministic superblock metadata to stamp into a built image.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BuildOptions {
     /// Filesystem UUID.
     pub uuid: [u8; 16],
     /// Volume label, zero-padded.
     pub volume_name: [u8; 16],
-    /// Data blocks left unallocated past the tree, for a guest that writes.
-    /// Zero — the default — builds the read-only image exactly to size.
-    pub free_blocks: u32,
-    /// Inode slots reserved past the tree's own, for files a guest creates.
-    pub free_inodes: u32,
 }
 
 impl BuildOptions {
@@ -146,18 +144,6 @@ impl BuildOptions {
     pub fn with_volume_name(mut self, volume_name: &[u8]) -> Self {
         let len = volume_name.len().min(self.volume_name.len());
         self.volume_name[..len].copy_from_slice(&volume_name[..len]);
-        self
-    }
-
-    /// Leave at least `bytes` of free data space and `inodes` free inode
-    /// slots, so a guest mounting the image read-write can grow it. The
-    /// free blocks are never written, so a sparse destination does not pay
-    /// for them until the guest does.
-    #[must_use]
-    pub fn with_free_space(mut self, bytes: u64, inodes: u32) -> Self {
-        let blocks = bytes.div_ceil(BLOCK_SIZE as u64);
-        self.free_blocks = u32::try_from(blocks).unwrap_or(u32::MAX);
-        self.free_inodes = inodes;
         self
     }
 }
@@ -285,6 +271,7 @@ impl Image {
         self.total_blocks as u64 * BLOCK_SIZE as u64
     }
     fn block_mut(&mut self, block: u32) -> &mut [u8; BLOCK_SIZE_USIZE] {
+        assert!(block < self.total_blocks, "write past the image");
         self.blocks
             .entry(block)
             .or_insert_with(|| Box::new([0u8; BLOCK_SIZE_USIZE]))
@@ -398,6 +385,9 @@ where
                 0u64,
                 FT_DIR,
             ),
+            Node::FileFromHost { len, .. } if len > MAX_FILE_LEN => {
+                return Err(Error::FileTooLarge { len });
+            }
             Node::FileFromHost {
                 mode, source, len, ..
             } => (
@@ -408,6 +398,13 @@ where
                 len,
                 FT_FILE,
             ),
+            Node::Symlink { target, .. }
+                if target.is_empty()
+                    || target.len() >= BLOCK_SIZE_USIZE
+                    || target.contains('\0') =>
+            {
+                return Err(Error::BadSymlinkTarget { len: target.len() });
+            }
             Node::Symlink { target, .. } => {
                 let size = target.len() as u64;
                 (
@@ -462,13 +459,12 @@ where
         }
         planned[pi].children.push((edge.name, edge.child, edge.ft));
         if edge.ft == FT_DIR {
-            planned[pi].links =
-                planned[pi]
-                    .links
-                    .checked_add(1)
-                    .ok_or(Error::TooManySubdirectories {
-                        ino: planned[pi].ino,
-                    })?;
+            if planned[pi].links >= MAX_LINKS {
+                return Err(Error::TooManySubdirectories {
+                    ino: planned[pi].ino,
+                });
+            }
+            planned[pi].links += 1;
         }
     }
     for p in planned.iter_mut() {
@@ -489,14 +485,14 @@ where
                 p.size = nblocks as u64 * BLOCK_SIZE as u64;
                 nblocks
             }
-            Kind::File => file_blocks(p.size)?,
+            Kind::File => file_blocks(p.size),
             Kind::Symlink => {
                 // Fast symlink: a target that fits strictly inside the 60-byte
                 // i_block lives there with no data block. The boundary is `< 60`,
                 // not `<= 60`: a 60-byte target fills i_block exactly, and readers
                 // treat `i_size >= 60` as a slow symlink read from a data block —
                 // so an inline 60-byte target reads back truncated.
-                if p.size < 60 { 0 } else { file_blocks(p.size)? }
+                if p.size < 60 { 0 } else { file_blocks(p.size) }
             }
         };
         p.block_count = nblocks;
@@ -506,16 +502,11 @@ where
     // 6. Resolve geometry. A file whose data fragments past the four inline
     //    extents needs depth-1 extent-tree leaf blocks, which occupy
     //    data-region blocks of their own and so feed back into the sizing.
-    //    Iterate to a fixpoint: leaves are tiny (one per 340 extents), so this
-    //    converges in one or two passes.
+    //    Growing the image can also reduce the leaves needed, so the
+    //    reservation only ever grows and a surplus block is left free.
     let mut meta_blocks: u64 = 0;
     let layout = loop {
-        let layout = Layout::plan(
-            inode_high,
-            data_blocks_total + meta_blocks,
-            options.free_blocks,
-            options.free_inodes,
-        )?;
+        let mut layout = Layout::plan(inode_high, data_blocks_total + meta_blocks)?;
         let mut alloc = RegionAllocator::new(&layout);
         let mut needed = 0u64;
         for p in &planned {
@@ -523,7 +514,8 @@ where
                 needed += leaves_for(alloc.take(p.block_count).len()) as u64;
             }
         }
-        if needed == meta_blocks {
+        if needed <= meta_blocks {
+            layout.used_data_blocks = data_blocks_total + needed;
             break layout;
         }
         meta_blocks = needed;
@@ -642,11 +634,10 @@ fn dir_block_count(children: &[(String, u32, u8)]) -> u32 {
         .map_or(1, |&last| last + 1)
 }
 
-/// Data blocks a `size`-byte file or slow symlink occupies. A size past what
-/// the 32-bit block count can address is a capacity limit, not a truncation.
-fn file_blocks(size: u64) -> Result<u32, Error> {
-    let blocks = size.div_ceil(BLOCK_SIZE as u64);
-    u32::try_from(blocks).map_err(|_| Error::TooLarge { blocks })
+/// Data blocks a file of at most [`MAX_FILE_LEN`] bytes, or a slow symlink,
+/// occupies.
+fn file_blocks(size: u64) -> u32 {
+    size.div_ceil(BLOCK_SIZE as u64) as u32
 }
 
 fn dirent_len(name_len: usize) -> usize {
@@ -690,7 +681,6 @@ fn write_group_descs(img: &mut Image, layout: &Layout, planned: &[Planned]) {
         img.put_u32(gd, layout.block_bitmap(g));
         img.put_u32(gd + 0x04, layout.inode_bitmap(g));
         img.put_u32(gd + 0x08, layout.inode_table(g));
-        // Only a writable image built with free space has any.
         img.put_u16(gd + 0x0C, layout.free_data_blocks(g) as u16); // bg_free_blocks_count_lo
         img.put_u16(gd + 0x0E, group_free_inodes(layout, g) as u16);
         img.put_u16(gd + 0x10, group_used_dirs(layout, planned, g) as u16);
@@ -716,7 +706,7 @@ fn write_bitmaps(img: &mut Image, layout: &Layout) {
     for g in 0..layout.groups {
         // Block bitmap: every block in the group is in use (metadata + data,
         // plus padding past the image end in the final partial group) except
-        // the free tail of its data region.
+        // any unused tail of its data region.
         let bb = img.block_off(layout.block_bitmap(g));
         let free = layout.free_data_blocks(g);
         let free_start = layout.group_end(g) - free - layout.group_start(g);
@@ -1093,66 +1083,6 @@ mod tests {
     }
 
     #[test]
-    fn free_space_is_marked_free_and_counted_consistently() {
-        let free_bytes = 64 * 1024 * 1024;
-        let spool = Spool::new("free-space");
-        let image = build_image(
-            vec![spool.file("/data", &[7; 10_000])],
-            &BuildOptions::default().with_free_space(free_bytes, 1000),
-        )
-        .expect("image");
-        let (sb_free, groups) = free_block_accounting(&image);
-        let free_blocks = (free_bytes / u64::from(super::BLOCK_SIZE)) as u32;
-        assert_eq!(sb_free, free_blocks);
-        for (g, &(gd, bits)) in groups.iter().enumerate() {
-            assert_eq!(gd, bits, "group {g}: descriptor and bitmap disagree");
-        }
-        assert_eq!(groups.iter().map(|&(gd, _)| gd).sum::<u32>(), sb_free);
-        let free_inodes = u32_at(&image, 1024 + 0x10);
-        assert!(free_inodes >= 1000, "{free_inodes} free inodes");
-    }
-
-    #[test]
-    fn free_space_spanning_groups_never_frees_an_allocated_block() {
-        // The free space runs past group 0 into the next, and the boundary
-        // between used and free falls mid-group.
-        let spool = Spool::new("free-space-groups");
-        let data = vec![9u8; 20 * 1024 * 1024];
-        let free_bytes = 140 * 1024 * 1024;
-        let image = build_image(
-            vec![spool.file("/data", &data)],
-            &BuildOptions::default().with_free_space(free_bytes, 0),
-        )
-        .expect("image");
-        let (sb_free, groups) = free_block_accounting(&image);
-        assert!(groups.len() >= 2, "{} groups", groups.len());
-        assert_eq!(sb_free, (free_bytes / u64::from(super::BLOCK_SIZE)) as u32);
-        for (g, &(gd, bits)) in groups.iter().enumerate() {
-            assert_eq!(gd, bits, "group {g}");
-        }
-        // Every block of the file is still marked in use.
-        let block = super::BLOCK_SIZE_USIZE;
-        let ino_table = u32_at(&image, block + 0x08) as usize * block;
-        let inode = ino_table + (super::FIRST_INO as usize - 1) * super::INODE_SIZE as usize;
-        let extents = u16_at(&image, inode + 0x28 + 2);
-        for e in 0..extents as usize {
-            let at = inode + 0x28 + 12 + e * 12;
-            let len = u16_at(&image, at + 4);
-            let start = u32_at(&image, at + 8);
-            for b in start..start + len {
-                let g = (b / super::BLOCKS_PER_GROUP) as usize;
-                let bitmap = u32_at(&image, block + g * 32) as usize * block;
-                let bit = (b % super::BLOCKS_PER_GROUP) as usize;
-                assert_ne!(
-                    image[bitmap + bit / 8] & (1 << (bit % 8)),
-                    0,
-                    "block {b} freed"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn a_file_lands_in_its_extent_with_its_mode_and_owner() {
         let spool = Spool::new("contents");
         let data: Vec<u8> = (0..super::BLOCK_SIZE_USIZE + 31).map(|i| i as u8).collect();
@@ -1189,7 +1119,7 @@ mod tests {
         for (source, len) in [(&source, 101), (&source, 99), (&missing, 100)] {
             let got = build_image(vec![host("/f", source, len)], &BuildOptions::default());
             assert!(
-                matches!(got, Err(Error::HostFileChanged(_))),
+                matches!(got, Err(Error::HostFileChanged { .. })),
                 "{source:?} {len}: {got:?}"
             );
         }
@@ -1223,18 +1153,134 @@ mod tests {
         assert!(!err.to_string().contains("aaaa"), "the name is not echoed");
     }
 
+    /// Adding the one extent-tree leaf here grows the image to six groups,
+    /// whose smaller inode tables then fit `/a` in four extents: no leaf.
     #[test]
-    fn more_subdirectories_than_a_link_count_holds_is_a_typed_capacity_error() {
-        let mut nodes = vec![dir("/d".into())];
-        nodes.extend((0..65_534).map(|i| dir(format!("/d/{i}"))));
-        let err = build_image(nodes, &BuildOptions::default()).expect_err("overflows u16 links");
-        assert!(matches!(err, Error::TooManySubdirectories { .. }));
+    fn a_leaf_that_stops_being_needed_at_a_group_boundary_stays_free() {
+        let spool = Spool::new("fixpoint");
+        let sparse = |path: &str, blocks: u64| {
+            let source = spool.0.join(&path[1..]);
+            let len = blocks * super::BLOCK_SIZE_USIZE as u64;
+            std::fs::File::create(&source)
+                .and_then(|file| file.set_len(len))
+                .expect("sparse file");
+            host(path, &source, len)
+        };
+        // With the three root directory blocks, exactly five groups of data.
+        let (a, b) = (131_005, 32_747);
+        let mut nodes = vec![sparse("/a", a), sparse("/b", b)];
+        nodes.extend((0..1000).map(|i| Node::Symlink {
+            path: format!("/s{i:03}"),
+            target: "a".into(),
+            owner: Owner::ROOT,
+        }));
+        // Zero chunks are dropped: the file contents are all zero.
+        let mut chunks = std::collections::BTreeMap::new();
+        emit_image(nodes, &BuildOptions::default(), |offset, bytes| {
+            if bytes.iter().any(|&b| b != 0) {
+                chunks.insert(offset, bytes.to_vec());
+            }
+            Ok(())
+        })
+        .expect("image");
+        let block = super::BLOCK_SIZE_USIZE as u64;
+        let at = |offset: u64| {
+            chunks
+                .range(..=offset)
+                .next_back()
+                .and_then(|(start, bytes)| bytes.get((offset - start) as usize))
+                .copied()
+                .unwrap_or(0)
+        };
+        let word = |offset: u64| u32::from_le_bytes(std::array::from_fn(|i| at(offset + i as u64)));
+        let total = word(1024 + 0x04);
+        assert_eq!(total.div_ceil(super::BLOCKS_PER_GROUP), 6);
+        let zero_bits: u32 = (0..6)
+            .map(|g| {
+                let bitmap = u64::from(word(block + g * 32)) * block;
+                (0..block)
+                    .map(|i| at(bitmap + i).count_zeros())
+                    .sum::<u32>()
+            })
+            .sum();
+        let prefix = 15;
+        let free = total - 6 * prefix - (3 + a + b) as u32;
+        assert_eq!((word(1024 + 0x0C), zero_bits), (free, free));
+    }
+
+    fn link(target: &str) -> Vec<Node> {
+        vec![Node::Symlink {
+            path: "/l".into(),
+            target: target.into(),
+            owner: Owner::ROOT,
+        }]
     }
 
     #[test]
-    fn a_host_file_past_the_block_count_range_is_refused_not_truncated() {
-        let nodes = vec![host("/huge", Path::new("/nonexistent"), 1 << 50)];
-        let err = build_image(nodes, &BuildOptions::default()).expect_err("too many blocks");
-        assert!(matches!(err, Error::TooLarge { .. }), "{err:?}");
+    fn a_symlink_target_that_is_empty_has_nul_or_fills_a_block_is_refused() {
+        for target in [
+            String::new(),
+            "a\0b".into(),
+            "x".repeat(4096),
+            "x".repeat(1 << 20),
+        ] {
+            let got = build_image(link(&target), &BuildOptions::default());
+            assert!(
+                matches!(got, Err(Error::BadSymlinkTarget { len }) if len == target.len()),
+                "{} bytes: {:?}",
+                target.len(),
+                got.map(|image| image.len())
+            );
+        }
+        build_image(link(&"x".repeat(4095)), &BuildOptions::default()).expect("4095 bytes");
+    }
+
+    #[test]
+    #[should_panic(expected = "past the image")]
+    fn writing_past_the_image_panics() {
+        super::Image::new(1).put_u8(super::BLOCK_SIZE_USIZE, 1);
+    }
+
+    #[test]
+    fn a_file_needing_the_large_file_feature_is_refused() {
+        let largest = i32::MAX as u64;
+        let build = |len| {
+            let nodes = vec![host("/f", Path::new("/nonexistent"), len)];
+            emit_image(nodes, &BuildOptions::default(), |_, _| Ok(()))
+        };
+        for len in [largest + 1, 1 << 50] {
+            let got = build(len);
+            assert!(
+                matches!(got, Err(Error::FileTooLarge { len: l }) if l == len),
+                "{got:?}"
+            );
+        }
+        // The largest allowed length gets as far as opening the file.
+        assert!(matches!(build(largest), Err(Error::HostFileChanged { .. })));
+    }
+
+    #[test]
+    fn a_directory_takes_64998_subdirectories_and_no_more() {
+        let tree = |subdirectories| {
+            let mut nodes = vec![dir("/d".into())];
+            nodes.extend((0..subdirectories).map(|i| dir(format!("/d/{i}"))));
+            emit_image(nodes, &BuildOptions::default(), |_, _| Ok(()))
+        };
+        tree(64_998).expect("65000 links");
+        let got = tree(64_999);
+        assert!(
+            matches!(got, Err(Error::TooManySubdirectories { .. })),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn errors_quote_image_paths_and_keep_the_cause() {
+        let escape = dir("/no/\u{1b}[2J".into());
+        let err = build_image(vec![escape], &BuildOptions::default()).expect_err("no parent");
+        assert!(!err.to_string().contains('\u{1b}'), "{err}");
+        let gone = vec![host("/f", Path::new("/nonexistent"), 1)];
+        let err = build_image(gone, &BuildOptions::default()).expect_err("no source");
+        assert!(err.to_string().contains("No such file"), "{err}");
     }
 }
