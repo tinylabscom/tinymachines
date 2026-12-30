@@ -333,7 +333,7 @@ fn builder_diagnostics_keep_stable_reasons_without_echoing_private_input() {
         ),
         (
             BuildEvidenceError::SignerOverlap,
-            "builder, workload base and application must have distinct signers",
+            "builder, workload base, pulled image and application must have distinct signers",
             false,
         ),
         (

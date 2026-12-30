@@ -254,6 +254,13 @@ struct Manifest {
 }
 
 impl Manifest {
+    fn software_disk(&self) -> Option<SoftwareDisk> {
+        (self.contribution_kind == ContributionKind::SoftwareDisk).then_some(SoftwareDisk {
+            len: self.contribution_len,
+            digest: self.contribution_digest,
+        })
+    }
+
     /// Names are printed from unverified claims, so this also guards those.
     fn check_applications(&self) -> Result<(), Error> {
         let unique = |index: usize, name: &str| {
@@ -494,8 +501,8 @@ pub struct PackClaims {
     pub publisher: PublisherIdentity,
     /// The key it says signed it, which has the publisher's key ID.
     pub public_key: Vec<u8>,
-    /// Whether it says it holds a software disk.
-    pub software_disk: bool,
+    /// The software disk it says it holds, if any.
+    pub software_disk: Option<SoftwareDisk>,
     /// The guest it says it was made for.
     pub target: GuestTarget,
     /// The programs it says it offers.
@@ -525,12 +532,7 @@ impl VerifiedPack {
 
     /// Signed disk identity when this contribution is a raw software image.
     pub fn software_disk(&self) -> Option<SoftwareDisk> {
-        (self.manifest.contribution_kind == ContributionKind::SoftwareDisk).then_some(
-            SoftwareDisk {
-                len: self.manifest.contribution_len,
-                digest: self.manifest.contribution_digest,
-            },
-        )
+        self.manifest.software_disk()
     }
 
     /// Read the authenticated Call contract, when present.
@@ -637,9 +639,9 @@ impl PackEvidence<'_> {
         }
         manifest.check_applications()?;
         Ok(PackClaims {
+            software_disk: manifest.software_disk(),
             name: manifest.name,
             public_key,
-            software_disk: manifest.contribution_kind == ContributionKind::SoftwareDisk,
             publisher: manifest.publisher,
             target: manifest.target,
             applications: manifest.applications,

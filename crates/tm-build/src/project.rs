@@ -578,15 +578,48 @@ pub struct ProgramSelection<'a> {
     pub base: Option<&'a str>,
     /// Owner-provisioned pack names, in composition order.
     pub packs: &'a [String],
+    /// The one pack of an image launch record, in place of `packs`.
+    pub image_root: Option<ImageRoot<'a>>,
     /// As [`BuildOverrides::app_signing_key`].
     pub app_signing_key: Option<&'a [u8]>,
+}
+
+/// A disk pack signed as `root` that the operator's configuration does not name.
+/// It is verified as those it names are.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageRoot<'a> {
+    /// The `.tinypack` file.
+    pub archive: &'a Path,
+    /// Digest of that whole file.
+    pub pin: PackageDigest,
+    /// The trust snapshot that verifies it.
+    pub trust: &'a Path,
+    /// The publisher that snapshot speaks for.
+    pub publisher: &'a str,
+}
+
+impl ImageRoot<'_> {
+    fn pack(&self) -> io::Result<PackConfig> {
+        // Paths of the configuration are relative to it; these are not.
+        Ok(PackConfig {
+            archive: std::path::absolute(self.archive)?,
+            archive_pin: self.pin,
+            trust: Trust {
+                snapshot: std::path::absolute(self.trust)?,
+                publisher: self.publisher.into(),
+                minimum_generation: 1,
+            },
+        })
+    }
 }
 
 /// What a machine sealed from a compiled program or a pack runs.
 #[derive(Clone, Copy, Debug)]
 pub enum Program<'a> {
-    /// A compiled program or a `#!` script.
+    /// A compiled program, a `#!` script or an image launch record.
     File(&'a Path),
+    /// The same, already read.
+    Bytes(&'a [u8]),
     /// The words after `--`: a pack's application (`NAME` or `PACK:NAME`) and
     /// its arguments, or a script's path.
     Words {
@@ -605,11 +638,11 @@ pub enum Program<'a> {
 /// as for [`build_project`].
 ///
 /// # Errors
-/// Refuses a `--program` that is not an ELF for the base's architecture, a `#!`
+/// Refuses a program that is not an ELF for the base's architecture, a `#!`
 /// script or an image launch record; a word that names neither an application nor
 /// a script; what an application does not declare; a record without the base
-/// `image` or a disk pack signed as `root`; and invalid trust or pins,
-/// incompatible packs and
+/// `image` or a disk pack signed as `root`; an image root with other packs or
+/// another program; and invalid trust or pins, incompatible packs and
 /// overlapping signers.
 pub fn seal_program(
     program: Program<'_>,
@@ -620,25 +653,34 @@ pub fn seal_program(
         Program::File(path) => {
             read_bounded(path, tm_package::MAX_MEMBER_BYTES).map_err(BuildEvidenceError::Io)?
         }
+        Program::Bytes(bytes) => bytes.to_vec(),
         Program::Words { .. } => Vec::new(),
     };
     let root = owner_config.parent().ok_or(BuildEvidenceError::Manifest)?;
     let owner: OwnerConfig = read_toml(owner_config)?;
     // What an image launch record needs from the machine, only that base has.
     let image = bytes.starts_with(b"TMIMAGE1");
+    if selection.image_root.is_some() && !(image && selection.packs.is_empty()) {
+        return Err(BuildEvidenceError::ImageRoot);
+    }
     let base = if image {
         if selection.base.unwrap_or(IMAGE_BASE) != IMAGE_BASE
             || !owner.custom_bases.contains_key(IMAGE_BASE)
         {
             return Err(BuildEvidenceError::ImageBase);
         }
-        if selection.packs.is_empty() {
+        if selection.packs.is_empty() && selection.image_root.is_none() {
             return Err(BuildEvidenceError::ImageRoot);
         }
         Some(IMAGE_BASE)
     } else {
         selection.base
     };
+    let image_root = selection
+        .image_root
+        .map(|root| root.pack())
+        .transpose()
+        .map_err(BuildEvidenceError::Io)?;
     let provisioned = select(
         root,
         owner,
@@ -646,6 +688,7 @@ pub fn seal_program(
         SignerRole::App,
         base,
         selection.packs,
+        image_root.as_ref(),
         selection.app_signing_key,
         None,
         unix_now()?,
@@ -664,12 +707,12 @@ pub fn seal_program(
             };
         }
         // The guest finds the disk by its signed name, not by the operator's name for it.
-        Program::File(_) if image => {
+        Program::File(_) | Program::Bytes(_) if image => {
             if !provisioned.has_disk("root") {
                 return Err(BuildEvidenceError::ImageRoot);
             }
         }
-        Program::File(_) => {
+        Program::File(_) | Program::Bytes(_) => {
             if !runs_on(&bytes, provisioned.arch) {
                 return Err(BuildEvidenceError::Program);
             }
@@ -1050,6 +1093,7 @@ fn provision(
         role,
         selection,
         pack_names,
+        None,
         signing_override,
         Some(manifest.publisher.key_id),
         now,
@@ -1071,6 +1115,7 @@ fn select(
     role: SignerRole,
     selection: Option<&str>,
     pack_names: &[String],
+    image_root: Option<&PackConfig>,
     signing_override: Option<&[u8]>,
     builder_signer: Option<PackageDigest>,
     now: u64,
@@ -1087,6 +1132,7 @@ fn select(
                 .filter(|_| valid_artifact_selector(name))
                 .ok_or(BuildEvidenceError::PackUnavailable)
         })
+        .chain(image_root.map(Ok))
         .collect::<Result<Vec<_>, _>>()?;
     // Only a base that mounts disks can take a disk pack, so with none named
     // prefer the operator's `disk-packs`. A pack that cannot be read is left for
@@ -1094,7 +1140,7 @@ fn select(
     let disk_pack = selection.is_none()
         && packs.iter().any(|pack| {
             tm_runtime::input::pack_manifest(&root.join(&pack.archive))
-                .is_ok_and(|claims| claims.software_disk)
+                .is_ok_and(|claims| claims.software_disk.is_some())
         });
     let selection = selection
         .or((disk_pack && owner.custom_bases.contains_key(DISK_BASE)).then_some(DISK_BASE));
@@ -1173,6 +1219,26 @@ fn select(
         if prepared.base.signer() == output_signer || builder_signer == Some(prepared.base.signer())
         {
             return Err(BuildEvidenceError::SignerOverlap);
+        }
+        // Whoever signs a pulled disk must not also be able to sign what runs it.
+        if image_root.is_some() {
+            for input in &prepared.inputs {
+                let signer = input
+                    .evidence()
+                    .claims()
+                    .map_err(BuildEvidenceError::ArtifactTrust)?
+                    .publisher
+                    .key_id;
+                if [
+                    output_signer,
+                    prepared.base.signer(),
+                    workload_base.signer(),
+                ]
+                .contains(&signer)
+                {
+                    return Err(BuildEvidenceError::SignerOverlap);
+                }
+            }
         }
         Some(prepared)
     } else {

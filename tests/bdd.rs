@@ -5,6 +5,8 @@
 //! on Linux, where `TM_FIRECRACKER` also names the VMM. `@builder` needs the
 //! Apple Silicon builder, `@macos` a Mac, `@linux` Linux, `@timing` a release build
 //! (`TM_BDD_TIMING`). `just bdd` sets all of these. Skipped scenarios are listed.
+//! `@images` pulls public images and boots them on the base `image` of the build
+//! configuration `TM_BDD_IMAGES` names; only `just images` sets it.
 //! `TM_BDD_ONLY=text` runs the scenarios whose name contains the text.
 //! `TM_BDD_LAUNCH_TRACE=1` prints CLI phase timings for the cold-launch scenario.
 //! Run it separately from `TM_BDD_TIMING` qualification.
@@ -1151,6 +1153,7 @@ fn run_all(base: &Path) -> Result {
     if vm && cfg!(target_os = "linux") {
         println!("Linux: machines are sealed by this harness; `build` is not exercised");
     }
+    let image_config = std::env::var("TM_BDD_IMAGES").ok();
     let only = std::env::var("TM_BDD_ONLY").unwrap_or_default();
     let (mut passed, mut skipped) = (0, 0);
     for (number, scenario) in scenarios.iter().enumerate() {
@@ -1159,6 +1162,8 @@ fn run_all(base: &Path) -> Result {
             Some("filtered by TM_BDD_ONLY")
         } else if tagged("@vm") && !vm {
             Some("boots a VM; no fixtures for this host")
+        } else if tagged("@images") && image_config.is_none() {
+            Some("pulls public images; run `just images`")
         } else if tagged("@builder") && !cfg!(target_os = "macos") {
             Some("needs the Apple Silicon builder")
         } else if tagged("@macos") && !cfg!(target_os = "macos") {
@@ -1183,6 +1188,10 @@ fn run_all(base: &Path) -> Result {
             vars: BTreeMap::from([
                 ("launch_budget_ms".into(), launch_budget_ms.to_string()),
                 ("arch".into(), std::env::consts::ARCH.into()),
+                (
+                    "image_config".into(),
+                    image_config.clone().unwrap_or_default(),
+                ),
             ]),
             last: None,
             took: Duration::ZERO,

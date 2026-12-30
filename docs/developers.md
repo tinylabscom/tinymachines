@@ -34,11 +34,12 @@ tinymachine machine run hello                  # build it and run it
 echo hi | tinymachine machine run hello        # with that on its stdin
 ```
 
-`run` takes a project folder or a signed `.tinymachine` file. A name ending in
+`run` takes a project folder, a signed `.tinymachine` file or a public image
+name. A name ending in
 `.tinymachine` is always verified as a file, even if it is a directory. Given a
 folder, it
-builds the project, signs it with this machine's own signer, writes only the
-newest archive under the state directory's `dev/`, and runs it through the same
+builds the project, signs it with this machine's own signer, keeps only the
+newest archive, and any still running, under the state directory's `dev/`, and runs it through the same
 verification and admission as a file, pinning the digest it just built. A
 mailbox machine's program gets `--input` or piped data as stdin, and empty input
 without either. There is no digest to copy and no configuration to edit. Change

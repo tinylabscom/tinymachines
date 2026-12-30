@@ -146,6 +146,7 @@ impl SealArgs {
                 base: self.base.as_deref(),
                 packs: &self.packs,
                 app_signing_key: None,
+                image_root: None,
             },
         )?;
         let machine = local::publish_with(&self.output, |file| sealed.write_archive(file))?;

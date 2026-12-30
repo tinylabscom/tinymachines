@@ -17,6 +17,7 @@ use tm_package::{GuestTarget, PackageDigest, TrustEvidence};
 #[cfg(unix)]
 use super::VerifiedFile;
 use super::{open_regular, read_bounded};
+use crate::disk::Tree;
 use crate::launch::TrustSource;
 
 /// Original publisher evidence and retained, exact software bytes.
@@ -70,6 +71,32 @@ pub fn pack_manifest(path: &Path) -> io::Result<PackClaims> {
     .map_err(invalid)
 }
 
+/// Verify the pack at `path` as [`VerifiedPackInput::capture`] does, without a pin
+/// and keeping nothing: it says whether a failure is the file's own.
+///
+/// # Errors
+/// [`io::ErrorKind::InvalidData`] or [`io::ErrorKind::UnexpectedEof`] for a pack that
+/// `trust` does not verify.
+pub fn check_pack(path: &Path, trust: &TrustSource<'_>, target: &GuestTarget) -> io::Result<()> {
+    let mut pack = OpenPack::read(path)?;
+    let declaration = pack.verify(&read_trust(trust)?, trust, target)?;
+    let length = declaration.contribution_len();
+    match declaration.software_disk() {
+        Some(disk) if Tree::of(&mut pack.input, length)?.root() == disk.digest => Ok(()),
+        Some(_) => Err(invalid(tm_package::Error::Integrity)),
+        None => {
+            let mut bytes = vec![0; length as usize];
+            pack.input.read_exact(&mut bytes)?;
+            declaration.verify_contribution(&bytes).map_err(invalid)
+        }
+    }
+}
+
+fn read_trust(trust: &TrustSource<'_>) -> io::Result<TrustEvidence> {
+    let snapshot = read_bounded(trust.snapshot, tm_package::MAX_TRUST_BYTES)?;
+    TrustEvidence::parse(&snapshot).map_err(invalid)
+}
+
 /// A pack read up to its contribution.
 struct OpenPack {
     input: HashedInput,
@@ -100,6 +127,36 @@ impl OpenPack {
             signature,
         })
     }
+
+    /// Check the signature, and that the file is as long as it says.
+    fn verify(
+        &self,
+        snapshot: &TrustEvidence,
+        trust: &TrustSource<'_>,
+        target: &GuestTarget,
+    ) -> io::Result<VerifiedPack> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs();
+        let declaration = PackEvidence {
+            manifest: &self.manifest,
+            signature: &self.signature,
+        }
+        .verify(
+            snapshot,
+            trust.publisher,
+            target,
+            now,
+            trust.minimum_generation,
+        )
+        .map_err(invalid)?;
+        let prefix_len = (HEADER_BYTES + self.manifest.len() + SIGNATURE_BYTES) as u64;
+        if self.size != prefix_len + declaration.contribution_len() {
+            return Err(invalid(tm_package::Error::Format));
+        }
+        Ok(declaration)
+    }
 }
 
 impl VerifiedPackInput {
@@ -118,9 +175,7 @@ impl VerifiedPackInput {
         target: &GuestTarget,
         staging: &Path,
     ) -> io::Result<Self> {
-        let snapshot = read_bounded(trust.snapshot, tm_package::MAX_TRUST_BYTES)?;
-        let snapshot = TrustEvidence::parse(&snapshot).map_err(invalid)?;
-        Self::capture_under(path, pin, &snapshot, trust, target, staging)
+        Self::capture_under(path, pin, &read_trust(trust)?, trust, target, staging)
     }
 
     /// [`Self::capture`] under a `snapshot` already read, or not yet written.
@@ -135,33 +190,15 @@ impl VerifiedPackInput {
         target: &GuestTarget,
         staging: &Path,
     ) -> io::Result<Self> {
+        let pack = OpenPack::read(path)?;
+        let declaration = pack.verify(snapshot, trust, target)?;
+        let length = declaration.contribution_len();
         let OpenPack {
             mut input,
-            size,
             manifest,
             signature,
-        } = OpenPack::read(path)?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_secs();
-        let declaration = PackEvidence {
-            manifest: &manifest,
-            signature: &signature,
-        }
-        .verify(
-            snapshot,
-            trust.publisher,
-            target,
-            now,
-            trust.minimum_generation,
-        )
-        .map_err(invalid)?;
-        let length = declaration.contribution_len();
-        let prefix_len = (HEADER_BYTES + manifest.len() + SIGNATURE_BYTES) as u64;
-        if size != prefix_len + length {
-            return Err(invalid(tm_package::Error::Format));
-        }
+            ..
+        } = pack;
         #[cfg(not(unix))]
         let _ = staging;
         let payload = match declaration.software_disk() {
