@@ -681,6 +681,7 @@ dependencies = [
  "tm-client",
  "tm-contract",
  "tm-keys",
+ "tm-oci",
  "tm-package",
  "tm-runtime",
  "tm-telemetry",

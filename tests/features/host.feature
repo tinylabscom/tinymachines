@@ -53,6 +53,17 @@ Scenario: a folder that cannot be built is refused
   Then it is refused
   And the output contains "operator profile"
 
+Scenario: an image is refused before anything is downloaded or signed
+  When I run "machine run alpine:3.21"
+  Then it is refused
+  And the output contains "operator profile"
+  And the output contains "in a TinyMachines checkout makes one"
+  When I run "machine run No:Image:Name"
+  Then it is refused
+  And the output contains "neither a file or folder here nor a public image"
+  When I run "audit operations"
+  Then it is refused
+
 Scenario: a new host has no background runs
   When I run "machine ps"
   Then it succeeds

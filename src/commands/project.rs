@@ -1,7 +1,8 @@
-//! Running a project folder: build it, sign it with this machine's own key,
-//! and launch it through the same verification and admission as a file.
+//! Running a project folder, a script or a public image: build or seal it, sign it
+//! with this machine's own key, and launch it through the same verification and
+//! admission as a file.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, IsTerminal as _};
 use std::path::{Path, PathBuf};
 
@@ -16,7 +17,8 @@ use super::reply::read_input;
 use super::run::{launch, piped_input};
 use crate::local::run_config;
 use crate::local::{
-    Evidence, app_signing_key, developer_dir, enroll_developer, operator_profile, publish_with,
+    Evidence, app_signing_key, developer_dir, enroll_developer, images_dir, operator_profile,
+    publish_with,
 };
 use crate::{
     error::{Error, WithFields},
@@ -144,6 +146,74 @@ pub(super) fn run_script(
     launch_built(built, None, &config, input, output)
 }
 
+/// What writes a build configuration with the base that images run on.
+const MAKE_IMAGE_BASE: &str = if cfg!(target_os = "macos") {
+    "`just builder` in a TinyMachines checkout makes one"
+} else {
+    "`just run` in a TinyMachines checkout makes one, in .fixtures/run: set TINYMACHINES_HOME to it"
+};
+
+/// Run the own command of the public image `name`. What an earlier run pulled is
+/// used without the network, unless `fresh`.
+pub(super) fn run_image(
+    name: &str,
+    fresh: bool,
+    config: Option<PathBuf>,
+    input: Option<&Path>,
+    output: Output,
+) -> Result<(), Error> {
+    if let Err(error) = tm_oci::ImageReference::parse(name) {
+        return Err(not_an_image(name, error));
+    }
+    // Ahead of the download and of any new key.
+    let no_base = |why: String| {
+        format!(
+            "no file or folder is named {name}, and it cannot run as an image: {why}; \
+             {MAKE_IMAGE_BASE}"
+        )
+    };
+    let config = owner_config(config).map_err(|error| no_base(error.to_string()))?;
+    if !has_image_base(&read_bounded(&config, 64 * 1024)?)? {
+        return Err(no_base(format!("{} has no base named image", config.display())).into());
+    }
+    let input = input.map(read_input).transpose()?;
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        arch => return Err(format!("images do not run on {arch}").into()),
+    };
+    let mut asked = false;
+    let image = tm_oci::pull(name, arch, &images_dir()?, fresh, || {
+        asked = true;
+        if matches!(output, Output::Text) {
+            eprintln!("Pulling {name} for {arch}");
+        }
+    })
+    .map_err(|error| not_an_image(name, error))?;
+    if asked && matches!(output, Output::Text) {
+        eprintln!(
+            "Pulled {}\nIt is what the registry names, but no publisher's signature was checked.",
+            image.digest
+        );
+    }
+    let built = Client::local().seal_image(&image, &config)?;
+    launch_built(built, None, &config, input, output)
+}
+
+/// `error`, and where it means that `name` is no image, that it is no file either.
+fn not_an_image(name: &str, error: tm_oci::Error) -> Error {
+    match error {
+        tm_oci::Error::InvalidReference(_)
+        | tm_oci::Error::Status {
+            code: 401 | 403 | 404,
+            ..
+        } => {
+            format!("{name:?} is neither a file or folder here nor a public image: {error}").into()
+        }
+        error => error.into(),
+    }
+}
+
 /// Sign with this machine's trust, keep the archive, and launch it.
 fn launch_built(
     mut built: SealedMachine,
@@ -163,7 +233,7 @@ fn launch_built(
     // Only after the build succeeds: a failed one must not change what is trusted.
     let (trust, enrolled) = enroll_developer()?;
     if enrolled && matches!(output, Output::Text) {
-        eprintln!("This machine now trusts its own signer for the folders you run.");
+        eprintln!("This machine now trusts its own signer for the machines it builds.");
     }
     // The trust change stands even if the run then fails, so both reports say it.
     let ran = || -> Result<(), Error> {
@@ -172,20 +242,9 @@ fn launch_built(
             None => piped_input()?,
         };
         let dir = developer_dir()?;
+        // This digest covers the base, and so an image's disk too.
         let archive = dir.join(format!("{}.tinymachine", built.application));
-        // Only the newest build is kept.
-        for entry in fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path != archive && path.extension() == Some("tinymachine".as_ref()) {
-                fs::remove_file(path)?;
-            }
-        }
-        match publish_with(&archive, |file| built.write_archive(file)) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            written => {
-                written?;
-            }
-        }
+        let _in_use = keep(&dir, &archive, |file| built.write_archive(file).map(drop))?;
         let evidence = Evidence::open()?;
         let model = model_credential
             .as_deref()
@@ -236,6 +295,35 @@ fn launch_built(
     })
 }
 
+/// Write `archive` into `dir` and remove the others there, except those another
+/// run is using. This one counts as in use while the returned file is open.
+fn keep(
+    dir: &Path,
+    archive: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<File> {
+    // One run at a time gets past this, so a pending file is a killed run's.
+    let turn = File::create(dir.join("lock"))?;
+    turn.lock()?;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let ours = path.extension() == Some("tinymachine".as_ref())
+            || path
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b".pending-"));
+        if ours && path != archive && File::open(&path)?.try_lock().is_ok() {
+            fs::remove_file(path)?;
+        }
+    }
+    match publish_with(archive, write) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        written => written?,
+    }
+    let kept = File::open(archive)?;
+    kept.lock_shared()?;
+    Ok(kept)
+}
+
 /// A script is read once here to see that it is one; the seal has its own limit.
 const MAX_SCRIPT_BYTES: usize = 64 << 20;
 
@@ -245,6 +333,18 @@ fn source(trust: &OperatorTrust) -> TrustSource<'_> {
         publisher: &trust.publisher,
         minimum_generation: trust.minimum_generation,
     }
+}
+
+/// Whether that file names the base that images run on. Sealing checks the rest.
+fn has_image_base(config: &[u8]) -> Result<bool, Error> {
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        #[serde(default)]
+        custom_bases: toml::Table,
+    }
+    let owner: Owner = toml::from_str(std::str::from_utf8(config)?)
+        .map_err(|_| "invalid [custom_bases] in the build configuration")?;
+    Ok(owner.custom_bases.contains_key("image"))
 }
 
 /// The backend for what `owner-build.toml` seals: its `[firecracker]` pin on
@@ -263,6 +363,73 @@ fn owner_backend(config: &[u8], root: &Path) -> Result<LocalBackend, Error> {
 mod tests {
     use super::*;
     use tm_client::FirecrackerSandbox;
+
+    #[test]
+    fn no_image_base_names_the_command_to_run() {
+        let dir = std::env::temp_dir().join(format!("tm-no-image-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let config = dir.join("owner-build.toml");
+        fs::write(
+            &config,
+            "workload_base = 'base'\n[custom_bases.disk-packs]\n",
+        )
+        .unwrap();
+        // A registry that cannot exist: asking it would fail in another way.
+        let error = run_image("no.invalid/a", false, Some(config), None, Output::Json);
+        fs::remove_dir_all(&dir).unwrap();
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("no base named image"), "{error}");
+        let command = if cfg!(target_os = "macos") {
+            "`just builder`"
+        } else {
+            "`just run`"
+        };
+        assert!(error.contains(command), "{error}");
+    }
+
+    #[test]
+    fn only_the_newest_archive_and_those_in_use_are_kept() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("tm-keep-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let names = || {
+            let mut names: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let run = |name: &str| keep(&dir, &dir.join(name), |file| file.write_all(b"x")).unwrap();
+        fs::write(dir.join(".pending-0"), "a killed run's").unwrap();
+        fs::write(dir.join("other"), "not an archive").unwrap();
+        let first = run("a.tinymachine");
+        // The same machine twice at once.
+        let again = run("a.tinymachine");
+        drop(run("b.tinymachine"));
+        assert_eq!(names(), ["a.tinymachine", "b.tinymachine", "lock", "other"]);
+        drop((first, again));
+        drop(run("c.tinymachine"));
+        assert_eq!(names(), ["c.tinymachine", "lock", "other"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_name_says_neither_file_nor_image() {
+        let error = run_image("No Such", false, None, None, Output::Json).unwrap_err();
+        assert!(error.to_string().contains("neither a file or folder"));
+        let answered = |code| {
+            let host = "registry".into();
+            not_an_image("absent", tm_oci::Error::Status { host, code }).to_string()
+        };
+        for code in [401, 403, 404] {
+            let error = answered(code);
+            assert!(error.contains("neither a file or folder"), "{error}");
+            assert!(error.contains(&code.to_string()), "{error}");
+        }
+        // The registry's own trouble says nothing about the name.
+        assert!(!answered(500).contains("neither"));
+    }
 
     #[test]
     fn the_owner_config_pins_the_vmm_for_what_it_builds() {

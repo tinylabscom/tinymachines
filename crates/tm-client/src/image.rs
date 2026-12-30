@@ -331,6 +331,8 @@ mod tests {
         assert_eq!(one.record, two.record);
         let sealed = [&one, &two].map(|image| home.seal(image).unwrap());
         assert_ne!(sealed[0].base, sealed[1].base);
+        // `run` keeps its archives by this digest.
+        assert_ne!(sealed[0].application, sealed[1].application);
         assert_eq!(sealed[0].input_base, sealed[1].input_base);
         // Each pack is validly signed, but it is not the other image's.
         fs::copy(pack(&one), pack(&two)).unwrap();

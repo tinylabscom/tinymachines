@@ -385,7 +385,7 @@ pub(crate) fn enroll(
     publish_if_missing(trust, snapshot.unwrap_or_default().as_bytes())
 }
 
-/// Private directory for the newest archive built from a run folder.
+/// Private directory for the newest archive that `run` built.
 #[cfg(unix)]
 pub fn developer_dir() -> io::Result<PathBuf> {
     let state = local_root(LocalTree::State)?;
@@ -393,6 +393,14 @@ pub fn developer_dir() -> io::Result<PathBuf> {
     let dir = state.join("dev");
     private_dir(&dir)?;
     Ok(dir)
+}
+
+/// Where this user's pulled images are kept. The first pull makes it.
+#[cfg(unix)]
+pub fn images_dir() -> io::Result<PathBuf> {
+    let state = local_root(LocalTree::State)?;
+    private_root(&state)?;
+    Ok(state.join("images"))
 }
 
 /// Load or create a local signer, returned with its stored form and, when

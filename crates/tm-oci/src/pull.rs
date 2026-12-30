@@ -37,15 +37,23 @@ pub struct Image {
 
 /// Downloads and converts the Linux image `reference` names for `arch` (`amd64`
 /// or `arm64`), or finds it in the directory `cache`. A name pulled before uses
-/// no network, unless `fresh` asks the registry what it leads to now.
+/// no network, unless `fresh` asks the registry what it leads to now. `asking`
+/// is called once if the registry is about to be asked.
 ///
 /// # Errors
 /// Fails if the image is refused or cannot be downloaded, and if `cache` exists
 /// and belongs to another user or lets one in. The cache then holds what it held
 /// before.
-pub fn pull(reference: &str, arch: &str, cache: &Path, fresh: bool) -> Result<Image, Error> {
+pub fn pull(
+    reference: &str,
+    arch: &str,
+    cache: &Path,
+    fresh: bool,
+    asking: impl FnOnce(),
+) -> Result<Image, Error> {
     let image = ImageReference::parse(reference)?;
-    pull_from(&Registry::new(), &image, arch, cache, fresh, MAX_DISK)
+    let registry = Registry::new();
+    pull_from(&registry, &image, arch, cache, fresh, MAX_DISK, asking)
 }
 
 fn pull_from(
@@ -55,6 +63,7 @@ fn pull_from(
     cache: &Path,
     fresh: bool,
     max_disk: u64,
+    asking: impl FnOnce(),
 ) -> Result<Image, Error> {
     make_private(cache)?;
     let refs = cache.join("refs");
@@ -79,6 +88,7 @@ fn pull_from(
     // A killed pull leaves its files.
     remove(&partial)?;
     private_dir(&partial)?;
+    asking();
     let result = fetch(registry, image, arch, cache, &partial, max_disk).and_then(|found| {
         let new = partial.join("ref");
         fs::write(&new, &found.digest)?;
@@ -273,6 +283,7 @@ fn remove(path: &Path) -> io::Result<()> {
 mod tests {
     use std::collections::BTreeMap;
     use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use serde_json::{Value, json};
@@ -294,6 +305,8 @@ mod tests {
         files: Arc<Mutex<Files>>,
         server: Server,
         cache: Spool,
+        /// Pulls that said they would ask the registry.
+        asked: AtomicUsize,
     }
 
     impl World {
@@ -319,6 +332,7 @@ mod tests {
                 files,
                 server,
                 cache,
+                asked: AtomicUsize::new(0),
             }
         }
 
@@ -330,6 +344,9 @@ mod tests {
                 &self.cache.0,
                 fresh,
                 LIMIT,
+                || {
+                    self.asked.fetch_add(1, Ordering::Relaxed);
+                },
             )
         }
 
@@ -423,10 +440,12 @@ mod tests {
             assert_eq!(world.pull(name, "arm64", false).unwrap(), first);
         }
         assert_eq!(world.requests(), requests);
+        assert_eq!(world.asked.load(Ordering::Relaxed), 1);
         // By another name only the manifest and configuration are fetched.
         let by_digest = format!("a/b@{}", first.digest);
         assert_eq!(world.pull(&by_digest, "arm64", false).unwrap(), first);
         assert_eq!(world.requests(), requests + 2);
+        assert_eq!(world.asked.load(Ordering::Relaxed), 2);
     }
 
     #[test]

@@ -21,11 +21,12 @@ use crate::{
 
 #[derive(clap::Args)]
 pub(super) struct Args {
-    /// A project folder (or its `tinymachine.toml`) to build and run, or a
-    /// signed `.tinymachine` file to verify and run.
+    /// A project folder (or its `tinymachine.toml`) to build and run, a signed
+    /// `.tinymachine` file to verify and run, or, if neither has that name, a
+    /// public container image, such as `alpine:3.21`, whose own command to run.
     target: Option<PathBuf>,
-    /// For a folder or a script, the builder's `owner-build.toml`; for a file, the run
-    /// configuration. Each replaces the one installed on this machine.
+    /// For a folder, a script or an image, the builder's `owner-build.toml`; for a file,
+    /// the run configuration. Each replaces the one installed on this machine.
     #[arg(long)]
     config: Option<PathBuf>,
     /// A pack for a script or a folder: a `.tinypack` file, or an installed
@@ -51,6 +52,10 @@ pub(super) struct Args {
     /// Refuse to run unless `tinymachine machine warm` has a VM waiting.
     #[arg(long, conflicts_with = "detach")]
     require_warm: bool,
+    /// Ask the registry what the image's name leads to now, instead of running
+    /// the image that was pulled under it before.
+    #[arg(long)]
+    pull: bool,
 }
 
 impl Args {
@@ -71,6 +76,24 @@ impl Args {
             _ => target.is_dir(),
         };
         let builds = folder || script.is_some();
+        let image = image_name(&target).filter(|_| !builds);
+        if self.pull && image.is_none() {
+            return Err("--pull takes the name of a public image".into());
+        }
+        if let Some(image) = image
+            && (self.detach || self.require_warm)
+        {
+            let option = if self.detach {
+                "--detach"
+            } else {
+                "--require-warm"
+            };
+            return Err(format!(
+                "{option} takes a built .tinymachine file, and there is no file {image}; \
+                 an image runs only without it"
+            )
+            .into());
+        }
         if builds && self.detach {
             return Err(
                 "--detach takes a built file: run `tinymachine build`, then run that".into(),
@@ -110,6 +133,18 @@ impl Args {
             }
             .into());
         }
+        if let Some(image) = image {
+            #[cfg(unix)]
+            return super::project::run_image(
+                image,
+                self.pull,
+                self.config,
+                self.input.as_deref(),
+                output,
+            );
+            #[cfg(not(unix))]
+            return Err(format!("there is no file {image}, and images need macOS or Linux").into());
+        }
         if self.detach {
             return machine::start(
                 machine::Launch {
@@ -142,6 +177,21 @@ impl Args {
         }
         with_launch_config(&target, self.config.as_deref(), warm, run)
     }
+}
+
+/// `target` as the name of an image: no file has that name, and it is not
+/// written as a path or as a file `run` takes.
+fn image_name(target: &Path) -> Option<&str> {
+    let name = target.to_str()?;
+    let file = matches!(
+        target.extension().and_then(|name| name.to_str()),
+        Some("tinymachine" | "toml")
+    );
+    let path = name.starts_with(['.', '/', '~']) || name.ends_with('/');
+    let missing = target
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+    (!file && !path && missing).then_some(name)
 }
 
 /// The VM waiting for this machine, if any. Any other launch boots one.
@@ -355,6 +405,62 @@ fn write_output<W: io::Write + io::IsTerminal>(mut stream: W, text: &str) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_existing_file_or_folder_is_never_an_image() {
+        // Tests run in the package's directory.
+        for name in ["src", "Cargo.toml", "LICENSE", "src/main.rs"] {
+            assert_eq!(image_name(Path::new(name)), None, "{name}");
+        }
+        for name in [
+            "alpine",
+            "alpine:3.21",
+            "python:3.12-slim",
+            "ghcr.io/a/b:v1",
+        ] {
+            assert_eq!(image_name(Path::new(name)), Some(name));
+        }
+    }
+
+    #[test]
+    fn dot_and_slash_paths_are_never_images() {
+        for name in [
+            ".",
+            "..",
+            "./alpine",
+            "../alpine",
+            "/alpine",
+            "~/alpine",
+            "alpine/",
+            "alpine.tinymachine",
+            "alpine.toml",
+            "LICENSE/alpine",
+        ] {
+            assert_eq!(image_name(Path::new(name)), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn detach_warm_and_pack_refuse_an_image() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let refused = |line: &str| {
+            let cli = <Cli as clap::Parser>::try_parse_from(line.split(' ')).unwrap();
+            cli.args.run(Output::Json).unwrap_err().to_string()
+        };
+        for option in ["--detach", "--require-warm", "--pack tools.tinypack"] {
+            let error = refused(&format!("run {option} no-such-image"));
+            let option = option.split(' ').next().unwrap();
+            assert!(error.starts_with(&format!("{option} takes a ")), "{error}");
+        }
+        for target in ["absent.tinymachine", "src", "LICENSE", "-- LICENSE"] {
+            let error = refused(&format!("run --pull {target}"));
+            assert!(error.starts_with("--pull takes"), "{error}");
+        }
+    }
 
     #[test]
     fn a_failed_json_run_still_reports_what_was_delivered() {
