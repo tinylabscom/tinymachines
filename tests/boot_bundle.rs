@@ -381,6 +381,7 @@ fn guest_runs_an_application_record() {
 #include "guest-init.c"
 #undef main
 #include <assert.h>
+#include <sys/resource.h>
 #define PROGRAM SOFTWARE_ROOT "/p/sh"
 static unsigned char bytes[3 << 20];
 static char wide[128 << 10];
@@ -409,6 +410,11 @@ static int run(size_t size)
     pid_t child = fork();
     if (child == 0) {
         assert(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
+        /* The guest's stack limit, which sets how much Linux passes on. */
+        struct rlimit stack;
+        assert(getrlimit(RLIMIT_STACK, &stack) == 0);
+        stack.rlim_cur = 8 << 20;
+        assert(setrlimit(RLIMIT_STACK, &stack) == 0);
         exec_app(app);
     }
     int status;
