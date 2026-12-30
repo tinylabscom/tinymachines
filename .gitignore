@@ -17,3 +17,4 @@ specs/research.md
 # keys
 *.key
 *.public
+mutants.out*/
