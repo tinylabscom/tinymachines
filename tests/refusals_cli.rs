@@ -444,7 +444,7 @@ fn installed_profile_refuses_shared_or_escaping_inputs() -> TestResult {
     // `run` takes only an archive path when it uses this profile.
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         scratch.refused(
-            &["machine", "run", "app.bin"],
+            &["machine", "run", "./app.bin"],
             "takes a .tinymachine archive path",
         )?;
     }

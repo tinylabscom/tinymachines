@@ -13,3 +13,7 @@ specs/research.md
 
 # packed machine archives
 *.tinymachine
+
+# keys
+*.key
+*.public

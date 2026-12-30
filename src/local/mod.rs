@@ -14,7 +14,7 @@ pub(crate) use tm_client::local::{
 };
 #[cfg(unix)]
 pub(crate) use tm_client::local::{
-    developer_dir, enroll_developer, operator_profile, runs_root, sender, trusted_file,
+    developer_dir, enroll_developer, images_dir, operator_profile, runs_root, sender, trusted_file,
 };
 
 /// Where the host that keeps `machine` warm, if there is one, can be found.
