@@ -793,7 +793,8 @@ RUST_LOG=debug cargo run --locked -- config check tests/fixtures/composed
 Telemetry is off when neither local tracing nor remote export is requested.
 `RUST_LOG=info` opts into local operation summaries on stderr;
 `RUST_LOG=debug` adds phase timings, including separate file reads and TOML
-parsing. Traces are always plain text. An empty `RUST_LOG` selects `info`.
+parsing. Traces are colored on a terminal and plain otherwise, or when `NO_COLOR`
+is set. An empty `RUST_LOG` selects `info`.
 Configuration contents, filesystem paths and endpoint values
 are not trace fields. User-facing validation errors are separate diagnostics.
 The library also emits spans for host policy resolution but does not install a
