@@ -68,8 +68,9 @@ impl fmt::Display for MailboxRunFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}\nVM stopped; execution receipt: {}",
+            "{}\nattempt: {}\nVM stopped; execution receipt: {}",
             self.message,
+            self.attempt,
             self.receipt.display()
         )
     }

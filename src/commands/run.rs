@@ -289,8 +289,9 @@ pub(super) fn launch(
     match output {
         Output::Text => writeln!(
             io::stderr(),
-            "source: {}\nVM stopped; execution receipt: {}",
+            "source: {}\nattempt: {}\nVM stopped; execution receipt: {}",
             source(&result.stopped),
+            result.stopped.attempt_id,
             receipt.display()
         )?,
         Output::Json => {
