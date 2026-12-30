@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use tm_client::{
-    BuildEvidenceError, BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalBackend,
-    LocalPolicy, LocalRun, MAX_KEY_BYTES, ModelGrant, OperatorTrust, PackPublisher, PackageDigest,
-    Program, ProgramSelection, SealedMachine, TrustSource, add_pack, claimed_applications,
+    BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalBackend, LocalPolicy, LocalRun,
+    MAX_KEY_BYTES, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
+    ProgramSelection, SealedMachine, TrustSource, add_pack, choose_word, claimed_applications,
     pack_names, read_bounded,
 };
 
@@ -154,40 +154,8 @@ fn refuse_early(
     config: &Path,
     packs: &Packs,
 ) -> Result<(), Error> {
-    let word = &words[0];
-    let script = match read_bounded(Path::new(word), MAX_SCRIPT_BYTES) {
-        Ok(bytes) => bytes.starts_with(b"#!"),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.into()),
-    };
-    if script && words.len() == 1 && env.is_empty() {
-        return Ok(());
-    }
-    let offered = claimed_applications(config, &packs.packs)?;
-    let claimed = word.to_str().is_some_and(|word| {
-        let (pack, name) = match word.split_once(':') {
-            Some((pack, name)) => (Some(pack), name),
-            None => (None, word),
-        };
-        offered.iter().any(|(owner, names)| {
-            pack.is_none_or(|pack| pack == owner) && names.iter().any(|other| other == name)
-        })
-    });
-    if claimed {
-        return Ok(());
-    }
-    let shown = word.to_string_lossy().into_owned();
-    Err(match (script, env.first()) {
-        (false, _) => BuildEvidenceError::NotAScript {
-            word: shown,
-            offered,
-        },
-        (true, Some(value)) if words.len() == 1 => {
-            BuildEvidenceError::ApplicationEnvironment(value.clone())
-        }
-        (true, _) => BuildEvidenceError::ApplicationArguments(shown),
-    }
-    .into())
+    choose_word(words, env, &claimed_applications(config, &packs.packs)?)?;
+    Ok(())
 }
 
 /// Sign with this machine's trust, keep the archive, and launch it.
@@ -281,9 +249,6 @@ fn launch_built(
         }
     })
 }
-
-/// A script is read once here to see that it is one; the seal has its own limit.
-const MAX_SCRIPT_BYTES: usize = 64 << 20;
 
 fn source(trust: &OperatorTrust) -> TrustSource<'_> {
     TrustSource {

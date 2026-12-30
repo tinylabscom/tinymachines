@@ -15,7 +15,7 @@ pub use tm_build::rootfs::{MAX_ROOTFS_BYTES, PreparedRootfs};
 pub use tm_build::{
     BuildEvidenceError, BuildOverrides, BuilderSeal, BuiltApplication, BuiltBase, BuiltInit,
     OperatorTrust, PackContents, PackSeal, Program, ProgramSelection, SealedBuilder, SealedMachine,
-    SealedPack,
+    SealedPack, choose_word,
 };
 pub use tm_keys::{
     Error as KeyError, MAX_KEY_BYTES, PUBLIC_KEY_LEN, Signer, generate as generate_key,

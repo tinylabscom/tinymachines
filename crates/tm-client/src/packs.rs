@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf, absolute};
 
 use tm_package::TrustEvidence;
-use tm_package::pack::MAX_PACKS;
+use tm_package::pack::{Application, MAX_PACKS};
 use tm_runtime::input::{VerifiedPackInput, pack_claims, pack_manifest};
 
 use crate::local::{chosen_home, enroll, invalid, private_dir, private_file, publish_with};
@@ -89,15 +89,15 @@ pub fn pack_names(owner_config: &Path, packs: &[String]) -> io::Result<Vec<Strin
     Ok(names)
 }
 
-/// The names of the applications each of `packs` says it offers, for refusing a
-/// mistyped one before any publisher is asked about. Nothing is verified.
+/// The applications each of `packs` says it offers, for refusing a mistyped
+/// command before any publisher is asked about. Nothing is verified.
 ///
 /// # Errors
 /// As [`pack_names`].
 pub fn claimed_applications(
     owner_config: &Path,
     packs: &[String],
-) -> io::Result<Vec<(String, Vec<String>)>> {
+) -> io::Result<Vec<(String, Vec<Application>)>> {
     let names = pack_names(owner_config, packs)?;
     let text = fs::read_to_string(owner_config)?;
     let root = owner_config.parent().unwrap_or(Path::new("."));
@@ -110,13 +110,8 @@ pub fn claimed_applications(
             root.join(archive.ok_or_else(|| invalid(format!("no pack named {name}")))?)
         };
         let claims = pack_manifest(&path)?;
-        let applications: Vec<_> = claims
-            .applications
-            .into_iter()
-            .map(|app| app.name)
-            .collect();
-        if !applications.is_empty() {
-            offered.push((claims.name, applications));
+        if !claims.applications.is_empty() {
+            offered.push((claims.name, claims.applications));
         }
     }
     Ok(offered)
@@ -738,7 +733,15 @@ mod tests {
         let pack = scratch.0.join("tools.tinypack");
         sealed.write(fs::File::create(&pack).unwrap()).unwrap();
         let expected = vec![("tools".to_owned(), vec!["show".to_owned()])];
-        let named = |value: &str| claimed_applications(&scratch.config(), &[value.to_owned()]);
+        let named = |value: &str| {
+            let offered = claimed_applications(&scratch.config(), &[value.to_owned()])?;
+            io::Result::Ok(
+                offered
+                    .into_iter()
+                    .map(|(pack, apps)| (pack, apps.into_iter().map(|app| app.name).collect()))
+                    .collect::<Vec<(String, Vec<String>)>>(),
+            )
+        };
         assert_eq!(named(pack.to_str().unwrap()).unwrap(), expected);
         let (added, _) = scratch.add_as(PackageDigest::of(b"official"), &pack, &[], true);
         added.unwrap();

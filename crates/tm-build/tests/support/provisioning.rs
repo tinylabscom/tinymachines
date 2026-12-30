@@ -1406,3 +1406,29 @@ fn a_word_no_pack_declares_is_a_script_or_refused() {
         );
     }
 }
+
+#[test]
+fn a_declared_application_wins_over_a_folder_of_its_name() {
+    // Tests run in the crate's folder, so `src` is a directory here.
+    let offered = [(
+        "disk".to_owned(),
+        vec![tm_package::pack::Application {
+            name: "src".into(),
+            program: "bin/src".into(),
+            args: Vec::new(),
+            takes_args: false,
+            env: Vec::new(),
+            set: Default::default(),
+        }],
+    )];
+    let chosen = tm_build::choose_word(&["src".into()], &[], &offered).unwrap();
+    assert!(matches!(chosen, tm_build::Word::Application("disk", app) if app.name == "src"));
+    let refused = tm_build::choose_word(&["src".into()], &["TOKEN=secret".into()], &offered)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        refused.contains("TOKEN") && !refused.contains("secret"),
+        "{refused}"
+    );
+}

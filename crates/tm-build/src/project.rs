@@ -651,7 +651,18 @@ pub fn seal_program(
         unix_now()?,
     )?;
     match program {
-        Program::Words { words, env } => bytes = word_program(words, env, &provisioned)?,
+        Program::Words { words, env } => {
+            let offered = provisioned
+                .pack
+                .as_ref()
+                .map_or(&[][..], |pack| pack.applications.as_slice());
+            bytes = match choose_word(words, env, offered)? {
+                Word::Application(pack, application) => {
+                    application_record(pack, application, &words[1..], env)?
+                }
+                Word::Script(script) => script,
+            };
+        }
         // The guest finds the disk by its signed name, not by the operator's name for it.
         Program::File(_) if image => {
             if !provisioned.has_disk("root") {
@@ -677,20 +688,28 @@ pub fn seal_program(
     provisioned.seal(&program, digest, memory_mib)
 }
 
-/// The one owner of what a word after `--` means.
-fn word_program(
+/// What the word after `--` names.
+pub enum Word<'a> {
+    /// A pack's name and the application it declares.
+    Application(&'a str, &'a Application),
+    /// A `#!` script's bytes.
+    Script(Vec<u8>),
+}
+
+/// The one owner of what a word after `--` means, and of what it accepts. A
+/// declared application wins over any file of its name, which is then not read.
+///
+/// # Errors
+/// Refuses a word that is neither, one that more than one pack offers, and
+/// arguments or environment the application or script does not take.
+pub fn choose_word<'a>(
     words: &[OsString],
     env: &[String],
-    provisioned: &Provisioned,
-) -> Result<Vec<u8>, BuildEvidenceError> {
-    let read = |path: &Path| read_bounded(path, tm_package::MAX_MEMBER_BYTES);
+    offered: &'a [(String, Vec<Application>)],
+) -> Result<Word<'a>, BuildEvidenceError> {
     let [word, args @ ..] = words else {
         return Err(BuildEvidenceError::Program);
     };
-    let offered = provisioned
-        .pack
-        .as_ref()
-        .map_or(&[][..], |pack| pack.applications.as_slice());
     let named = word.to_str().map_or_else(Vec::new, |word| {
         let (pack, name) = match word.split_once(':') {
             Some((pack, name)) => (Some(pack), name),
@@ -706,10 +725,35 @@ fn word_program(
             .collect()
     });
     let shown = word.to_string_lossy().into_owned();
+    // Only the name is shown: the value may be a credential.
+    let refuse_env = |entry: &str| {
+        let name = entry.split_once('=').map_or(entry, |(name, _)| name);
+        Err(BuildEvidenceError::ApplicationEnvironment(name.to_owned()))
+    };
     match named.as_slice() {
-        [(pack, application)] => application_record(pack, application, args, env),
+        [(pack, application)] => {
+            if !args.is_empty() && !application.takes_args {
+                return Err(BuildEvidenceError::ApplicationArguments(
+                    application.name.clone(),
+                ));
+            }
+            for (index, entry) in env.iter().enumerate() {
+                let name = entry.split_once('=').map(|(name, _)| name);
+                let repeated = |name: &str| {
+                    env[..index]
+                        .iter()
+                        .any(|other| other.split_once('=').is_some_and(|(o, _)| o == name))
+                };
+                if !name.is_some_and(|name| {
+                    application.env.iter().any(|allowed| allowed == name) && !repeated(name)
+                }) {
+                    return refuse_env(entry);
+                }
+            }
+            Ok(Word::Application(pack, application))
+        }
         [] => {
-            let script = match read(Path::new(word)) {
+            let script = match read_bounded(Path::new(word), tm_package::MAX_MEMBER_BYTES) {
                 Ok(bytes) if bytes.starts_with(b"#!") => bytes,
                 Ok(_) => return Err(not_a_script(shown, offered)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -719,10 +763,10 @@ fn word_program(
             };
             if !args.is_empty() {
                 Err(BuildEvidenceError::ApplicationArguments(shown))
-            } else if let Some(value) = env.first() {
-                Err(BuildEvidenceError::ApplicationEnvironment(value.clone()))
+            } else if let Some(entry) = env.first() {
+                refuse_env(entry)
             } else {
-                Ok(script)
+                Ok(Word::Script(script))
             }
         }
         several => Err(BuildEvidenceError::AmbiguousApplication(
@@ -754,29 +798,11 @@ fn application_record(
     args: &[OsString],
     env: &[String],
 ) -> Result<Vec<u8>, BuildEvidenceError> {
-    if !args.is_empty() && !application.takes_args {
-        return Err(BuildEvidenceError::ApplicationArguments(
-            application.name.clone(),
-        ));
-    }
     let set: Vec<String> = application
         .set
         .iter()
         .map(|(name, value)| format!("{name}={value}"))
         .collect();
-    for (index, entry) in env.iter().enumerate() {
-        let name = entry.split_once('=').map(|(name, _)| name);
-        let repeated = |name: &str| {
-            env[..index]
-                .iter()
-                .any(|other| other.split_once('=').is_some_and(|(o, _)| o == name))
-        };
-        if !name.is_some_and(|name| {
-            application.env.iter().any(|allowed| allowed == name) && !repeated(name)
-        }) {
-            return Err(BuildEvidenceError::ApplicationEnvironment(entry.clone()));
-        }
-    }
     let path = format!("/software/{pack}/{}", application.program);
     let argv: Vec<&[u8]> = std::iter::once(path.as_bytes())
         .chain(application.args.iter().map(String::as_bytes))

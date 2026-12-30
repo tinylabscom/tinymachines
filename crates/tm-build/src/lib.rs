@@ -35,8 +35,8 @@ pub use builders::nix::HvfNixProducer;
 pub use error::BuildEvidenceError;
 pub use project::{
     BuildOverrides, BuiltApplication, BuiltBase, BuiltInit, OperatorTrust, Program,
-    ProgramSelection, SealedMachine, build_base, build_init, build_project, init_project,
-    pack_archive, pack_pin, seal_program,
+    ProgramSelection, SealedMachine, Word, build_base, build_init, build_project, choose_word,
+    init_project, pack_archive, pack_pin, seal_program,
 };
 pub use seal_builder::{BuilderSeal, SealedBuilder, seal_builder};
 pub use seal_pack::{PackContents, PackSeal, SealedPack, seal_pack};
