@@ -25,6 +25,7 @@ std.thread.builder.Builder
 std.thread.builder.Builder.new
 std.thread.builder.Builder.spawn
 std.thread.join_handle.JoinHandle
+std.time.Instant
 tm_audit.error.Error.Insts.CoreConvertFromError.from
 tm_audit.journal.LOG
 tm_audit.order_directory

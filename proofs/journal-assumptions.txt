@@ -4,6 +4,7 @@ core.io.error.Error
 propext
 std.path.PathBuf
 std.thread.join_handle.JoinHandle
+std.time.Instant
 tm_audit.event.Machine
 tm_audit.event.MailboxControlDecision
 tm_audit.journal.AuditJournal.sign_next
