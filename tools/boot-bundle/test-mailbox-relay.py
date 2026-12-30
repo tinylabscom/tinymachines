@@ -280,7 +280,8 @@ def main():
         fc = Path(temp) / "firecracker-init"
         subprocess.run(checked + [SOURCE / "guest-init.c",
                        SOURCE / "test-firecracker-syscalls.c", "-lz",
-                       "-Wl,--wrap=socket,--wrap=bind,--wrap=accept4,--wrap=reboot,--wrap=fork",
+                       "-Wl,--wrap=socket,--wrap=bind,--wrap=accept4,--wrap=reboot,--wrap=fork,"
+                       "--wrap=chmod,--wrap=ioctl",
                        "-o", fc], check=True)
         firecracker_shutdown(fc)
         if args.shutdown_only:
