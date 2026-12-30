@@ -102,6 +102,7 @@ std.thread.builder.Builder.new
 std.thread.builder.Builder.spawn
 std.thread.join_handle.JoinHandle
 std.time.Instant
+std.time.Instant.now
 std.time.SystemTime
 std.time.SystemTime.duration_since
 std.time.SystemTime.now
