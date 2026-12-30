@@ -873,7 +873,7 @@ fn a_machine_with_a_disk_launches_with_512_mib() {
     owner.write("script", b"#!/bin/sh");
     for (pack, expected) in [("disk", 512), ("tools", 128)] {
         let sealed = tm_build::seal_program(
-            &owner.path("script"),
+            tm_build::Program::File(&owner.path("script")),
             &owner.path("owner.toml"),
             tm_build::ProgramSelection {
                 packs: &[pack.to_owned()],
@@ -914,7 +914,7 @@ fn an_image_record_needs_the_image_base_and_a_disk_signed_as_root() {
         owner.write("owner.toml", config.as_bytes());
         let packs: Vec<String> = packs.iter().map(|name| (*name).into()).collect();
         tm_build::seal_program(
-            &owner.path("record"),
+            tm_build::Program::File(&owner.path("record")),
             &owner.path("owner.toml"),
             tm_build::ProgramSelection {
                 base,
@@ -993,7 +993,7 @@ fn an_image_root_is_the_only_pack_and_is_verified_like_one() {
     };
     let seal = |program: &str, root, packs: &[String]| {
         tm_build::seal_program(
-            &owner.path(program),
+            tm_build::Program::File(&owner.path(program)),
             &owner.path("owner.toml"),
             tm_build::ProgramSelection {
                 image_root: Some(root),
@@ -1047,6 +1047,7 @@ fn an_image_root_is_the_only_pack_and_is_verified_like_one() {
                 contents: tm_build::PackContents::SoftwareDisk(&owner.path("root.ext4")),
                 resources: Default::default(),
                 mailbox: None,
+                applications: &[],
             },
             &owner.read(&format!("{key}.der")),
         )
@@ -1096,7 +1097,7 @@ fn a_script_takes_a_packs_minimum_when_it_gives_no_default() {
     owner.write("owner.toml", owner.config(&["tools"]).as_bytes());
     owner.write("script", b"#!/bin/sh");
     let sealed = tm_build::seal_program(
-        &owner.path("script"),
+        tm_build::Program::File(&owner.path("script")),
         &owner.path("owner.toml"),
         tm_build::ProgramSelection {
             packs: &["tools".to_owned()],
@@ -1405,4 +1406,144 @@ mod answered {
             Error::Rootfs(RootfsError::BaseLayout)
         );
     }
+}
+
+/// Two disk packs that each offer `show`; `disk` also offers `fixed`.
+fn application_packs(name: &str) -> Owner {
+    let (owner, stale) = disk_pack_bases(name, "mounting.boot");
+    let show = "[[application]]\nname = 'show'\nprogram = 'bin/show'\nargs = ['-I']\n\
+                takes_args = true\nenv = ['K']\nset = { HOME = '/tmp' }\n";
+    let fixed = "[[application]]\nname = 'fixed'\nprogram = 'bin/fixed'\n";
+    owner.pack("disk", "software_disk", &disk(2), &format!("{show}{fixed}"));
+    owner.pack("tools", "software_disk", &disk(2), show);
+    // The packs changed, so their pins did.
+    let bases = &stale[stale.find("[custom_bases").expect("disk base")..];
+    let config = format!("{}{bases}", owner.config(&["disk", "tools"]));
+    owner.write("owner.toml", config.as_bytes());
+    owner
+}
+
+fn seal_words(
+    owner: &Owner,
+    packs: &[&str],
+    words: &[&str],
+    env: &[&str],
+) -> Result<tm_build::SealedMachine, tm_build::BuildEvidenceError> {
+    let words: Vec<std::ffi::OsString> = words.iter().map(Into::into).collect();
+    let env: Vec<String> = env.iter().map(|value| (*value).to_owned()).collect();
+    let packs: Vec<String> = packs.iter().map(|value| (*value).to_owned()).collect();
+    tm_build::seal_program(
+        tm_build::Program::Words {
+            words: &words,
+            env: &env,
+        },
+        &owner.path("owner.toml"),
+        tm_build::ProgramSelection {
+            packs: &packs,
+            ..Default::default()
+        },
+    )
+}
+
+fn record(argv: &[&str], env: &[&str]) -> PackageDigest {
+    let bytes = |strings: &[&str]| -> Vec<Vec<u8>> {
+        strings.iter().map(|s| s.as_bytes().to_vec()).collect()
+    };
+    let (argv, env) = (bytes(argv), bytes(env));
+    let argv: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+    let env: Vec<&[u8]> = env.iter().map(Vec::as_slice).collect();
+    PackageDigest::of(&tm_package::record::encode(&argv, &env).unwrap())
+}
+
+#[test]
+fn a_declared_application_is_sealed_as_its_record() {
+    let owner = application_packs("application-record");
+    let expected = record(
+        &["/software/disk/bin/show", "-I", "a b", ""],
+        &["HOME=/tmp", "K=v"],
+    );
+    for word in ["show", "disk:show"] {
+        let sealed = seal_words(&owner, &["disk"], &[word, "a b", ""], &["K=v"]).unwrap();
+        assert_eq!(sealed.entrypoint, expected, "{word}");
+    }
+}
+
+#[test]
+fn a_name_two_packs_offer_must_say_which() {
+    let owner = application_packs("application-ambiguous");
+    let refused = seal_words(&owner, &["disk", "tools"], &["show"], &[])
+        .err()
+        .unwrap();
+    assert!(
+        refused.to_string().contains("disk:show or tools:show"),
+        "{refused}"
+    );
+    let sealed = seal_words(&owner, &["disk", "tools"], &["tools:show"], &[]).unwrap();
+    assert_eq!(
+        sealed.entrypoint,
+        record(&["/software/tools/bin/show", "-I"], &["HOME=/tmp"])
+    );
+}
+
+#[test]
+fn what_an_application_does_not_declare_is_refused() {
+    let owner = application_packs("application-refused");
+    for (words, env) in [
+        (vec!["fixed", "a"], vec![]),
+        (vec!["show"], vec!["OTHER=v"]),
+        (vec!["show"], vec!["HOME=/"]),
+        (vec!["show"], vec!["K=a", "K=b"]),
+        (vec!["show"], vec!["K"]),
+    ] {
+        assert!(
+            seal_words(&owner, &["disk"], &words, &env).is_err(),
+            "{words:?} {env:?}"
+        );
+    }
+}
+
+#[test]
+fn a_word_no_pack_declares_is_a_script_or_refused() {
+    let owner = application_packs("application-script");
+    owner.write("show", b"#!/bin/sh");
+    owner.write("plain", b"not a script");
+    let script = owner.path("show").display().to_string();
+    // A path is never an application name, so this is the file.
+    let sealed = seal_words(&owner, &["disk"], &[&script], &[]).unwrap();
+    assert_eq!(sealed.entrypoint, PackageDigest::of(b"#!/bin/sh"));
+    assert!(seal_words(&owner, &["disk"], &[&script, "a"], &[]).is_err());
+    assert!(seal_words(&owner, &["disk"], &[&script], &["K=v"]).is_err());
+    for word in ["pyhton", &owner.path("plain").display().to_string()] {
+        let refused = seal_words(&owner, &["disk"], &[word], &[]).err().unwrap();
+        assert!(
+            refused.to_string().contains("disk offers: show, fixed"),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn a_declared_application_wins_over_a_folder_of_its_name() {
+    // Tests run in the crate's folder, so `src` is a directory here.
+    let offered = [(
+        "disk".to_owned(),
+        vec![tm_package::pack::Application {
+            name: "src".into(),
+            program: "bin/src".into(),
+            args: Vec::new(),
+            takes_args: false,
+            env: Vec::new(),
+            set: Default::default(),
+        }],
+    )];
+    let chosen = tm_build::choose_word(&["src".into()], &[], &offered).unwrap();
+    assert!(matches!(chosen, tm_build::Word::Application("disk", app) if app.name == "src"));
+    let refused = tm_build::choose_word(&["src".into()], &["TOKEN=secret".into()], &offered)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        refused.contains("TOKEN") && !refused.contains("secret"),
+        "{refused}"
+    );
 }

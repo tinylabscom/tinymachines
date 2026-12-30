@@ -123,6 +123,10 @@ pub(crate) struct Record {
     pub position: usize,
     pub predecessor: Option<Hash>,
     pub unix_seconds: Option<u64>,
+    /// Microseconds from the journal's opening to this record, by the host's
+    /// monotonic clock. Absent from records written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_us: Option<u64>,
     pub origin: Origin,
     pub scope: Scope,
     pub event: Event,

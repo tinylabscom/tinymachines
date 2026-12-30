@@ -344,10 +344,10 @@ Scenario: what a script run cannot take is refused before anything is installed
   And the output contains "two packs named tools"
   When I run "machine run --config owner/owner-build.toml --key owner/pack-signer/state/keys/app.public --pack tools.tinypack -- script more"
   Then it is refused
-  And the output contains "one script after --"
+  And the output contains "takes no arguments"
   When I run "machine run --config owner/owner-build.toml --key owner/pack-signer/state/keys/app.public --pack tools.tinypack -- app"
   Then it is refused
-  And the output contains "starts with #!"
+  And the output contains "not an application of these packs or a #! script"
   When I run "machine run . --pack tools.tinypack -- script"
   Then it is refused
   And the output contains "names no other target"
@@ -356,9 +356,46 @@ Scenario: what a script run cannot take is refused before anything is installed
   And the output contains "names no other target"
   When I run "machine run sealed --pack tools.tinypack"
   Then it is refused
-  And the output contains "named after --"
+  And the output contains "or script after --"
   When I run "machine run sealed.tinymachine --pack tools.tinypack"
   Then it is refused
   And the output contains "a .tinymachine already holds its packs"
   When I run "audit operations"
   Then the output does not contain "${publisher}"
+
+Scenario: a disk pack declares the programs it offers
+  Given a private directory "owner"
+  And a software disk
+  And a file "apps.toml" containing "application = [{ name = 'show', program = 'show' }]"
+  And a file "loader.toml" containing "application = [{ name = 'show', program = 'show', env = ['LD_PRELOAD'] }]"
+  When I run "package seal-pack --name tools --publisher tools --disk owner/disk.ext4 --applications apps.toml --key home/state/keys/app.pkcs8 tools.tinypack"
+  Then it succeeds
+  When I run "package seal-pack --name tools --publisher tools --disk owner/disk.ext4 --applications loader.toml --key home/state/keys/app.pkcs8 other.tinypack"
+  Then it is refused
+
+Scenario: a machine is sealed to run a pack's application
+  Given an owner config for a "aarch64" base
+  And a "aarch64" typed pack in that config
+  And a software disk
+  And a file "apps.toml" containing "application = [{ name = 'show', program = 'show', takes_args = true, env = ['K'] }]"
+  And a file "script" containing "#!/bin/sh"
+  When I run "base seal-fixture --software-mount --kernel kernel --initramfs base.cpio --provenance provenance --key owner/boot-signer/state/keys/app.pkcs8 owner/mounting.boot"
+  Then it succeeds
+  When I save the base digest of "owner/mounting.boot" as "mounting"
+  And I add "[custom_bases]" to "owner/owner-build.toml"
+  And I add "disk-packs = { archive = 'mounting.boot', pin = '${mounting}', trust = { snapshot = 'boot-trust.toml', publisher = 'boot-fixture', minimum_generation = 1 } }" to "owner/owner-build.toml"
+  And I run "package seal-pack --name tools --publisher tools-publisher --arch aarch64 --disk owner/disk.ext4 --applications apps.toml --key owner/pack-signer/state/keys/app.pkcs8 owner/tools.tinypack"
+  And I save the SHA-384 of "owner/pack-signer/state/keys/app.public" as "publisher"
+  And I run "package install owner/tools.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
+  Then it succeeds
+  When I run "package seal --pack tools --env K=v --config owner/owner-build.toml shown.tinymachine -- show one"
+  Then it succeeds
+  When I run "package seal --pack tools --config owner/owner-build.toml absent.tinymachine -- shwo"
+  Then it is refused
+  And the output contains "tools offers: show"
+  When I run "package seal --pack tools --env K=v --program script --config owner/owner-build.toml both.tinymachine"
+  Then it is refused
+  When I run "package seal --pack tools --program script --config owner/owner-build.toml both.tinymachine -- show"
+  Then it is refused
+  When I run "package seal --pack tools --config owner/owner-build.toml neither.tinymachine"
+  Then it is refused

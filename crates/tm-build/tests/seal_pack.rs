@@ -80,6 +80,7 @@ fn seal(contents: PackContents<'_>) -> PackSeal<'_> {
         contents,
         resources: PackResources::default(),
         mailbox: None,
+        applications: &[],
     }
 }
 

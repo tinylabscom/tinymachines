@@ -15,20 +15,16 @@ does all of this and then boots `examples/hello`; the steps are:
 
 ```sh
 brew install dtc e2fsprogs openssl@3
-just builder    # first run: about 25 minutes and several GiB
+just builder    # first run: about 20 minutes and several GiB; also builds the CLI
 ```
 
 `just builder` builds the Nix builder inside TinyMachines' own VM, has that
 builder compile the guest's init for a mailbox boot base, signs both with new keys in the TinyMachines directory's
 `builder/`, and writes `owner-build.toml` there. Run it again to update; the keys
 are kept. These are development keys for this machine, not release evidence.
-`tinymachine` itself needs the HVF entitlement:
-
-```sh
-cargo build --locked --release
-codesign --force --sign - --entitlements crates/tm-vmm/examples/hvf.entitlements \
-  target/release/tinymachine
-```
+`tinymachine` needs the HVF entitlement to start VMs. `just builder` and
+`just build` leave a signed `target/release/tinymachine`; a plain `cargo build`
+does not.
 
 For your projects the builder compiles one offline C file, `app.c`. Then:
 

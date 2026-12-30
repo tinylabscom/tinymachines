@@ -1,6 +1,7 @@
 //! Operator-provisioned development build path. This never admits a workload.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Seek, Write};
 use std::num::NonZeroU32;
@@ -13,6 +14,7 @@ use tm_contract::{
     builder_job::{BuildTarget, OutputKind},
     workload::{BuilderKind, ResourceRequest, WorkloadSpec, valid_artifact_selector},
 };
+use tm_package::pack::Application;
 use tm_package::{
     GuestArch, GuestTarget, MAX_TRUST_BYTES, PackageDigest, PublisherIdentity, TrustEvidence,
 };
@@ -159,6 +161,8 @@ struct PreparedPack {
     resources: Vec<tm_package::pack::PackResources>,
     base: boot::VerifiedBootBundle,
     software: SoftwareMembers,
+    /// What each disk pack offers, under its signed name.
+    applications: Vec<(String, Vec<Application>)>,
     trust: OperatorTrust,
     pack_trust: Vec<OperatorTrust>,
 }
@@ -609,7 +613,25 @@ impl ImageRoot<'_> {
     }
 }
 
-/// Seal a program compiled elsewhere, with signed packs, into a machine.
+/// What a machine sealed from a compiled program or a pack runs.
+#[derive(Clone, Copy, Debug)]
+pub enum Program<'a> {
+    /// A compiled program, a `#!` script or an image launch record.
+    File(&'a Path),
+    /// The same, already read.
+    Bytes(&'a [u8]),
+    /// The words after `--`: a pack's application (`NAME` or `PACK:NAME`) and
+    /// its arguments, or a script's path.
+    Words {
+        /// The name or path first.
+        words: &'a [OsString],
+        /// `NAME=VALUE` entries for an application.
+        env: &'a [String],
+    },
+}
+
+/// Seal a program compiled elsewhere, or a pack's application, with signed
+/// packs into a machine.
 ///
 /// Nothing is built or started, so this works on any Unix host for either
 /// guest architecture. Trust, keys and packs come from the operator's config,
@@ -617,32 +639,27 @@ impl ImageRoot<'_> {
 ///
 /// # Errors
 /// Refuses a program that is not an ELF for the base's architecture, a `#!`
-/// script, or an image launch record; a record without the base `image` or a disk
-/// pack signed as `root`; an image root with other packs or another program; and
-/// invalid trust or pins, incompatible packs and overlapping signers.
+/// script or an image launch record; a word that names neither an application nor
+/// a script; what an application does not declare; a record without the base
+/// `image` or a disk pack signed as `root`; an image root with other packs or
+/// another program; and invalid trust or pins, incompatible packs and
+/// overlapping signers.
 pub fn seal_program(
-    program: &Path,
+    program: Program<'_>,
     owner_config: &Path,
     selection: ProgramSelection<'_>,
 ) -> Result<SealedMachine, BuildEvidenceError> {
-    let program =
-        read_bounded(program, tm_package::MAX_MEMBER_BYTES).map_err(BuildEvidenceError::Io)?;
-    seal_program_bytes(&program, owner_config, selection)
-}
-
-/// [`seal_program`] for a program already read.
-///
-/// # Errors
-/// As [`seal_program`].
-pub fn seal_program_bytes(
-    program: &[u8],
-    owner_config: &Path,
-    selection: ProgramSelection<'_>,
-) -> Result<SealedMachine, BuildEvidenceError> {
+    let mut bytes = match program {
+        Program::File(path) => {
+            read_bounded(path, tm_package::MAX_MEMBER_BYTES).map_err(BuildEvidenceError::Io)?
+        }
+        Program::Bytes(bytes) => bytes.to_vec(),
+        Program::Words { .. } => Vec::new(),
+    };
     let root = owner_config.parent().ok_or(BuildEvidenceError::Manifest)?;
     let owner: OwnerConfig = read_toml(owner_config)?;
     // What an image launch record needs from the machine, only that base has.
-    let image = program.starts_with(b"TMIMAGE1");
+    let image = bytes.starts_with(b"TMIMAGE1");
     if selection.image_root.is_some() && !(image && selection.packs.is_empty()) {
         return Err(BuildEvidenceError::ImageRoot);
     }
@@ -676,13 +693,32 @@ pub fn seal_program_bytes(
         None,
         unix_now()?,
     )?;
-    if !image && !runs_on(program, provisioned.arch) {
-        return Err(BuildEvidenceError::Program);
+    match program {
+        Program::Words { words, env } => {
+            let offered = provisioned
+                .pack
+                .as_ref()
+                .map_or(&[][..], |pack| pack.applications.as_slice());
+            bytes = match choose_word(words, env, offered)? {
+                Word::Application(pack, application) => {
+                    application_record(pack, application, &words[1..], env)?
+                }
+                Word::Script(script) => script,
+            };
+        }
+        // The guest finds the disk by its signed name, not by the operator's name for it.
+        Program::File(_) | Program::Bytes(_) if image => {
+            if !provisioned.has_disk("root") {
+                return Err(BuildEvidenceError::ImageRoot);
+            }
+        }
+        Program::File(_) | Program::Bytes(_) => {
+            if !runs_on(&bytes, provisioned.arch) {
+                return Err(BuildEvidenceError::Program);
+            }
+        }
     }
-    // The guest finds the disk by its signed name, not by the operator's name for it.
-    if image && !provisioned.has_disk("root") {
-        return Err(BuildEvidenceError::ImageRoot);
-    }
+    let program = bytes;
     let resources = provisioned.resources();
     let memory_mib = selection
         .memory_mib
@@ -691,8 +727,132 @@ pub fn seal_program_bytes(
         .or_else(|| resources.iter().filter_map(|r| r.minimum_memory_mib).max());
     check_memory(provisioned.resources(), memory_mib)?;
     provisioned.check_disk_memory(memory_mib)?;
-    let digest = PackageDigest::of(program);
-    provisioned.seal(program, digest, memory_mib)
+    let digest = PackageDigest::of(&program);
+    provisioned.seal(&program, digest, memory_mib)
+}
+
+/// What the word after `--` names.
+pub enum Word<'a> {
+    /// A pack's name and the application it declares.
+    Application(&'a str, &'a Application),
+    /// A `#!` script's bytes.
+    Script(Vec<u8>),
+}
+
+/// The one owner of what a word after `--` means, and of what it accepts. A
+/// declared application wins over any file of its name, which is then not read.
+///
+/// # Errors
+/// Refuses a word that is neither, one that more than one pack offers, and
+/// arguments or environment the application or script does not take.
+pub fn choose_word<'a>(
+    words: &[OsString],
+    env: &[String],
+    offered: &'a [(String, Vec<Application>)],
+) -> Result<Word<'a>, BuildEvidenceError> {
+    let [word, args @ ..] = words else {
+        return Err(BuildEvidenceError::Program);
+    };
+    let named = word.to_str().map_or_else(Vec::new, |word| {
+        let (pack, name) = match word.split_once(':') {
+            Some((pack, name)) => (Some(pack), name),
+            None => (None, word),
+        };
+        offered
+            .iter()
+            .filter(|(owner, _)| pack.is_none_or(|pack| pack == owner))
+            .filter_map(|(owner, applications)| {
+                let found = applications.iter().find(|app| app.name == name)?;
+                Some((owner.as_str(), found))
+            })
+            .collect()
+    });
+    let shown = word.to_string_lossy().into_owned();
+    // Only the name is shown: the value may be a credential.
+    let refuse_env = |entry: &str| {
+        let name = entry.split_once('=').map_or(entry, |(name, _)| name);
+        Err(BuildEvidenceError::ApplicationEnvironment(name.to_owned()))
+    };
+    match named.as_slice() {
+        [(pack, application)] => {
+            if !args.is_empty() && !application.takes_args {
+                return Err(BuildEvidenceError::ApplicationArguments(
+                    application.name.clone(),
+                ));
+            }
+            for (index, entry) in env.iter().enumerate() {
+                let name = entry.split_once('=').map(|(name, _)| name);
+                let repeated = |name: &str| {
+                    env[..index]
+                        .iter()
+                        .any(|other| other.split_once('=').is_some_and(|(o, _)| o == name))
+                };
+                if !name.is_some_and(|name| {
+                    application.env.iter().any(|allowed| allowed == name) && !repeated(name)
+                }) {
+                    return refuse_env(entry);
+                }
+            }
+            Ok(Word::Application(pack, application))
+        }
+        [] => {
+            let script = match read_bounded(Path::new(word), tm_package::MAX_MEMBER_BYTES) {
+                Ok(bytes) if bytes.starts_with(b"#!") => bytes,
+                Ok(_) => return Err(not_a_script(shown, offered)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(not_a_script(shown, offered));
+                }
+                Err(error) => return Err(BuildEvidenceError::Io(error)),
+            };
+            if !args.is_empty() {
+                Err(BuildEvidenceError::ApplicationArguments(shown))
+            } else if let Some(entry) = env.first() {
+                refuse_env(entry)
+            } else {
+                Ok(Word::Script(script))
+            }
+        }
+        several => Err(BuildEvidenceError::AmbiguousApplication(
+            several
+                .iter()
+                .map(|(pack, application)| format!("{pack}:{}", application.name))
+                .collect::<Vec<_>>()
+                .join(" or "),
+        )),
+    }
+}
+
+fn not_a_script(word: String, offered: &[(String, Vec<Application>)]) -> BuildEvidenceError {
+    BuildEvidenceError::NotAScript {
+        word,
+        offered: offered
+            .iter()
+            .map(|(pack, applications)| {
+                let names = applications.iter().map(|app| app.name.clone()).collect();
+                (pack.clone(), names)
+            })
+            .collect(),
+    }
+}
+
+fn application_record(
+    pack: &str,
+    application: &Application,
+    args: &[OsString],
+    env: &[String],
+) -> Result<Vec<u8>, BuildEvidenceError> {
+    let set: Vec<String> = application
+        .set
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    let path = format!("/software/{pack}/{}", application.program);
+    let argv: Vec<&[u8]> = std::iter::once(path.as_bytes())
+        .chain(application.args.iter().map(String::as_bytes))
+        .chain(args.iter().map(|arg| arg.as_encoded_bytes()))
+        .collect();
+    let env: Vec<&[u8]> = set.iter().chain(env).map(String::as_bytes).collect();
+    tm_package::record::encode(&argv, &env).map_err(BuildEvidenceError::ArtifactTrust)
 }
 
 /// Whether the guest of `arch` can start these bytes: its own ELF, or a script.
@@ -1136,6 +1296,7 @@ fn prepare_packs(
     let mut contributions = Vec::new();
     let mut contract = None;
     let mut disks: Vec<boot::PackDisk> = Vec::new();
+    let mut applications = Vec::new();
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut software = SoftwareMembers::new();
     for input in &inputs {
@@ -1151,7 +1312,12 @@ fn prepare_packs(
                 if !ext4_with_whole_blocks(disk.file()).map_err(BuildEvidenceError::Io)? {
                     return Err(BuildEvidenceError::DiskFilesystem);
                 }
-                disks.extend(verified.pack_disk());
+                if let Some(disk) = verified.pack_disk() {
+                    if !verified.applications().is_empty() {
+                        applications.push((disk.name.clone(), verified.applications().to_vec()));
+                    }
+                    disks.push(disk);
+                }
                 software.push((
                     disk.file().try_clone().map_err(BuildEvidenceError::Io)?,
                     disk.tree().clone(),
@@ -1182,6 +1348,7 @@ fn prepare_packs(
         resources,
         base,
         software,
+        applications,
         trust: trust.resolved(root),
         pack_trust: packs.iter().map(|pack| pack.trust.resolved(root)).collect(),
     })
@@ -1196,6 +1363,14 @@ fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, BuildEvid
     parse_toml(&read_named(path, MAX_MANIFEST)?)
 }
 
+/// The archive `owner_config` holds for the pack `name`, as written there.
+///
+/// # Errors
+/// As [`pack_pin`].
+pub fn pack_archive(owner_config: &str, name: &str) -> Result<Option<PathBuf>, BuildEvidenceError> {
+    Ok(owner_pack(owner_config, name)?.map(|pack| pack.archive))
+}
+
 /// The pin `owner_config` holds for the pack `name`, if it names one.
 ///
 /// # Errors
@@ -1204,14 +1379,18 @@ pub fn pack_pin(
     owner_config: &str,
     name: &str,
 ) -> Result<Option<PackageDigest>, BuildEvidenceError> {
+    Ok(owner_pack(owner_config, name)?.map(|pack| pack.archive_pin))
+}
+
+fn owner_pack(owner_config: &str, name: &str) -> Result<Option<PackConfig>, BuildEvidenceError> {
     if !valid_artifact_selector(name) {
         return Err(BuildEvidenceError::PackUnavailable);
     }
     if owner_config.len() > MAX_MANIFEST {
         return Err(BuildEvidenceError::Manifest);
     }
-    let owner: OwnerConfig = parse_toml(owner_config.as_bytes())?;
-    Ok(owner.pack_sources.get(name).map(|pack| pack.archive_pin))
+    let mut owner: OwnerConfig = parse_toml(owner_config.as_bytes())?;
+    Ok(owner.pack_sources.remove(name))
 }
 
 fn read_pinned(

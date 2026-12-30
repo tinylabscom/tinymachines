@@ -2359,6 +2359,13 @@ The guest startup change comes first, because the rest depends on it.
   `tools/boot-bundle/guest-init.c`. Same-named packs from two publishers refuse
   until disk names and mount paths carry the publisher. Pull request #222 changes the same file and
   the kernel build, so land it first.
+  Done in the guest, manifest and command line (design:
+  `specs/plans/pack-applications.md`); open until the bases are signed. The
+  `@linux` application scenario passed on Firecracker x86_64 and arm64. Launch
+  timing on a Raspberry Pi 5, `main` against the change, two alternating rounds
+  of 100: median ready 122/124 ms against 126/125 ms cold fresh, 66/63 against
+  62/63 ms cold repeat, 24/28 against 28/27 ms warm. Both had occasional slow
+  launches.
 - [ ] Change the signed pack manifest once, before outside publishers exist.
   It declares named applications (command, whether it takes arguments, and the
   environment names it accepts; none by default, official packs included), what
@@ -3090,33 +3097,76 @@ witnessed, and with a concrete workflow that needs PII handling.
   in the rewrite; don't substitute a historical test, a fixture, or a
   benchmark that excludes mandatory admission.
 
-## Moving the repository to `tinylabscom`
+## The repository
 
-The repository moved on 2026-12-29 and was made public the same day.
+`tinylabscom/tinymachines` is public and started from one commit on 2026-12-29
+(owner). The earlier history and pull requests are in the private
+`tinylabscom/tinymachines-archive`; commit hashes and pull request numbers cited
+in `specs/` refer to it.
 
-- [x] **Account:** the repository is `tinylabscom/tinymachines` (2026-12-29).
-- [x] **Public:** this repository itself is public. The plan to publish a
-  cleaned copy instead is dropped; `tinymachines-next` and `tinymachines-clean`
-  are obsolete and can be deleted.
-- [x] **Sources:** `fixture-sources` holds `source-*.tar` for every GPL, LGPL and
-  MPL Alpine package, and `publish-sources.sh` adds them for new pins. The
-  demo kernel's source is in `kernel-source-1e0d5d967b1b`. Source for the
-  older kernel images in history is in `kernel-source-older`.
-- [x] **Share links:** the threads linked from pull requests are private
-  (2026-12-29).
-- [x] **License:** Apache 2.0, in `LICENSE` (owner, 2026-12-29).
-- [x] **Runners:** `intel-runner`, `m1-runner` (with the `tinymachines-hvf`
-  label), `mvm-kvm`, `rpi1` and `rpi2` are online (2026-12-29).
-- [x] **Mac check:** `TM_NATIVE_COVERAGE` is `1` (2026-12-29).
-- [x] **"Protect main" ruleset:** enforced, with all five required checks, no
-  bypass actors and zero required approvals (2026-12-29). Require at least one
-  approval if other people will merge.
-- [x] **Old owner in files:** replaced. The `fixture-sources` release moved with
-  all 121 pinned sources.
-- [x] **Auto-merge:** stays on (owner, 2026-12-29). Only people with write access
-  can use it, and it waits for the checks that "Protect main" requires.
-- [x] **Access:** the owner keeps the self-hosted runners (2026-12-29). Workflow
-  runs from every outside contributor need approval. An approved run executes
-  that contributor's code on the runner's machine, and so does pushing a branch.
-- [ ] **Merge queue:** turn it on; a public organization repository has it on
-  GitHub Free. The required checks already run in a merge queue.
+- Workflow runs from every outside contributor need approval. An approved run
+  executes that contributor's code on a self-hosted runner, and so does pushing
+  a branch.
+- "Protect main" requires six checks and no approvals. Require at least one if
+  other people will merge. Merges go through the merge queue.
+- Auto-merge is switched on for every pull request from a branch in this
+  repository, unless it is a draft or a bot's (`auto-merge.yml`, owner). It needs
+  the `AUTOMERGE_TOKEN` secret: a fine-grained token for this repository with
+  Contents and Pull requests write. The built-in token would not start the
+  queue's checks.
+- `fixture-sources` holds `source-*.tar` for every GPL, LGPL and MPL Alpine
+  package, and `publish-sources.sh` adds them for new pins. The demo kernel's
+  source is in `kernel-source-1e0d5d967b1b`.
+
+## Later: 11. Workflows: machines as nodes
+
+**Not being worked on (owner, 2026-12-29).** The last slice. Do not start it
+until the owner asks, and not before slices 9 and 10; only the fleet item needs a
+second host. A user connects machines into a graph: a trigger starts a run, each
+node does one step, and its output goes to the next.
+
+A node is an admitted `.tinymachine` run through its declared entrypoint. An
+unmodified program is enough: input on standard input, output on standard output
+and an exit status. No node SDK, plugin interface or second packaging format. A
+workflow is not another authority: each step passes the same admission, mailbox
+grants and audit as a single run, and the graph cannot widen any node's policy.
+Machines are never merged and have no direct link; the host carries each edge.
+
+- [ ] **Design first.** Record in the [design decisions](adrs/decisions.md) the
+  file format, run states, what crosses an edge, restart and retry rules, and
+  which host component owns a run. The client and CLI drive it through
+  `tm_client::Client`; admission and routing stay in `tm-runtime`.
+- [ ] **Declare a graph in one file.** Name each node's archive by digest and
+  each edge's source and destination, with the same strict parser rules as
+  `tinymachine.toml`. An edge passes bytes unchanged. Refuse unknown nodes,
+  cycles, unpinned archives and a route no owner granted, before anything runs.
+- [ ] **Run a chain locally.** One command runs three nodes on native backends
+  and returns the last output, with a run ID that links every step's signed
+  receipt and verifies offline. A failed node stops its downstream nodes. Lift
+  the two-workload and queue bounds only as far as resource admission allows,
+  and witness refusal when the host cannot hold the next node.
+- [ ] **Survive a restart.** Keep run state in the existing journal. After the
+  owner is killed, completed steps do not run again. A step with an `unknown`
+  outcome holds the run for an operator, unless its declaration says it is safe
+  to repeat. Witness cancel and both restart cases.
+- [ ] **Branch, fan out and join.** The host chooses a branch from a node's exit
+  status or a declared field of its output, inside the existing bounds. No
+  expression language and no loops until a workflow needs them.
+- [ ] **Triggers.** Manual first, then a schedule, then an authenticated inbound
+  webhook. The webhook listener is host-side and is new inbound exposure: it
+  needs its own threat model, replay and size refusals, and it is off unless the
+  operator configures it. A trigger supplies input, never grants.
+- [ ] **Actions on outside services** use the slice 9 typed connectors and the
+  host-held model key, with credentials on the host. Each new service needs a
+  named operation and owner grant. A shared connector catalog needs a new design
+  decision, because the current rules refuse a generic connector framework.
+- [ ] **Wait for a person.** A step can hold the run for an approval, using the
+  mailbox's open question. It survives restart and refuses a wrong or stale
+  answer.
+- [ ] **One graph across a fleet.** Place nodes through `tinymachinesd`, with the
+  destination admitting each one. Witness one edge between two hosts, and a lost
+  host leaving its step `unknown` rather than running it twice.
+- [ ] **Editors and callers.** A visual editor belongs to Studio; it reads and
+  writes the same file and watches runs through the same client. MCP and A2A may
+  expose a whole workflow as one operation. Hosted multi-tenant service, billing
+  and a node marketplace are not part of this slice.

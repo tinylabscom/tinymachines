@@ -14,8 +14,8 @@ pub use tm_audit::{
 pub use tm_build::rootfs::{MAX_ROOTFS_BYTES, PreparedRootfs};
 pub use tm_build::{
     BuildEvidenceError, BuildOverrides, BuilderSeal, BuiltApplication, BuiltBase, BuiltInit,
-    ImageRoot, OperatorTrust, PackContents, PackSeal, ProgramSelection, SealedBuilder,
-    SealedMachine, SealedPack,
+    ImageRoot, OperatorTrust, PackContents, PackSeal, Program, ProgramSelection, SealedBuilder,
+    SealedMachine, SealedPack, choose_word,
 };
 pub use tm_keys::{
     Error as KeyError, MAX_KEY_BYTES, PUBLIC_KEY_LEN, Signer, generate as generate_key,
@@ -39,10 +39,12 @@ mod warm;
 #[cfg(unix)]
 pub use managed::{LogChunk, ManagedRunError, RunHandle, RunState, RunSummary};
 #[cfg(unix)]
-pub use packs::{InstalledPack, PackPublisher, add_pack, install_pack, pack_names};
+pub use packs::{
+    InstalledPack, PackPublisher, add_pack, claimed_applications, install_pack, pack_names,
+};
 #[cfg(unix)]
 pub use senders::SenderList;
-pub use tm_package::pack::{MailboxBodyType, MailboxContract, PackResources};
+pub use tm_package::pack::{Application, MailboxBodyType, MailboxContract, PackResources};
 pub use tm_package::{
     Encoding, GuestArch, GuestTarget, MAX_MEMBER_BYTES, PackageDigest, Role, VerifiedPackage,
 };
@@ -238,7 +240,7 @@ impl Client {
     /// and overlapping signers.
     pub fn seal_program(
         &self,
-        program: &Path,
+        program: Program<'_>,
         owner_config: &Path,
         selection: ProgramSelection<'_>,
     ) -> Result<SealedMachine, BuildEvidenceError> {

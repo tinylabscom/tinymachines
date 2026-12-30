@@ -28,7 +28,7 @@ The steps by hand:
    (init plus modules) and a placeholder disk.
 3. `mkroot.py PACKAGE_DIR NEW_DIR JOB [FILE...]` writes `root.ext4`: Nix, a
    native toolchain and their libraries, with `jobs/JOB` as `/seed-run` and the
-   FILEs in `/src`. `jobs/kernel.sh` builds the three kernel profiles from the signed
+   FILEs in `/src`. `jobs/kernel.sh` builds one kernel profile from the signed
    source and recipe in `tools/boot-bundle`; `jobs/nix-probe.sh` builds an
    offline derivation.
 

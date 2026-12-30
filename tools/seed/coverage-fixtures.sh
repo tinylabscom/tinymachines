@@ -199,13 +199,22 @@ with tarfile.open(out, "w") as tar:
 PY
 }
 
-kernels() {
-  job kernel kernel.sh 8 4 "$dl/linux-$version".tar.{xz,sign} "$dl/linux-release.gpg" \
-    "$work/pins.txt" "$boot/build-kernel.sh"
-  job payload payload.sh 2 2 "$out/stage/kernel/builder"/{Image,kernel.config,kernel.provenance} \
+# The seed VM has one CPU, so each kernel gets a VM of its own to build side by side.
+kernel() { # workload, builder or image
+  mkdir "$work/inputs-$1"
+  printf '%s\n' "$1" > "$work/inputs-$1/profile"
+  job "kernel-$1" kernel.sh 8 4 "$dl/linux-$version".tar.{xz,sign} "$dl/linux-release.gpg" \
+    "$work/pins.txt" "$boot/build-kernel.sh" "$work/inputs-$1/profile"
+}
+builder_kernel() {
+  kernel builder
+  job payload payload.sh 2 2 "$out/stage/kernel-builder"/{Image,kernel.config,kernel.provenance} \
     "$dl/linux-$version.tar.xz" "$work/pins.txt" "$builders"/payload/*
+}
+workload_kernel() {
+  kernel workload
   # `just builder` has the builder compile its own init instead.
-  [[ -n $builder_home ]] || job boot boot.sh 2 2 "$out/stage/kernel/workload"/{Image,kernel.config,kernel.provenance} \
+  [[ -n $builder_home ]] || job boot boot.sh 2 2 "$out/stage/kernel-workload"/{Image,kernel.config,kernel.provenance} \
     "$dl/linux-$version.tar.xz" "$boot"/*.{c,h,sh} "$work/pins.txt"
 }
 base() { # nix or bitbake, SCRATCH_GIB, extra files
@@ -235,7 +244,9 @@ base() { # nix or bitbake, SCRATCH_GIB, extra files
 
 # `set -e` is off inside `wait ... ||`, so each chain runs in its own strict shell.
 echo "Running the seed jobs"
-(set -e; kernels) & pids=($!)
+(set -e; builder_kernel) & pids=($!)
+(set -e; workload_kernel) & pids+=($!)
+(set -e; kernel image) & pids+=($!)
 (set -e; base nix 8) & pids+=($!)
 if [[ -n $bitbake ]]; then (set -e; base bitbake 16 "$dl/$poky") & pids+=($!); fi
 failed=
@@ -244,7 +255,7 @@ for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 
 if [[ -z $builder_home ]]; then echo "Assembling and signing the fixtures"; fi
 mkdir "$work/outputs"
-for link in workload:kernel/workload builder:kernel/builder image:kernel/image boot:boot payload:payload \
+for link in workload:kernel-workload builder:kernel-builder image:kernel-image boot:boot payload:payload \
   base:base-nix ${bitbake:+bitbake:base-bitbake}; do
   ln -s "$out/stage/${link#*:}" "$work/outputs/${link%%:*}"
 done
@@ -259,7 +270,7 @@ fi
 # The software disks do not depend on the signed fixtures, so make both at once.
 (
   set -e
-  bash "$seed/claude-fixture.sh" "$dl" "$out/stage/kernel/builder/Image" "$work/claude" "$work/software/claude"
+  bash "$seed/claude-fixture.sh" "$dl" "$out/stage/kernel-builder/Image" "$work/claude" "$work/software/claude"
   bash "$seed/python-fixture.sh" "$dl/python" "$work/software/claude" "$work/software/python"
   echo "  software disks: done after ${SECONDS}s"
 ) & software=$!

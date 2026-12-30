@@ -11,7 +11,7 @@ use tm_runtime::input::{check_pack, pack_claims};
 use crate::local::{LocalTree, chosen_home, enroll_own, invalid, own_key, publish_with, root_in};
 use crate::{
     BuildEvidenceError, Client, GuestArch, GuestTarget, ImageRoot, PackContents, PackSeal,
-    PackageDigest, ProgramSelection, SealedMachine, TrustSource,
+    PackageDigest, Program, ProgramSelection, SealedMachine, TrustSource,
 };
 
 /// The publisher name of the images this user pulled.
@@ -48,8 +48,8 @@ impl Client {
         let archive = image.disk.with_file_name("root.tinypack");
         let key_id = PackageDigest::of(signer.public_key().as_slice());
         let pin = self.signed_disk(&image.disk, &archive, &key, key_id)?;
-        let sealed = tm_build::seal_program_bytes(
-            &image.record,
+        let sealed = tm_build::seal_program(
+            Program::Bytes(&image.record),
             owner_config,
             ProgramSelection {
                 image_root: Some(ImageRoot {
@@ -109,6 +109,7 @@ impl Client {
                 contents: PackContents::SoftwareDisk(disk),
                 resources: Default::default(),
                 mailbox: None,
+                applications: &[],
             },
             key,
         )?;
@@ -414,6 +415,7 @@ mod tests {
                 contents: PackContents::SoftwareDisk(&other.disk),
                 resources: Default::default(),
                 mailbox: None,
+                applications: &[],
             },
             &tm_keys::generate().unwrap(),
         )

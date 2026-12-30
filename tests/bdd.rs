@@ -471,9 +471,18 @@ impl World {
         } else {
             "--input utf8 --reply utf8 "
         };
+        // The script's interpreter is also an application the pack offers.
+        let applications = if self.script {
+            let show = "application = [{ name = 'show', program = 'show', \
+                        takes_args = true, env = ['K'] }]";
+            self.write("owner/apps.toml", show.as_bytes(), 0o600)?;
+            "--applications owner/apps.toml "
+        } else {
+            ""
+        };
         self.succeed(&format!(
             "--json package seal-pack --name typed --publisher pack-fixture --arch {arch} \
-             {contents} {contract}\
+             {contents} {contract}{applications}\
              --key owner/pack-signer/state/keys/app.pkcs8 owner/typed.tinypack"
         ))?;
         self.save("archive_pin", "pin")
@@ -659,6 +668,7 @@ impl World {
                 fs::copy(self.dir.join(value(0)?), self.dir.join("owner/app"))?;
                 self.built_machine("hello", true)?;
             }
+            "that sealed machine is installed" => self.install(1)?,
             "the pack is not yet named in that config" => {
                 let config = self.read("owner/owner-build.toml")?;
                 let (unnamed, _) = config

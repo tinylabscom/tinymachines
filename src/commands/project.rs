@@ -2,6 +2,7 @@
 //! with this machine's own key, and launch it through the same verification and
 //! admission as a file.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal as _};
 use std::path::{Path, PathBuf};
@@ -9,8 +10,9 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 use tm_client::{
     BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalBackend, LocalPolicy, LocalRun,
-    MAX_KEY_BYTES, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, ProgramSelection,
-    SealedMachine, TrustSource, add_pack, pack_names, read_bounded,
+    MAX_KEY_BYTES, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
+    ProgramSelection, SealedMachine, TrustSource, add_pack, choose_word, claimed_applications,
+    pack_names, read_bounded,
 };
 
 use super::reply::read_input;
@@ -118,24 +120,24 @@ pub(super) fn run(
     )
 }
 
-/// Seal the `#!` script with its packs, building nothing, and run it.
-pub(super) fn run_script(
-    script: &Path,
+/// Seal a pack's application or a `#!` script, building nothing, and run it.
+pub(super) fn run_words(
+    words: &[OsString],
+    env: &[String],
     config: Option<PathBuf>,
     packs: &Packs,
     input: Option<&Path>,
     output: Output,
 ) -> Result<(), Error> {
-    if !read_bounded(script, MAX_SCRIPT_BYTES)?.starts_with(b"#!") {
-        return Err(format!("{}: a script to run starts with #!", script.display()).into());
-    }
-    announce(&format!("Sealing {}", script.display()), output);
-    let input = input.map(read_input).transpose()?;
     let config = owner_config(config)?;
+    refuse_early(words, env, &config, packs)?;
+    let shown = Path::new(&words[0]).display();
+    announce(&format!("Sealing {shown}"), output);
+    let input = input.map(read_input).transpose()?;
     let names = packs.add(&config, output)?;
     let key = app_signing_key()?;
     let built = Client::local().seal_program(
-        script,
+        Program::Words { words, env },
         &config,
         ProgramSelection {
             packs: &names,
@@ -144,6 +146,18 @@ pub(super) fn run_script(
         },
     )?;
     launch_built(built, None, &config, input, output)
+}
+
+/// Refuse a mistyped command before any pack is installed or publisher trusted.
+/// Sealing decides again, from what each pack's publisher signed.
+fn refuse_early(
+    words: &[OsString],
+    env: &[String],
+    config: &Path,
+    packs: &Packs,
+) -> Result<(), Error> {
+    choose_word(words, env, &claimed_applications(config, &packs.packs)?)?;
+    Ok(())
 }
 
 /// What writes a build configuration with the base that images run on.
@@ -323,9 +337,6 @@ fn keep(
     kept.lock_shared()?;
     Ok(kept)
 }
-
-/// A script is read once here to see that it is one; the seal has its own limit.
-const MAX_SCRIPT_BYTES: usize = 64 << 20;
 
 fn source(trust: &OperatorTrust) -> TrustSource<'_> {
     TrustSource {

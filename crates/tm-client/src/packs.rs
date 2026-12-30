@@ -2,10 +2,10 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::{Path, absolute};
+use std::path::{Path, PathBuf, absolute};
 
 use tm_package::TrustEvidence;
-use tm_package::pack::MAX_PACKS;
+use tm_package::pack::{Application, MAX_PACKS};
 use tm_runtime::input::{VerifiedPackInput, pack_claims, pack_manifest};
 
 use crate::local::{chosen_home, enroll, invalid, private_dir, private_file, publish_with};
@@ -87,6 +87,34 @@ pub fn pack_names(owner_config: &Path, packs: &[String]) -> io::Result<Vec<Strin
         names.push(name);
     }
     Ok(names)
+}
+
+/// The applications each of `packs` says it offers, for refusing a mistyped
+/// command before any publisher is asked about. Nothing is verified.
+///
+/// # Errors
+/// As [`pack_names`].
+pub fn claimed_applications(
+    owner_config: &Path,
+    packs: &[String],
+) -> io::Result<Vec<(String, Vec<Application>)>> {
+    let names = pack_names(owner_config, packs)?;
+    let text = fs::read_to_string(owner_config)?;
+    let root = owner_config.parent().unwrap_or(Path::new("."));
+    let mut offered = Vec::new();
+    for (pack, name) in packs.iter().zip(names) {
+        let path = if pack.ends_with(".tinypack") {
+            PathBuf::from(pack)
+        } else {
+            let archive = tm_build::pack_archive(&text, &name).map_err(io::Error::other)?;
+            root.join(archive.ok_or_else(|| invalid(format!("no pack named {name}")))?)
+        };
+        let claims = pack_manifest(&path)?;
+        if !claims.applications.is_empty() {
+            offered.push((claims.name, claims.applications));
+        }
+    }
+    Ok(offered)
 }
 
 /// Make `pack` selectable and return its name, installing it unless it already
@@ -324,7 +352,6 @@ fn install(
 pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
     use tm_build::{PackContents, PackSeal};
     use tm_package::GuestArch;
 
@@ -371,6 +398,7 @@ pub(crate) mod tests {
             fs::write(&rootfs, cpio(&files)).unwrap();
             let mut sealed = tm_build::seal_pack(
                 &PackSeal {
+                    applications: &[],
                     name,
                     publisher,
                     arch,
@@ -669,5 +697,54 @@ pub(crate) mod tests {
         let (added, asked) = scratch.add(&forged, &[public], true);
         assert!(added.is_err());
         assert_eq!(asked, 0);
+    }
+
+    #[test]
+    fn applications_are_claimed_by_file_and_by_installed_name() {
+        let scratch = Scratch::new("applications");
+        // Enough of an ext4 superblock to be sealed: the magic and 4 KiB blocks.
+        let mut disk = [0; 4096];
+        disk[1024 + 56..1024 + 58].copy_from_slice(&[0x53, 0xef]);
+        disk[1024 + 24] = 2;
+        let image = scratch.0.join("disk.ext4");
+        fs::write(&image, disk).unwrap();
+        let show = crate::Application {
+            name: "show".into(),
+            program: "show".into(),
+            args: Vec::new(),
+            takes_args: false,
+            env: Vec::new(),
+            set: Default::default(),
+        };
+        let key = tm_keys::generate().unwrap();
+        let mut sealed = tm_build::seal_pack(
+            &PackSeal {
+                name: "tools",
+                publisher: "tools",
+                arch: host(),
+                contents: PackContents::SoftwareDisk(&image),
+                resources: Default::default(),
+                mailbox: None,
+                applications: std::slice::from_ref(&show),
+            },
+            &key,
+        )
+        .unwrap();
+        let pack = scratch.0.join("tools.tinypack");
+        sealed.write(fs::File::create(&pack).unwrap()).unwrap();
+        let expected = vec![("tools".to_owned(), vec!["show".to_owned()])];
+        let named = |value: &str| {
+            let offered = claimed_applications(&scratch.config(), &[value.to_owned()])?;
+            io::Result::Ok(
+                offered
+                    .into_iter()
+                    .map(|(pack, apps)| (pack, apps.into_iter().map(|app| app.name).collect()))
+                    .collect::<Vec<(String, Vec<String>)>>(),
+            )
+        };
+        assert_eq!(named(pack.to_str().unwrap()).unwrap(), expected);
+        let (added, _) = scratch.add_as(PackageDigest::of(b"official"), &pack, &[], true);
+        added.unwrap();
+        assert_eq!(named("tools").unwrap(), expected);
     }
 }

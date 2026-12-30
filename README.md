@@ -24,14 +24,14 @@ just run
 
 It builds [`examples/hello`](examples/hello/app.c), signs it, boots it in a VM
 and prints `hello`, then the path of a signed receipt. The first run also builds
-whatever is missing: about 25 minutes and several GiB on a Mac, and two
+whatever is missing: about 20 minutes and several GiB on a Mac, and two
 Linux kernels on Linux. Later runs reuse that work.
 
 Edit `app.c` and run it again, or give it a folder of your own with an `app.c`:
 
 ```sh
 just run /path/to/project
-echo hi | just run     # the program gets this as its input
+printf 'name = "demo"\n' | just run examples/checker   # input for the program; hello reads none
 ```
 
 You need [`just`](https://just.systems), [Rust](https://rustup.rs) and CMake, and:
@@ -165,7 +165,8 @@ Neither `run` nor a detached machine puts a time limit on a call.
 ## Run an ordinary program
 
 The program in a machine needs no code of ours. It reads stdin, writes stdout
-and stderr, and exits:
+and stderr, and exits. A built file needs a run configuration (`installed.toml`
+or `--config`); a project folder does not:
 
 ```sh
 printf 'name = "demo"\n' | tinymachine machine run ./checker.tinymachine
@@ -263,6 +264,21 @@ Silicon and Linux:
 ```sh
 tinymachine machine run --pack ./python.tinypack -- main.py
 ```
+
+A pack can also declare applications, which run without a script. The first word
+after `--` names one and the rest are its arguments:
+
+```sh
+tinymachine machine run --pack ./python.tinypack -- python -c 'print(1)'
+tinymachine package seal --pack python app.tinymachine -- python -c 'print(1)'
+```
+
+A script sharing an application's name is written `./NAME`, and `PACK:NAME`
+picks between two packs. `--env NAME=VALUE` gives a value the application
+accepts. Arguments and values are stored in the machine, where anyone holding it
+can read them, so never pass a credential. A publisher declares applications with
+`package seal-pack --applications FILE`, a TOML list of `[[application]]`
+tables. No published pack declares one yet.
 
 It adds the pack, seals the script with it, signs the machine with this
 machine's key and runs it. A publisher not yet trusted here is shown with its
@@ -453,9 +469,10 @@ From a source checkout on Apple Silicon, use `just doctor` or
 `just doctor -- --json`. The recipe signs a disposable development copy under
 `/tmp`; it does not change the executable in your `PATH`.
 
-A plain Cargo build does not carry the hypervisor entitlement. Use the
+A plain Cargo build does not carry the hypervisor entitlement; `just build` adds
+it. For a witness, use the
 [development-signed installation](#witness-a-development-signed-installation)
-steps for a local witness, and invoke the signed copy directly so your shell
+steps, and invoke the signed copy directly so your shell
 doesn't pick up an older binary on `PATH`. The installed-candidate test checks
 `doctor` on the verified bytes without requiring run configuration or trust files.
 
@@ -620,22 +637,41 @@ sample separately, without enforcing the qualification limits.
 
 [`examples/checker`](examples/checker/app.c) is a source project whose one
 entrypoint checks a text file on stdin and prints a JSON verdict. The guest gets
-the file as its only input: no host directory, secret or network. Building it
-needs the managed builder's owner configuration, with a mailbox workload base,
-which is what builds expect unless it says otherwise; no pack is involved. Add the printed `application`
-digest to your run configuration as `expected_application`, then:
+the file as its only input: no host directory, secret or network. Run it from a checkout, with the file on its input:
 
 ```sh
-tinymachine build examples/checker --config build.toml --output checker.tinymachine
-printf 'name = "demo"\nversion = 1 \n' > artifact
-tinymachine machine run checker.tinymachine --config run.toml --input artifact --json
+printf 'name = "demo"\nversion = 1 \n' | just run examples/checker
 ```
 
-Its `stdout` is `{"accepted":false,"line":2,"reason":"trailing whitespace"}`,
-next to the attempt ID. `tinymachine machine inspect ATTEMPT_ID --evidence-root ... --trust
-...` verifies that attempt's receipt independently of the guest. The project asks
-for 128 MiB: with `max_memory_mib = 64` the run is refused with
-`resource_ceiling` before boot, and inspect reports that guest work did not run.
+It prints `{"accepted":false,"line":2,"reason":"trailing whitespace"}`, because the
+second line ends in a space, which is one of the things it rejects. Without that
+space it prints `{"accepted":true,...}`. The first run builds whatever is missing.
+
+Each run also prints its attempt ID, as `attempt:`, and the path of its signed
+receipt. On a Mac this verifies and prints that attempt's records,
+independently of the guest (`--json` for one object):
+
+```sh
+./target/release/tinymachine machine inspect ATTEMPT_ID
+```
+
+To ship it as one file, build it. Running a built file also needs a run
+configuration that pins the printed `application` digest. After `just builder`,
+this writes one from [`run.toml`](examples/config/run.toml) beside the keys it
+names, then runs the file:
+
+```sh
+home=${TINYMACHINES_HOME:-$HOME/.config/tinymachines}
+app=$(./target/release/tinymachine build examples/checker --output checker.tinymachine |
+  sed -n 's/^application: sha384://p')
+sed "s/<SHA-384 of the application.*>/$app/" examples/config/run.toml > "$home/builder/run.toml"
+printf 'name = "demo"\n' |
+  ./target/release/tinymachine machine run checker.tinymachine --config "$home/builder/run.toml"
+```
+
+The project asks for 128 MiB: with `max_memory_mib = 64` in that configuration the
+run is refused with `resource_ceiling` before boot, and inspect reports that guest
+work did not run.
 
 ## Warm launches
 
@@ -822,7 +858,8 @@ RUST_LOG=debug cargo run --locked -- config check tests/fixtures/composed
 Telemetry is off when neither local tracing nor remote export is requested.
 `RUST_LOG=info` opts into local operation summaries on stderr;
 `RUST_LOG=debug` adds phase timings, including separate file reads and TOML
-parsing. Traces are always plain text. An empty `RUST_LOG` selects `info`.
+parsing. Traces are colored on a terminal and plain otherwise, or when `NO_COLOR`
+is set. An empty `RUST_LOG` selects `info`.
 Configuration contents, filesystem paths and endpoint values
 are not trace fields. User-facing validation errors are separate diagnostics.
 The library also emits spans for host policy resolution but does not install a
@@ -910,7 +947,7 @@ The [Justfile](Justfile) wraps the Cargo commands for local development:
 | `just` or `just --list` | Lists the available commands.                                                                                                                                                       |
 | `just bootstrap`        | Prepares the pinned Rust toolchain, locked Cargo dependencies and proof tools; the first run downloads several GiB.                                                                  |
 | `just run [FOLDER]`     | Boots a project in a VM, `examples/hello` by default, first building whatever is missing. |
-| `just build`            | Builds the optimized local CLI at `target/release/tinymachine`.                                                                                                                     |
+| `just build`            | Builds the optimized local CLI at `target/release/tinymachine`, signed to start VMs on a Mac.                                                                                                                     |
 | `just build-fips`       | On Linux, builds the CLI at the same path with the [FIPS-validated crypto module](docs/operators.md#the-fips-build). Its launches start slower.                                      |
 | `just build-otlp`       | Builds the optimized CLI at the same path with optional OTLP support.                                                                                                               |
 | `just clean-preview`    | Runs Cargo’s dry-run for cleanup of this checkout’s `target/`.                                                                                                                      |
@@ -950,7 +987,7 @@ just coverage-check
 
 `just coverage` and `just coverage-check` run `just coverage-fixtures` themselves
 when a fixture is missing or stale, or its 30-day trust has expired. The first
-build of the kernels takes about 25 minutes. To save disk, `just coverage` does not build
+build of the kernels takes about 20 minutes. To save disk, `just coverage` does not build
 the BitBake builder, which one test uses; `just coverage-check` requires it.
 `just clean-bitbake-fixtures` deletes a built one, freeing about 2 GB until the
 next `just coverage-check` or `just coverage-fixtures`.
@@ -989,17 +1026,16 @@ needed. Missing prerequisites fail the selected suite; they do not downgrade it.
 Linux profiles include parent-side setup, not counters from pre-exec children
 that terminate with `_exit`.
 
-**Workspace checks** and **Linux coverage** run on self-hosted Linux x86-64
-runners. Each needs a C and C++ compiler, CMake, curl and git, and a service that
-runs as an ordinary user: the checks refuse root. The workflow keeps its own
-Rust, Go and crate downloads in the runner's tool cache, separately for pull
-requests and for `main`. Build output is kept between pull request runs only. Fork and Dependabot pull requests run on GitHub's
-runners instead, and skip the ARM64 tests, so that code nobody here wrote does not
-run on these machines before review. If the runners are down,
-pull requests wait for them; set the repository Actions variable
-`TM_LINUX_RUNNER` to `"ubuntu-24.04"`, quotes included, to use GitHub's instead.
-The warning below about unreviewed branch code applies to these machines too:
-a pull request can edit the workflow that routes it.
+**Workspace checks** run on GitHub's runners for pull requests, and on
+self-hosted Linux x86-64 runners for the merge queue and `main`, so that the queue
+does not wait behind pull requests. **Linux coverage** always uses ours, except for
+fork and Dependabot pull requests, which use GitHub's for both. Each of ours needs a C and
+C++ compiler, CMake, curl and git, and a service that runs as an ordinary user:
+the checks refuse root. The workflow keeps its own Rust, Go and crate downloads
+in the runner's tool cache. If the runners are down, set the repository Actions
+variable `TM_LINUX_RUNNER` to `"ubuntu-24.04"`, quotes included, to use GitHub's
+instead. The warning below about unreviewed branch code applies to these machines
+too: a pull request can edit the workflow that routes it.
 
 The **ARM64 Linux** workflow runs the workspace tests. On GitHub's runners it also
 runs the `landlock` fixture; Raspberry Pi OS builds its kernel without Landlock, so
@@ -1021,8 +1057,10 @@ python3 xz-utils zlib1g-dev`. Do not make it a required check either.
 The separate **Native coverage** workflow runs `just coverage-fixtures` and
 `just coverage-check` on an Apple Silicon Mac you provide, for pull requests from
 this repository, merge queues and updates to `main`. It is off until you enable
-it. Pull requests that change only Markdown skip it, because there is one Mac and
-runs queue for it; the tests that read Markdown also run in **Workspace checks**.
+it. Pull requests that change only Markdown skip it, because runs queue for the
+Mac; the tests that read Markdown also run in **Workspace checks**. The merge
+queue has its own runner, labelled `tinymachines-hvf-queue`, which may be a second
+runner on the same Mac.
 
 **It runs unreviewed branch code on that Mac.** Anyone who can push a branch can
 run commands there, because a pull request runs its own copy of the workflow
@@ -1036,13 +1074,14 @@ signing keys or other credentials, and never one that builds releases.
 1. On that Mac, install rustup, `just`, and `brew install dtc e2fsprogs openssl@3`.
    The workflow installs `cargo-llvm-cov` and the pinned toolchain's `llvm-tools`.
 2. Register it as a self-hosted runner for this repository with the extra label
-   `tinymachines-hvf`. Fixtures go in `tinymachines-fixtures` in the runner
+   `tinymachines-hvf`, and a second one, in its own directory, with the label
+   `tinymachines-hvf-queue`. Fixtures go in `tinymachines-fixtures` in the runner
    account's home, and need about 8 GB free. To move them, set
    `TM_COVERAGE_FIXTURES` in the runner's environment to an absolute path outside
    its work directory.
 3. Set the repository Actions variable `TM_NATIVE_COVERAGE` to `1`.
 4. Dispatch the workflow from `main` to verify the setup. The first run builds the
-   fixtures, including three kernels that take about 25 minutes.
+   fixtures, including three kernels that take about 20 minutes.
 5. After it passes, add the **Apple Silicon HVF coverage** status to the `main`
    ruleset and require branches to be up to date. GitHub counts a skipped job as
    passing, so requiring it while the variable is unset checks nothing.

@@ -1,6 +1,6 @@
 //! Local host traces. Installing a subscriber is the executable's responsibility.
 
-use std::io;
+use std::io::{self, IsTerminal};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tracing::{Level, Subscriber};
@@ -77,16 +77,18 @@ pub fn local(
     writer: impl for<'a> MakeWriter<'a> + Send + Sync + 'static,
     level: Level,
 ) -> impl Subscriber + Send + Sync {
-    tracing_subscriber::registry().with(local_layer(writer, Targets::new().with_default(level)))
+    let targets = Targets::new().with_default(level);
+    tracing_subscriber::registry().with(local_layer(writer, targets, false))
 }
 
 fn local_layer<S: Subscriber + for<'a> LookupSpan<'a>>(
     writer: impl for<'a> MakeWriter<'a> + Send + Sync + 'static,
     targets: Targets,
+    color: bool,
 ) -> impl Layer<S> + Send + Sync {
     fmt::layer()
         .with_writer(writer)
-        .with_ansi(false)
+        .with_ansi(color)
         .with_target(false)
         .with_span_events(FmtSpan::CLOSE)
         .with_filter(targets)
@@ -111,7 +113,8 @@ impl Session {
 }
 
 /// Install tracing only when explicitly requested. `RUST_LOG` enables local
-/// traces on standard error, always without color.
+/// traces on standard error, in color when that is a terminal and `NO_COLOR` is
+/// unset or empty.
 /// An OTLP endpoint enables remote export independently in an OTLP build.
 ///
 /// # Errors
@@ -134,7 +137,9 @@ pub fn init() -> Result<Session, tracing::subscriber::SetGlobalDefaultError> {
         } else {
             targets
         };
-        local_layer(io::stderr, targets)
+        let color = io::stderr().is_terminal()
+            && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+        local_layer(io::stderr, targets, color)
     });
     let local_enabled = local.is_some();
     let subscriber = tracing_subscriber::registry().with(local);

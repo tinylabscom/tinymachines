@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tm_package::PackageDigest;
 
 use crate::merkle;
@@ -84,6 +84,9 @@ pub struct AuditJournal {
     dir: PathBuf,
     attempt: String,
     signer: Signer,
+    /// What each record's duration is measured from.
+    /// `None` in a reopened journal, whose clock would not continue the old one.
+    opened: Option<Instant>,
     records: Vec<Record>,
     signed: Vec<Vec<u8>>,
     /// Empty until the first record is committed.
@@ -231,6 +234,7 @@ impl AuditJournal {
         if !crate::valid_attempt_id(attempt) {
             return Err(Error::Format);
         }
+        let opened = Some(Instant::now());
         let dir = attempt_dir.join("audit");
         let links = if reserved {
             None
@@ -262,6 +266,7 @@ impl AuditJournal {
             dir,
             attempt: attempt.to_owned(),
             signer,
+            opened,
             records: Vec::new(),
             signed: Vec::new(),
             initial: Vec::new(),
@@ -433,6 +438,7 @@ impl AuditJournal {
             attempt: attempt.to_owned(),
             dir,
             signer,
+            opened: None,
             records: prefix.records,
             signed: prefix.signed,
             staged: 0,
@@ -515,6 +521,9 @@ impl AuditJournal {
                 .duration_since(UNIX_EPOCH)
                 .ok()
                 .map(|t| t.as_secs()),
+            elapsed_us: self
+                .opened
+                .and_then(|opened| u64::try_from(opened.elapsed().as_micros()).ok()),
             origin: Origin::LocalHost,
             scope,
             event,

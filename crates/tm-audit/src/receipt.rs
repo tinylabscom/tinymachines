@@ -433,6 +433,7 @@ mod tests {
                 position: records.len(),
                 predecessor: signed.last().map(|r| wire::sha384(r)),
                 unix_seconds: None,
+                elapsed_us: None,
                 origin: wire::Origin::LocalHost,
                 scope,
                 event,

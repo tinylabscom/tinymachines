@@ -365,6 +365,133 @@ int main(void)
     assert!(passed.success(), "scripts and binaries both start");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn guest_runs_an_application_record() {
+    use std::{fs, path::Path, process::Command};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let work = std::env::temp_dir().join(format!("tm-record-test-{}", std::process::id()));
+    fs::create_dir(&work).expect("create record test directory");
+    let harness = work.join("record.c");
+    let binary = work.join("record");
+    fs::write(
+        &harness,
+        r##"#define main guest_main
+#include "guest-init.c"
+#undef main
+#include <assert.h>
+#include <sys/resource.h>
+#define PROGRAM SOFTWARE_ROOT "/p/sh"
+static unsigned char bytes[3 << 20];
+static char wide[128 << 10];
+static size_t record(unsigned argc, unsigned envc, const char *const *strings)
+{
+    memset(bytes, 0, 20); /* the IDs stay zero */
+    memcpy(bytes, "TMRUN01", 8);
+    bytes[16] = argc >> 8;
+    bytes[17] = argc;
+    bytes[18] = envc >> 8;
+    bytes[19] = envc;
+    memcpy(bytes + 20, "/", 2);
+    size_t size = 22;
+    for (; *strings != NULL; strings++) {
+        memcpy(bytes + size, *strings, strlen(*strings) + 1);
+        size += strlen(*strings) + 1;
+    }
+    return size;
+}
+/* Run the bytes the way the guest does, and return the exit status. */
+static int run(size_t size)
+{
+    int app = memfd_create("app", MFD_CLOEXEC);
+    assert(app >= 0 && write(app, bytes, size) == (ssize_t)size);
+    assert(keep_script(app, size) == 0);
+    pid_t child = fork();
+    if (child == 0) {
+        assert(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
+        /* The guest's stack limit, which sets how much Linux passes on. */
+        struct rlimit stack;
+        assert(getrlimit(RLIMIT_STACK, &stack) == 0);
+        stack.rlim_cur = 8 << 20;
+        assert(setrlimit(RLIMIT_STACK, &stack) == 0);
+        exec_app(app);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    close(app);
+    return WEXITSTATUS(status);
+}
+int main(void)
+{
+    assert(mkdir(SOFTWARE_ROOT, 0755) == 0);
+    assert(mkdir(SOFTWARE_ROOT "/p", 0755) == 0);
+    assert(symlink("/bin/sh", PROGRAM) == 0);
+    /* Arguments arrive whole, empty ones too. */
+    const char *const count[] = { PROGRAM, "-c", "exit $#", "x", "a b", "", NULL };
+    assert(run(record(6, 0, count)) == 2);
+    /* The environment is exactly what the record holds. */
+    const char *const env[] = { PROGRAM, "-c", "test \"$K\" = v && test -z \"$HOME\"", "K=v", NULL };
+    assert(run(record(3, 1, env)) == 0);
+
+    const char *const exit7[] = { PROGRAM, "-c", "exit 7", NULL };
+    size_t size = record(3, 0, exit7);
+    assert(run(size) == 7);
+    assert(run(19) == 126);       /* truncated header */
+    assert(run(size - 1) == 126); /* no final NUL */
+    bytes[size] = 'x';
+    assert(run(size + 1) == 126); /* extra bytes */
+    bytes[17] = 4;
+    assert(run(size) == 126); /* a string short */
+    assert(run(record(0, 0, exit7 + 3)) == 126);
+    const char *const outside[] = { "/bin/sh", "-c", "exit 7", NULL };
+    assert(run(record(3, 0, outside)) == 126);
+    const char *const absent[] = { SOFTWARE_ROOT "/p/absent", NULL };
+    assert(run(record(1, 0, absent)) == 126);
+
+    /* What sealing allows, Linux starts: every string under 128 KiB, and the
+     * strings, their pointers and the program's name within 2 MiB. */
+    static const char *big[24] = { PROGRAM, "-c", "exit $#", "x" };
+    memset(wide, 'a', sizeof(wide) - 1);
+    size_t used = strlen(PROGRAM) + 1;
+    unsigned argc = 0;
+    for (; argc < 4; argc++)
+        used += strlen(big[argc]) + 1 + 8;
+    for (; used + sizeof(wide) + 8 <= 2 << 20; argc++) {
+        big[argc] = wide;
+        used += sizeof(wide) + 8;
+    }
+    static char last[128 << 10];
+    memset(last, 'b', (2 << 20) - used - 1 - 8);
+    big[argc++] = last;
+    assert(run(record(argc, 0, big)) == (int)argc - 4);
+    last[strlen(last)] = 'b'; /* one byte more */
+    assert(run(record(argc, 0, big)) == 126);
+    return 0;
+}
+"##,
+    )
+    .expect("write record harness");
+    let compiled = Command::new("cc")
+        .current_dir(root)
+        .args(["-std=c17", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-DSCRIPT_PATH=\"{}\"", work.join("app").display()))
+        .arg(format!(
+            "-DSOFTWARE_ROOT=\"{}\"",
+            work.join("software").display()
+        ))
+        .args(["-I", "tools/boot-bundle"])
+        .arg(&harness)
+        .args(["-lz", "-o"])
+        .arg(&binary)
+        .status()
+        .expect("compile record harness");
+    assert!(compiled.success(), "compile the real guest program launch");
+    let passed = Command::new(&binary).status().expect("run record harness");
+    fs::remove_dir_all(&work).expect("remove record test directory");
+    assert!(passed.success(), "records start the program or nothing");
+}
+
 /// The unprivileged half of the relay script, which builds the init with
 /// AddressSanitizer and UndefinedBehaviorSanitizer. The rest needs root.
 #[cfg(target_os = "linux")]
@@ -511,7 +638,7 @@ fn guest_parses_an_image_launch_record() {
 #include "guest-init.c"
 #undef main
 #include <assert.h>
-static unsigned char record[image_max_bytes + 1];
+static unsigned char record[max_app_bytes + 1];
 static size_t length;
 static struct image_launch parsed;
 static void put(const char *string)
@@ -550,11 +677,17 @@ static void sample(const char *cwd)
 static int parse(size_t size)
 {
     static unsigned char *exact;
+    static char **list;
     free(exact); /* the last result pointed into it until now */
+    free(list);
+    list = NULL;
     exact = malloc(size ? size : 1);
     assert(exact != NULL);
     memcpy(exact, record, size);
-    return parse_image_launch(exact, size, &parsed);
+    int result = parse_launch("TMIMAGE1", exact, size, &parsed);
+    if (result == 0)
+        list = parsed.argv; /* the environment is in the same list */
+    return result;
 }
 int main(void)
 {
@@ -587,22 +720,21 @@ int main(void)
     sample("");
     assert(parse(length) == -1);
 
-    /* The strings are all there, so only the limit can refuse these. */
-    fill(image_max_strings, image_max_strings);
+    /* As many strings as the record holds. */
+    fill(1000, 1000);
     assert(parse(length) == 0);
-    assert(parsed.argv[image_max_strings] == NULL && parsed.envp[image_max_strings] == NULL);
+    assert(strcmp(parsed.argv[999], "x") == 0 && parsed.argv[1000] == NULL);
+    assert(strcmp(parsed.envp[999], "x") == 0 && parsed.envp[1000] == NULL);
     fill(0, 0);
     assert(parse(length) == -1);
-    fill(image_max_strings + 1, 0);
-    assert(parse(length) == -1);
-    fill(1, image_max_strings + 1);
+    head(65535, 65535, "/"); /* counts with no strings behind them */
     assert(parse(length) == -1);
 
     /* One argument long enough to make the record exactly `total` bytes. */
-    for (size_t total = image_max_bytes; total <= image_max_bytes + 1; total++) {
+    for (size_t total = max_app_bytes; total <= max_app_bytes + 1; total++) {
         head(1, 0, "/");
         memset(record + length, 'a', total - length - 1);
-        assert(parse(total) == (total == image_max_bytes ? 0 : -1));
+        assert(parse(total) == (total == max_app_bytes ? 0 : -1));
     }
     return 0;
 }
@@ -710,7 +842,7 @@ static size_t put(unsigned char *record, size_t at, const char *string)
 /* Run a launch record the way the guest does; its wait status, and stdout in `out`. */
 static int run(uint32_t id, const char *cwd, const char *const argv[])
 {
-    static unsigned char record[image_max_bytes];
+    static unsigned char record[4096];
     uint16_t argc = 0;
     while (argv[argc] != NULL)
         argc++;

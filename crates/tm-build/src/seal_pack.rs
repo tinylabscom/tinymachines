@@ -10,8 +10,8 @@ use std::path::Path;
 
 use aws_lc_rs::digest::{Context, SHA384};
 use tm_package::pack::{
-    Contribution, MAX_SOFTWARE_DISK_BYTES, MailboxContract, PackDeclaration, PackResources,
-    SoftwareDisk,
+    Application, Contribution, MAX_SOFTWARE_DISK_BYTES, MailboxContract, PackDeclaration,
+    PackResources, SoftwareDisk,
 };
 use tm_package::{GuestArch, GuestTarget, PackageDigest};
 use tm_runtime::disk::{DISK_BLOCK_BYTES, Tree};
@@ -44,6 +44,8 @@ pub struct PackSeal<'a> {
     pub resources: PackResources,
     /// Types of a mailbox call's input and reply, if the pack fixes them.
     pub mailbox: Option<MailboxContract>,
+    /// Programs offered by name; software disks only.
+    pub applications: &'a [Application],
 }
 
 enum Body {
@@ -100,6 +102,7 @@ pub fn seal_pack(seal: &PackSeal<'_>, key: &[u8]) -> Result<SealedPack, BuildEvi
         contribution,
         resources: seal.resources,
         mailbox: seal.mailbox,
+        applications: seal.applications,
     }
     .sign(key)
     .map_err(BuildEvidenceError::ArtifactTrust)?;

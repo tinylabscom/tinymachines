@@ -10,3 +10,6 @@ specs/research.md
 
 /specs/cli-ux-research.md
 .serena/
+
+# packed machine archives
+*.tinymachine

@@ -9,9 +9,10 @@ use crate::{Error, Tree};
 
 /// Longest configuration parsed. It also lists the image's build history.
 const MAX_CONFIG: usize = 1 << 20;
-/// The guest's limits, `image_max_bytes` and `image_max_strings`.
-const MAX_RECORD: usize = 65536;
-const MAX_STRINGS: usize = 256;
+/// Linux refuses to start a program with a string of this length, its NUL
+/// included. A configuration of [`MAX_CONFIG`] stays within its limit on them all,
+/// 2 MiB, and so within the guest's on a record.
+const MAX_STRING: usize = 128 * 1024;
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Deserialize)]
@@ -68,9 +69,12 @@ pub fn launch_record(config: &[u8], tree: &mut Tree) -> Result<Vec<u8>, Error> {
             env.push(default);
         }
     }
-    if argv.len() > MAX_STRINGS || env.len() > MAX_STRINGS {
-        return Err(Error::BadConfig("too many arguments or variables"));
-    }
+    let count = |strings: &[String]| {
+        u16::try_from(strings.len())
+            .map(u16::to_be_bytes)
+            .map_err(|_| Error::BadConfig("too many arguments or variables"))
+    };
+    let counts = [count(&argv)?, count(&env)?];
     if !cwd.starts_with('/') || cwd.contains('\0') {
         return Err(Error::BadConfig(
             "a working directory that is not an absolute path",
@@ -81,18 +85,18 @@ pub fn launch_record(config: &[u8], tree: &mut Tree) -> Result<Vec<u8>, Error> {
     let mut record = b"TMIMAGE1".to_vec();
     record.extend(uid.to_be_bytes());
     record.extend(gid.to_be_bytes());
-    // Both are at most MAX_STRINGS.
-    record.extend((argv.len() as u16).to_be_bytes());
-    record.extend((env.len() as u16).to_be_bytes());
+    record.extend(counts.as_flattened());
     for text in std::iter::once(&cwd).chain(&argv).chain(&env) {
         if text.contains('\0') {
             return Err(Error::BadConfig("a NUL in a string"));
         }
+        if text.len() >= MAX_STRING {
+            return Err(Error::BadConfig(
+                "an argument or variable of 128 KiB or more",
+            ));
+        }
         record.extend(text.as_bytes());
         record.push(0);
-    }
-    if record.len() > MAX_RECORD {
-        return Err(Error::BadConfig("a command and environment over 64 KiB"));
     }
     Ok(record)
 }
@@ -180,7 +184,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::launch_record;
+    use super::{MAX_STRING, launch_record};
     use crate::ext4::Node;
     use crate::ext4::tests::Spool;
     use crate::flatten::tests::Layer;
@@ -395,18 +399,30 @@ mod tests {
     #[test]
     fn over_the_guest_limits_is_refused() {
         let many = |n| (0..n).map(|at| format!("V{at}=")).collect::<Vec<_>>();
-        assert!(record(json!({ "Cmd": many(256) })).is_ok());
-        assert!(refused(record(json!({ "Cmd": many(257) }))));
+        let most = usize::from(u16::MAX);
+        let full = record(json!({ "Cmd": many(most) })).expect("record");
+        assert_eq!(full[16..20], [255, 255, 0, 2]);
+        assert!(refused(record(json!({ "Cmd": many(most + 1) }))));
         // The added PATH and HOME count too.
-        assert!(record(json!({ "Cmd": ["x"], "Env": many(254) })).is_ok());
-        assert!(refused(record(json!({ "Cmd": ["x"], "Env": many(255) }))));
+        assert!(record(json!({ "Cmd": ["x"], "Env": many(most - 2) })).is_ok());
+        assert!(refused(record(
+            json!({ "Cmd": ["x"], "Env": many(most - 1) })
+        )));
         // Repeats of one key count once.
-        assert!(record(json!({ "Cmd": ["x"], "Env": vec!["A="; 300] })).is_ok());
-        // Head, "/", the argument's NUL, and PATH and HOME with theirs.
-        let room = 65536 - 20 - 2 - 1 - (PATH.len() + 1) - (HOME.len() + 1);
-        let full = record(json!({ "Cmd": ["a".repeat(room)] })).expect("record");
-        assert_eq!(full.len(), 65536);
-        assert!(refused(record(json!({ "Cmd": ["a".repeat(room + 1)] }))));
+        assert!(record(json!({ "Cmd": ["x"], "Env": vec!["A="; most + 1] })).is_ok());
+        // One string, without its NUL.
+        for (len, fits) in [(MAX_STRING - 1, true), (MAX_STRING, false)] {
+            let long = "a".repeat(len);
+            assert_eq!(record(json!({ "Cmd": ["x", long] })).is_ok(), fits);
+            assert_eq!(record(json!({ "Cmd": ["x"], "Env": [long] })).is_ok(), fits);
+        }
+        // The most Linux could be asked for: many empty arguments and short
+        // variables, each with a pointer. The whole configuration is under 1 MiB.
+        let short: Vec<String> = (0..most - 2).map(|at| format!("{at:x}")).collect();
+        let mut empty = vec![""; most];
+        empty[0] = "x";
+        let full = record(json!({ "Cmd": empty, "Env": short })).expect("record");
+        assert!(full.len() + 8 * 2 * most < 2 << 20);
     }
 
     #[test]
