@@ -70,6 +70,17 @@ fn published<'a>(list: &'a [Published<'a>], name: &str) -> Option<&'a Published<
         .find(|pack| pack.name == name && pack.arch == std::env::consts::ARCH)
 }
 
+/// The name and URL of each pack `--pack NAME` can fetch on this host whose
+/// name contains `query`, ignoring case. Fetches nothing.
+pub fn search_packs(query: &str) -> Vec<(&'static str, &'static str)> {
+    let query = query.to_lowercase();
+    PUBLISHED
+        .iter()
+        .filter(|pack| pack.arch == std::env::consts::ARCH && pack.name.contains(&query))
+        .map(|pack| (pack.name, pack.url))
+        .collect()
+}
+
 /// The project's own name, which no pack may introduce.
 const RESERVED: &str = "tinymachines";
 
