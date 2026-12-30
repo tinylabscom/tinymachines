@@ -5,6 +5,7 @@ mod flatten;
 mod guard;
 mod http;
 mod manifest;
+mod pull;
 mod record;
 mod reference;
 mod registry;
@@ -16,6 +17,7 @@ pub use manifest::{
     ContentDescriptor, ImageIndexManifest, ImageManifest, ManifestDescriptor, OciManifest,
     PlatformDescriptor,
 };
+pub use pull::{Image, pull};
 pub use record::launch_record;
 pub use reference::ImageReference;
 pub use registry::{Registry, Resolved};
@@ -29,6 +31,13 @@ pub enum Error {
     TooLarge {
         /// Data blocks needed.
         blocks: u64,
+    },
+    /// The image needs a longer disk than a machine takes.
+    DiskTooLarge {
+        /// Its length in bytes.
+        len: u64,
+        /// The most a disk may have.
+        limit: u64,
     },
     /// A file is too long for a filesystem without the large-file feature.
     FileTooLarge {
@@ -83,6 +92,11 @@ pub enum Error {
     },
     /// The image configuration cannot be run.
     BadConfig(&'static str),
+    /// A layer is packed in a way that is not accepted.
+    UnsupportedLayer {
+        /// The start of the media type it declares.
+        media_type: String,
+    },
     /// A layer is not a readable tar.
     BadLayer(std::io::Error),
     /// A layer entry is of a kind, or has a field, that is not accepted.
@@ -151,6 +165,10 @@ impl std::fmt::Display for Error {
             Error::TooLarge { blocks } => {
                 write!(f, "image needs {blocks} blocks, more than one disk holds")
             }
+            Error::DiskTooLarge { len, limit } => write!(
+                f,
+                "image needs a disk of {len} bytes, more than the {limit} bytes allowed"
+            ),
             Error::FileTooFragmented { ino, extents } => {
                 write!(
                     f,
@@ -183,6 +201,9 @@ impl std::fmt::Display for Error {
                 write!(f, "bad symlink target of {len} bytes")
             }
             Error::BadConfig(why) => write!(f, "bad image configuration: {why}"),
+            Error::UnsupportedLayer { media_type } => {
+                write!(f, "image layer is {media_type:?}, not a gzip or plain tar")
+            }
             Error::BadLayer(error) => write!(f, "bad image layer: {error}"),
             Error::BadEntry { path, why } => write!(f, "bad layer entry {path:?}: {why}"),
             Error::PathTooLong { len } => write!(f, "a path of {len} bytes is too long"),

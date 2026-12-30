@@ -16,6 +16,10 @@ const REQUEST: Duration = Duration::from_secs(60);
 const MIN_BYTES_PER_SECOND: u64 = 64 * 1024;
 const MAX_MANIFEST: u64 = 4 * 1024 * 1024;
 const MAX_BLOB: u64 = 2 * 1024 * 1024 * 1024;
+/// Docker's own limit.
+const MAX_LAYERS: usize = 127;
+/// Of all layers together, as downloaded.
+const MAX_LAYER_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_TOKEN: u64 = 64 * 1024;
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
     application/vnd.docker.distribution.manifest.list.v2+json, \
@@ -72,7 +76,8 @@ impl Registry {
     ///
     /// # Errors
     /// Refuses content that does not match its digest, and descriptors with a
-    /// malformed digest or a size over the limit.
+    /// malformed digest or a size over the limit, and too many layers or bytes
+    /// of them.
     pub fn manifest(&self, image: &ImageReference, arch: &str) -> Result<Resolved, Error> {
         let (mut digest, manifest) = match (&image.digest, &image.tag) {
             (Some(digest), _) => self.manifest_at(image, digest, true)?,
@@ -100,8 +105,15 @@ impl Registry {
         if checked_size(&manifest.config)? > MAX_MANIFEST {
             return Err(Error::BadResponse("image configuration too large"));
         }
+        if manifest.layers.len() > MAX_LAYERS {
+            return Err(Error::BadResponse("more than 127 layers"));
+        }
+        let mut total = 0;
         for layer in &manifest.layers {
-            checked_size(layer)?;
+            total += checked_size(layer)?;
+        }
+        if total > MAX_LAYER_BYTES {
+            return Err(Error::BadResponse("over 4 GiB of layers"));
         }
         Ok(Resolved {
             digest,
@@ -162,9 +174,7 @@ impl Registry {
                 Ok(())
             },
         )?;
-        let mut hash = Context::new(&SHA256);
-        hash.update(&body);
-        let mut found = digest(hash);
+        let mut found = sha256(&body);
         if pinned {
             found = expect(name, found)?;
         }
@@ -280,6 +290,13 @@ fn checked_size(blob: &ContentDescriptor) -> Result<u64, Error> {
         .ok_or(Error::BadResponse("bad blob size"))
 }
 
+/// `sha256:<hex>` of `bytes`.
+pub(crate) fn sha256(bytes: impl AsRef<[u8]>) -> String {
+    let mut hash = Context::new(&SHA256);
+    hash.update(bytes.as_ref());
+    digest(hash)
+}
+
 fn digest(hash: Context) -> String {
     let hex: String = hash
         .finish()
@@ -371,12 +388,6 @@ pub(crate) mod tests {
 
     fn redirect(to: &str) -> String {
         format!("HTTP/1.1 307 Go\r\nlocation: {to}\r\n\r\n")
-    }
-
-    pub(crate) fn sha256(bytes: &str) -> String {
-        let mut hash = Context::new(&SHA256);
-        hash.update(bytes.as_bytes());
-        digest(hash)
     }
 
     fn descriptor(content: &str) -> ContentDescriptor {
@@ -727,6 +738,25 @@ pub(crate) mod tests {
             assert!(matches!(got, Err(Error::BadResponse(_))), "{got:?}");
         }
         assert!(server.seen().is_empty());
+    }
+
+    #[test]
+    fn layers_are_bounded_before_any_is_downloaded() {
+        let digest = sha256("x");
+        let run = |count: usize, size: u64| {
+            let layer = format!(r#"{{"mediaType":"m","digest":"{digest}","size":{size}}}"#);
+            let layers = vec![layer.as_str(); count].join(",");
+            let config = format!(r#"{{"mediaType":"m","digest":"{digest}","size":1}}"#);
+            let body = format!(r#"{{"config":{config},"layers":[{layers}]}}"#);
+            let server = Server::answering(vec![("/latest".into(), ok(&body))]);
+            server.registry().manifest(&server.image("a/b"), "arm64")
+        };
+        assert_eq!(run(127, 1).unwrap().layers.len(), 127);
+        run(2, 2 << 30).unwrap();
+        for (count, size) in [(128, 1), (3, 2 << 30), (5, 1 << 30)] {
+            let got = run(count, size);
+            assert!(matches!(got, Err(Error::BadResponse(_))), "{got:?}");
+        }
     }
 
     #[test]

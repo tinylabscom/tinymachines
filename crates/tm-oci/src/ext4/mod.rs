@@ -138,6 +138,8 @@ pub struct BuildOptions {
     pub uuid: [u8; 16],
     /// Volume label, zero-padded.
     pub volume_name: [u8; 16],
+    /// Longest image to write, in bytes; `None` is as long as the format allows.
+    pub max_len: Option<u64>,
 }
 
 impl BuildOptions {
@@ -557,6 +559,11 @@ where
         }
         meta_blocks = needed;
     };
+
+    let len = u64::from(layout.total_blocks) * u64::from(BLOCK_SIZE);
+    if let Some(limit) = options.max_len.filter(|limit| len > *limit) {
+        return Err(Error::DiskTooLarge { len, limit });
+    }
 
     // 7. Allocate for real from one shared cursor: every inode's data extents
     //    first (inode order), then the extent-tree leaf blocks for the files
@@ -1436,6 +1443,31 @@ pub(crate) mod tests {
         }
         assert!(matches!(build("/no/x", "/f"), Err(Error::MissingParent(_))));
         assert!(matches!(build("/h", "f"), Err(Error::BadPath(_))));
+    }
+
+    #[test]
+    fn an_image_over_the_limit_is_refused_before_anything_is_written() {
+        let spool = Spool::new("limit");
+        let run = |max_len: Option<u64>| {
+            let mut writes = 0;
+            let options = BuildOptions {
+                max_len,
+                ..BuildOptions::default()
+            };
+            let got = emit_image(vec![spool.file("/f", &[1; 9000])], &options, |_, _| {
+                writes += 1;
+                Ok(())
+            });
+            (got, writes)
+        };
+        let len = run(None).0.expect("no limit");
+        assert_eq!(run(Some(len)).0.expect("at the limit"), len);
+        let (got, writes) = run(Some(len - 1));
+        assert!(
+            matches!(got, Err(Error::DiskTooLarge { len: l, limit }) if l == len && limit == len - 1),
+            "{got:?}"
+        );
+        assert_eq!(writes, 0);
     }
 
     #[test]

@@ -379,6 +379,30 @@ impl Tree {
         }
     }
 
+    /// Makes the directory `path` as Docker does, unless it is there: root's, mode
+    /// 0755, parents too, and links followed inside the tree. Returns where it
+    /// is. For use between layers.
+    pub(crate) fn make_dir(&mut self, path: &str) -> Result<String, Error> {
+        let (path, work) = self.resolve(path)?;
+        self.charge(0, work)?;
+        if path.is_empty() {
+            return Ok("/".to_owned());
+        }
+        match self.get(&path) {
+            Some(Entry::Dir { .. }) => return Ok(path),
+            Some(_) => return Err(Error::NotADirectory(format!("{path}/"))),
+            None => {}
+        }
+        let dir = Entry::Dir {
+            mode: 0o755,
+            owner: Owner::ROOT,
+        };
+        self.charge(1, path.len() as u64 + dir.cost())?;
+        self.insert(path.clone(), dir)?;
+        self.lower.extend(std::mem::take(&mut self.upper));
+        Ok(path)
+    }
+
     /// The tree as nodes for [`crate::ext4::emit_image`], without the root.
     #[must_use]
     pub fn into_nodes(self) -> Vec<Node> {

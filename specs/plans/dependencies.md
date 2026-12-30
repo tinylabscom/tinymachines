@@ -7,6 +7,7 @@ Each direct external dependency and why this repository does not write it.
 |---|---|
 | aws-lc-rs | Signatures, hashing and randomness from AWS-LC (the FIPS-validated module with the `fips` feature). Never hand-write cryptography. |
 | clap | Argument parsing, help and usage errors for the CLI. |
+| flate2 | Reads the gzip framing of image layers, checksums included, over miniz_oxide: Rust only, no C. The caller bounds its output. |
 | libc | System call declarations for HVF, Unix sockets, process control and the macOS write barrier. |
 | mkext4 | Test only: writes the software disk a scenario boots, in-process, so no host `mke2fs` is run. Safe Rust, pinned. |
 | miniz_oxide | Bounded zlib for signed archives and frames; a safe-Rust decoder of untrusted input. |

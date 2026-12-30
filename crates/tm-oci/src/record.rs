@@ -30,8 +30,9 @@ struct Config {
 }
 
 /// What to run, as `TMIMAGE1` bytes, from the image configuration blob
-/// `config`. User and group names are looked up in `tree`, after its last layer.
-pub fn launch_record(config: &[u8], tree: &Tree) -> Result<Vec<u8>, Error> {
+/// `config`. User and group names are looked up in `tree`, after its last layer,
+/// and the working directory is made there if it is missing.
+pub fn launch_record(config: &[u8], tree: &mut Tree) -> Result<Vec<u8>, Error> {
     if config.len() > MAX_CONFIG {
         return Err(Error::BadConfig("over 1 MiB"));
     }
@@ -70,9 +71,12 @@ pub fn launch_record(config: &[u8], tree: &Tree) -> Result<Vec<u8>, Error> {
     if argv.len() > MAX_STRINGS || env.len() > MAX_STRINGS {
         return Err(Error::BadConfig("too many arguments or variables"));
     }
-    if !cwd.starts_with('/') {
-        return Err(Error::BadConfig("a working directory that is not absolute"));
+    if !cwd.starts_with('/') || cwd.contains('\0') {
+        return Err(Error::BadConfig(
+            "a working directory that is not an absolute path",
+        ));
     }
+    let cwd = tree.make_dir(&cwd)?;
 
     let mut record = b"TMIMAGE1".to_vec();
     record.extend(uid.to_be_bytes());
@@ -177,6 +181,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::launch_record;
+    use crate::ext4::Node;
     use crate::ext4::tests::Spool;
     use crate::flatten::tests::Layer;
     use crate::{Error, Tree};
@@ -195,7 +200,7 @@ mod tests {
         ));
         let mut tree = Tree::new(&spool.0);
         tree.apply(layer.bytes().as_slice())?;
-        launch_record(config, &tree)
+        launch_record(config, &mut tree)
     }
 
     fn record(config: Value) -> Result<Vec<u8>, Error> {
@@ -248,6 +253,63 @@ mod tests {
         }));
         let want = expected(0, 0, "/srv", &["/e", "-a", "b"], &["PATH=/x", "A=", HOME]);
         assert_eq!(record.expect("record"), want);
+    }
+
+    #[test]
+    fn the_working_directory_is_made_in_the_image() {
+        let run = |layer: Layer, cwd: &str| {
+            let spool = Spool::new(&format!("record-cwd-{}", cwd.replace('/', "-")));
+            let mut tree = Tree::new(&spool.0);
+            tree.apply(layer.bytes().as_slice()).expect("layer");
+            let config = json!({ "config": { "Cmd": ["x"], "WorkingDir": cwd } });
+            let record = launch_record(config.to_string().as_bytes(), &mut tree)?;
+            let cwd = record[20..].split(|&byte| byte == 0).next().expect("cwd");
+            let dirs: Vec<(String, u16)> = tree
+                .into_nodes()
+                .into_iter()
+                .filter_map(|node| match node {
+                    Node::Dir { path, mode, .. } => Some((path, mode)),
+                    _ => None,
+                })
+                .collect();
+            Ok::<_, Error>((String::from_utf8_lossy(cwd).into_owned(), dirs))
+        };
+        let base = || {
+            Layer::new()
+                .file("etc/f", "1")
+                .symlink("abs", "/new/deep")
+                .symlink("up", "../../../etc")
+        };
+        for (cwd, resolved, made) in [
+            ("/", "/", vec![]),
+            ("/etc/", "/etc", vec![]),
+            ("/a/b", "/a/b", vec!["/a", "/a/b"]),
+            // The guest's chdir would need `/none` to be there.
+            ("/none/../b", "/b", vec!["/b"]),
+            (
+                "/abs/x",
+                "/new/deep/x",
+                vec!["/new", "/new/deep", "/new/deep/x"],
+            ),
+            ("/abs", "/new/deep", vec!["/new", "/new/deep"]),
+            ("/up/w", "/etc/w", vec!["/etc/w"]),
+        ] {
+            let (got, dirs) = run(base(), cwd).expect(cwd);
+            assert_eq!(got, resolved, "{cwd}");
+            let mut want = made;
+            want.push("/etc");
+            want.sort_unstable();
+            let want: Vec<_> = want.into_iter().map(|d| (d.to_owned(), 0o755)).collect();
+            assert_eq!(dirs, want, "{cwd}");
+        }
+        for cwd in ["/etc/f", "/etc/f/x"] {
+            let got = run(base(), cwd);
+            assert!(
+                matches!(got, Err(Error::NotADirectory(_))),
+                "{cwd}: {got:?}"
+            );
+        }
+        assert!(run(Layer::new().symlink("l", "l"), "/l").is_err());
     }
 
     #[test]

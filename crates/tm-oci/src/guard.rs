@@ -4,8 +4,9 @@
 //! Which addresses a download may not reach.
 //!
 //! An IPv6 address that embeds an IPv4 one is judged by the IPv4 address it
-//! reaches: IPv4-mapped and IPv4-compatible forms, NAT64 (`64:ff9b::/96` and
-//! `64:ff9b:1::/48`), 6to4 (`2002::/16`) and Teredo (`2001::/32`).
+//! reaches: IPv4-mapped and IPv4-compatible forms, NAT64 (`64:ff9b::/96`), 6to4
+//! (`2002::/16`) and Teredo (`2001::/32`). Translation prefixes that only mean
+//! something inside one network are refused whole.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -18,7 +19,8 @@ pub(crate) fn classify(ip: IpAddr) -> Option<&'static str> {
 }
 
 fn classify_v4(ip: Ipv4Addr) -> Option<&'static str> {
-    let [a, b, ..] = ip.octets();
+    // 198.18.0.0/15 is not public either, but local proxies answer DNS with it.
+    let [a, b, c, _] = ip.octets();
     Some(match (a, b) {
         // Connecting to 0.0.0.0 reaches the local host on Linux.
         (0, _) => "an unspecified address",
@@ -29,6 +31,7 @@ fn classify_v4(ip: Ipv4Addr) -> Option<&'static str> {
         (10, _) | (172, 16..=31) | (192, 168) => "a private address",
         (224..=239, _) => "a multicast address",
         (240..=255, _) => "a reserved address",
+        (192, 0) if c == 0 => "a reserved address",
         _ => return None,
     })
 }
@@ -42,6 +45,12 @@ fn classify_v6(ip: Ipv6Addr) -> Option<&'static str> {
     }
     if let Some(v4) = embedded_v4(ip) {
         return classify_v4(v4);
+    }
+    match ip.segments() {
+        // Local-use NAT64: where in it the IPv4 address sits is up to the network.
+        [0x0064, 0xff9b, 1, ..] => return Some("a private address"),
+        [0, 0, 0, 0, 0xffff, 0, ..] => return Some("a translated address"),
+        _ => {}
     }
     match ip.segments()[0] {
         0xfe80..=0xfebf => Some("a link-local address"),
@@ -57,10 +66,10 @@ fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let s = ip.segments();
     let v4 = |high: u16, low: u16| Ipv4Addr::from(u32::from(high) << 16 | u32::from(low));
     match s {
-        // Mapped, IPv4-compatible, and the two NAT64 prefixes.
-        [0, 0, 0, 0, 0, 0 | 0xffff, high, low]
-        | [0x0064, 0xff9b, 0, 0, 0, 0, high, low]
-        | [0x0064, 0xff9b, 1, _, _, _, high, low] => Some(v4(high, low)),
+        // Mapped, IPv4-compatible, and the public NAT64 prefix.
+        [0, 0, 0, 0, 0, 0 | 0xffff, high, low] | [0x0064, 0xff9b, 0, 0, 0, 0, high, low] => {
+            Some(v4(high, low))
+        }
         [0x2002, high, low, ..] => Some(v4(high, low)),
         // Teredo inverts the client address.
         [0x2001, 0, .., high, low] => Some(v4(!high, !low)),
@@ -115,6 +124,13 @@ mod tests {
             ("64:ff9b::a9fe:a9fe", "link-local"),
             ("64:ff9b::7f00:1", "loopback"),
             ("64:ff9b:1::a00:1", "private"),
+            ("64:ff9b:1::5db8:d822", "private"),
+            ("64:ff9b:1:ffff:ffff:ffff:ffff:ffff", "private"),
+            ("::ffff:0:10.0.0.1", "translated"),
+            ("::ffff:0:93.184.216.34", "translated"),
+            ("192.0.0.1", "reserved"),
+            ("192.0.0.255", "reserved"),
+            ("::ffff:192.0.0.170", "reserved"),
             ("2002:a9fe:a9fe::1", "link-local"),
             ("2002:0a00:0001::", "private"),
             ("2001:0:4136:e378:8000:63bf:80ff:fffe", "loopback"),
@@ -140,6 +156,11 @@ mod tests {
             "172.15.255.255",
             "172.32.0.0",
             "192.167.255.255",
+            "191.255.255.255",
+            "192.0.1.0",
+            "198.18.0.1",
+            "198.19.255.255",
+            "64:ff9b:2::1",
             "192.169.0.0",
             "2606:4700:4700::1111",
             "2001:4860:4860::8888",
