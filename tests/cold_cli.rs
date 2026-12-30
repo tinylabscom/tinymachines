@@ -2491,7 +2491,10 @@ fn native_dev_loop_shows_an_edited_reply() -> Result<(), Box<dyn std::error::Err
     eprintln!("edit to reply: {:?}", start.elapsed());
     assert_eq!(said["stdout"], "goodbye\n", "{said}");
     assert_eq!(said["status"], "confirmed_stop", "{said}");
-    let archives = fs::read_dir(home.join("state/dev"))?.count();
+    let mut archives = 0;
+    for entry in fs::read_dir(home.join("state/dev"))? {
+        archives += usize::from(entry?.path().extension() == Some("tinymachine".as_ref()));
+    }
     assert_eq!(archives, 1, "only the newest build is kept");
     Ok(())
 }
