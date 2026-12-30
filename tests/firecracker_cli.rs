@@ -152,6 +152,7 @@ impl Operator {
                 key("pack-publisher")?;
                 let arch = arch.to_string();
                 let mut args = vec!["package", "seal-pack", "--name", name];
+                args.extend(["--pack-version", "1"]);
                 args.extend(["--publisher", "pack-publisher", "--arch", &arch]);
                 args.extend([
                     "--disk",

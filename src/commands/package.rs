@@ -173,6 +173,9 @@ struct SealPackArgs {
     /// Pack name; a software disk is mounted at `/software/NAME`.
     #[arg(long)]
     name: String,
+    /// The pack's version, such as `3.14.11-r2`.
+    #[arg(long, value_name = "VERSION")]
+    pack_version: String,
     /// Publisher name the operator will enroll.
     #[arg(long)]
     publisher: String,
@@ -250,6 +253,7 @@ impl SealPackArgs {
         let mut sealed = Client::local().seal_pack(
             &PackSeal {
                 applications: &applications,
+                version: &self.pack_version,
                 name: &self.name,
                 publisher: &self.publisher,
                 arch: self.arch,

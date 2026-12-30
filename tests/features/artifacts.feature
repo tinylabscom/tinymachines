@@ -90,18 +90,22 @@ Scenario: a builder is sealed only for the architecture builds support
   Then it is refused
 
 Scenario: a pack is signed once and only from contents a build accepts
-  When I run "--json package seal-pack --name tools --publisher tools --rootfs extra.cpio --input utf8 --reply utf8 --key home/state/keys/app.pkcs8 tools.tinypack"
+  When I run "--json package seal-pack --pack-version 1 --name tools --publisher tools --rootfs extra.cpio --input utf8 --reply utf8 --key home/state/keys/app.pkcs8 tools.tinypack"
   Then it succeeds
   And the field "status" is "sealed"
-  When I run "package seal-pack --name tools --publisher tools --rootfs extra.cpio --key home/state/keys/app.pkcs8 tools.tinypack"
+  When I run "package seal-pack --name tools --publisher tools --rootfs extra.cpio --key home/state/keys/app.pkcs8 unversioned.tinypack"
   Then it is refused
-  When I run "--json package seal-pack --name tools --publisher tools --arch x86_64 --rootfs extra.cpio --key home/state/keys/app.pkcs8 x86.tinypack"
+  When I run "package seal-pack --pack-version R2 --name tools --publisher tools --rootfs extra.cpio --key home/state/keys/app.pkcs8 capital.tinypack"
+  Then it is refused
+  When I run "package seal-pack --pack-version 1 --name tools --publisher tools --rootfs extra.cpio --key home/state/keys/app.pkcs8 tools.tinypack"
+  Then it is refused
+  When I run "--json package seal-pack --pack-version 1 --name tools --publisher tools --arch x86_64 --rootfs extra.cpio --key home/state/keys/app.pkcs8 x86.tinypack"
   Then it succeeds
-  When I run "package seal-pack --name tools --publisher tools --arch riscv64 --rootfs extra.cpio --key home/state/keys/app.pkcs8 other.tinypack"
+  When I run "package seal-pack --pack-version 1 --name tools --publisher tools --arch riscv64 --rootfs extra.cpio --key home/state/keys/app.pkcs8 other.tinypack"
   Then it is refused
-  When I run "package seal-pack --name tools --publisher tools --rootfs base.cpio --key home/state/keys/app.pkcs8 unsafe.tinypack"
+  When I run "package seal-pack --pack-version 1 --name tools --publisher tools --rootfs base.cpio --key home/state/keys/app.pkcs8 unsafe.tinypack"
   Then it is refused
-  When I run "package seal-pack --name tools --publisher tools --key home/state/keys/app.pkcs8 empty.tinypack"
+  When I run "package seal-pack --pack-version 1 --name tools --publisher tools --key home/state/keys/app.pkcs8 empty.tinypack"
   Then it is refused
 
 Scenario: a rootfs is added to a base only when its digest matches
@@ -138,7 +142,7 @@ Scenario: a publisher's pack is installed once its key ID is given
   Given an owner config for a "x86_64" base
   And a "x86_64" typed pack in that config
   And a file "script" containing "#!/bin/sh"
-  When I run "package seal-pack --name tools --publisher tools-publisher --arch x86_64 --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 tools.tinypack"
+  When I run "package seal-pack --pack-version 1 --name tools --publisher tools-publisher --arch x86_64 --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 tools.tinypack"
   And I save the SHA-384 of "owner/pack-signer/state/keys/app.public" as "publisher"
   And I run "--json package install tools.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
   Then it succeeds
@@ -151,7 +155,7 @@ Scenario: a publisher's pack is installed once its key ID is given
   When I run "package install tools.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
   Then it is refused
   And the output contains "already names a pack tools"
-  When I run "package seal-pack --name more --publisher tools-publisher --arch x86_64 --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 more.tinypack"
+  When I run "package seal-pack --pack-version 1 --name more --publisher tools-publisher --arch x86_64 --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 more.tinypack"
   And I run "package install more.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
   Then it succeeds
   When I run "package seal --program script --pack more --pack typed --config owner/owner-build.toml more.tinymachine"
@@ -161,7 +165,7 @@ Scenario: a pack that is altered or signed by someone else is not installed
   Given an owner config for a "x86_64" base
   And a "x86_64" typed pack in that config
   And a file "script" containing "#!/bin/sh"
-  When I run "package seal-pack --name tools --publisher tools --arch x86_64 --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 tools.tinypack"
+  When I run "package seal-pack --pack-version 1 --name tools --publisher tools --arch x86_64 --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 tools.tinypack"
   And I save the SHA-384 of "owner/pack-signer/state/keys/app.public" as "publisher"
   And I save the SHA-384 of "home/state/keys/app.public" as "stranger"
   And I run "package install tools.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${stranger} --config owner/owner-build.toml"
@@ -180,7 +184,7 @@ Scenario: a pack that is altered or signed by someone else is not installed
   Then it is refused
   When I run "package install tools.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
   Then it succeeds
-  When I run "package seal-pack --name imposter --publisher tools --arch x86_64 --rootfs extra.cpio --key home/state/keys/app.pkcs8 imposter.tinypack"
+  When I run "package seal-pack --pack-version 1 --name imposter --publisher tools --arch x86_64 --rootfs extra.cpio --key home/state/keys/app.pkcs8 imposter.tinypack"
   And I run "package install imposter.tinypack --key home/state/keys/app.public --key-id ${stranger} --config owner/owner-build.toml"
   Then it is refused
   And the output contains "trusts another key for tools"
@@ -225,7 +229,7 @@ Scenario: a pack's default memory is used, and its minimum is enforced
   Given an owner config for a "aarch64" base
   And a "aarch64" typed pack in that config
   And a file "script" containing "#!/bin/sh"
-  When I run "--json package seal-pack --name typed --publisher pack-fixture --rootfs extra.cpio --default-memory-mib 96 --minimum-memory-mib 64 --key owner/pack-signer/state/keys/app.pkcs8 owner/sized.tinypack"
+  When I run "--json package seal-pack --pack-version 1 --name typed --publisher pack-fixture --rootfs extra.cpio --default-memory-mib 96 --minimum-memory-mib 64 --key owner/pack-signer/state/keys/app.pkcs8 owner/sized.tinypack"
   Then it succeeds
   When I save "archive_pin" as "sized"
   And I replace "typed.tinypack" with "sized.tinypack" in "owner/owner-build.toml"
@@ -242,10 +246,10 @@ Scenario: a pack's default memory is used, and its minimum is enforced
 
 Scenario: a software disk is signed only in whole blocks
   Given a software disk
-  When I run "--json package seal-pack --name tools --publisher tools --disk owner/disk.ext4 --key home/state/keys/app.pkcs8 disk.tinypack"
+  When I run "--json package seal-pack --pack-version 1 --name tools --publisher tools --disk owner/disk.ext4 --key home/state/keys/app.pkcs8 disk.tinypack"
   Then it succeeds
   And the field "artifact" is "pack"
-  When I run "package seal-pack --name tools --publisher tools --disk app --key home/state/keys/app.pkcs8 other.tinypack"
+  When I run "package seal-pack --pack-version 1 --name tools --publisher tools --disk app --key home/state/keys/app.pkcs8 other.tinypack"
   Then it is refused
   And the output contains "size limit"
 
@@ -308,7 +312,7 @@ Scenario: a new key signs a pack and is never overwritten
   When I run "key generate publisher"
   Then it succeeds
   And the output contains "key id"
-  When I run "package seal-pack --name tools --publisher me --rootfs extra.cpio --key publisher.key tools.tinypack"
+  When I run "package seal-pack --pack-version 1 --name tools --publisher me --rootfs extra.cpio --key publisher.key tools.tinypack"
   Then it succeeds
   When I run "key generate publisher"
   Then it is refused
@@ -317,7 +321,7 @@ Scenario: a script runs with a pack file in one command
   Given an owner config for a "${arch}" base
   And a "${arch}" typed pack in that config
   And a file "script" containing "#!/bin/sh"
-  When I run "package seal-pack --name tools --publisher tools-publisher --arch ${arch} --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 tools.tinypack"
+  When I run "package seal-pack --pack-version 1 --name tools --publisher tools-publisher --arch ${arch} --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 tools.tinypack"
   And I save the SHA-384 of "owner/pack-signer/state/keys/app.public" as "publisher"
   And I run "machine run --config owner/owner-build.toml --pack tools.tinypack -- script"
   Then it is refused
@@ -336,7 +340,7 @@ Scenario: what a script run cannot take is refused before anything is installed
   And a "${arch}" typed pack in that config
   And a file "script" containing "#!/bin/sh"
   And a file "app" containing "not a script"
-  When I run "package seal-pack --name tools --publisher tools-publisher --arch ${arch} --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 tools.tinypack"
+  When I run "package seal-pack --pack-version 1 --name tools --publisher tools-publisher --arch ${arch} --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 tools.tinypack"
   And I copy "tools.tinypack" to "again.tinypack"
   And I save the SHA-384 of "owner/pack-signer/state/keys/app.public" as "publisher"
   And I run "machine run --config owner/owner-build.toml --key owner/pack-signer/state/keys/app.public --pack tools.tinypack --pack again.tinypack -- script"
@@ -368,9 +372,9 @@ Scenario: a disk pack declares the programs it offers
   And a software disk
   And a file "apps.toml" containing "application = [{ name = 'show', program = 'show' }]"
   And a file "loader.toml" containing "application = [{ name = 'show', program = 'show', env = ['LD_PRELOAD'] }]"
-  When I run "package seal-pack --name tools --publisher tools --disk owner/disk.ext4 --applications apps.toml --key home/state/keys/app.pkcs8 tools.tinypack"
+  When I run "package seal-pack --pack-version 1 --name tools --publisher tools --disk owner/disk.ext4 --applications apps.toml --key home/state/keys/app.pkcs8 tools.tinypack"
   Then it succeeds
-  When I run "package seal-pack --name tools --publisher tools --disk owner/disk.ext4 --applications loader.toml --key home/state/keys/app.pkcs8 other.tinypack"
+  When I run "package seal-pack --pack-version 1 --name tools --publisher tools --disk owner/disk.ext4 --applications loader.toml --key home/state/keys/app.pkcs8 other.tinypack"
   Then it is refused
 
 Scenario: a machine is sealed to run a pack's application
@@ -384,7 +388,7 @@ Scenario: a machine is sealed to run a pack's application
   When I save the base digest of "owner/mounting.boot" as "mounting"
   And I add "[custom_bases]" to "owner/owner-build.toml"
   And I add "disk-packs = { archive = 'mounting.boot', pin = '${mounting}', trust = { snapshot = 'boot-trust.toml', publisher = 'boot-fixture', minimum_generation = 1 } }" to "owner/owner-build.toml"
-  And I run "package seal-pack --name tools --publisher tools-publisher --arch aarch64 --disk owner/disk.ext4 --applications apps.toml --key owner/pack-signer/state/keys/app.pkcs8 owner/tools.tinypack"
+  And I run "package seal-pack --pack-version 1 --name tools --publisher tools-publisher --arch aarch64 --disk owner/disk.ext4 --applications apps.toml --key owner/pack-signer/state/keys/app.pkcs8 owner/tools.tinypack"
   And I save the SHA-384 of "owner/pack-signer/state/keys/app.public" as "publisher"
   And I run "package install owner/tools.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
   Then it succeeds

@@ -400,6 +400,7 @@ mod tests {
                     contents: PackContents::Rootfs(&rootfs),
                     resources: Default::default(),
                     mailbox: None,
+                    version: "1",
                 },
                 key,
             )
@@ -726,6 +727,7 @@ mod tests {
                 resources: Default::default(),
                 mailbox: None,
                 applications: std::slice::from_ref(&show),
+                version: "1",
             },
             &key,
         )

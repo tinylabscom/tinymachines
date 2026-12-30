@@ -427,7 +427,7 @@ impl World {
     fn extra_pack(&mut self, arch: &str) -> Result {
         self.write("owner/extra.cpio", &newc("opt/tinymachine/extra"), 0o600)?;
         self.succeed(&format!(
-            "--json package seal-pack --name extra --publisher pack-fixture --arch {arch} \
+            "--json package seal-pack --pack-version 1 --name extra --publisher pack-fixture --arch {arch} \
              --rootfs owner/extra.cpio \
              --key owner/pack-signer/state/keys/app.pkcs8 owner/extra.tinypack"
         ))?;
@@ -479,7 +479,7 @@ impl World {
             ""
         };
         self.succeed(&format!(
-            "--json package seal-pack --name typed --publisher pack-fixture --arch {arch} \
+            "--json package seal-pack --pack-version 1 --name typed --publisher pack-fixture --arch {arch} \
              {contents} {contract}{applications}\
              --key owner/pack-signer/state/keys/app.pkcs8 owner/typed.tinypack"
         ))?;

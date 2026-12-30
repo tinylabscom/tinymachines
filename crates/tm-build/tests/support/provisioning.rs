@@ -242,7 +242,7 @@ impl Owner {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         let manifest = format!(
-            "version = 1\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = '{name}'\n\
+            "version = 1\npack_version = '1'\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = '{name}'\n\
              contribution_kind = '{kind}'\ncontribution_len = {}\ncontribution_digest = '{}'\n\
              public_key = '{public_key}'\n[publisher]\nname = 'tools-fixture'\nkey_id = '{}'\n\
              [target]\narch = 'aarch64'\nabi = '{}'\n{extra}",
