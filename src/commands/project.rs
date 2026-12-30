@@ -10,8 +10,8 @@ use serde_json::json;
 use tm_client::{
     BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalBackend, LocalPolicy, LocalRun,
     MAX_KEY_BYTES, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
-    ProgramSelection, SealedMachine, TrustSource, add_pack, choose_word, claimed_applications,
-    pack_names, read_bounded,
+    ProgramSelection, SealedMachine, TrustSource, add_pack, add_published_pack, choose_word,
+    claimed_applications, pack_names, read_bounded,
 };
 
 use super::reply::read_input;
@@ -32,6 +32,20 @@ pub(super) struct Packs {
 }
 
 impl Packs {
+    /// Download and install each published pack named and not yet installed.
+    fn fetch(&self, config: &Path, output: Output) -> Result<(), Error> {
+        pack_names(config, &self.packs)?;
+        for pack in self.packs.iter().filter(|p| !p.ends_with(".tinypack")) {
+            add_published_pack(pack, config, &mut |url, size| {
+                if matches!(output, Output::Text) {
+                    let megabytes = size / 1_000_000;
+                    eprintln!("Downloading pack {pack} ({megabytes} MB) from {url}");
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     /// Install the pack files and return every pack's name, in order.
     fn add(&self, config: &Path, output: Output) -> Result<Vec<String>, Error> {
         let mut names = pack_names(config, &self.packs)?;
@@ -97,6 +111,7 @@ pub(super) fn run(
     );
     let input = input.map(read_input).transpose()?;
     let config = owner_config(config)?;
+    packs.fetch(&config, output)?;
     let names = packs.add(&config, output)?;
     let key = app_signing_key()?;
     let built = Client::local().build_with(
@@ -128,6 +143,8 @@ pub(super) fn run_words(
     output: Output,
 ) -> Result<(), Error> {
     let config = owner_config(config)?;
+    // What a published pack offers can only be read once it is here.
+    packs.fetch(&config, output)?;
     refuse_early(words, env, &config, packs)?;
     let shown = Path::new(&words[0]).display();
     announce(&format!("Sealing {shown}"), output);

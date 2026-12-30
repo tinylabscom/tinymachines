@@ -342,6 +342,9 @@ Scenario: what a script run cannot take is refused before anything is installed
   And I run "machine run --config owner/owner-build.toml --key owner/pack-signer/state/keys/app.public --pack tools.tinypack --pack again.tinypack -- script"
   Then it is refused
   And the output contains "two packs named tools"
+  When I run "machine run --config owner/owner-build.toml --pack nonesuch -- script"
+  Then it is refused
+  And the output contains "none is published for this host"
   When I run "machine run --config owner/owner-build.toml --key owner/pack-signer/state/keys/app.public --pack tools.tinypack -- script more"
   Then it is refused
   And the output contains "takes no arguments"

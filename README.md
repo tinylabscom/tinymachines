@@ -252,7 +252,22 @@ can read them, so never pass a credential. A publisher declares applications wit
 tables. No published pack declares one yet.
 
 It adds the pack, seals the script with it, signs the machine with this
-machine's key and runs it. A publisher not yet trusted here is shown with its
+machine's key and runs it.
+
+An official pack can be named instead of given as a file:
+
+```sh
+tinymachine machine run --pack python -- main.py
+```
+
+The first time, the pack for this host is downloaded from the
+[packs repository](https://github.com/tinylabscom/tinymachines-packs/releases),
+about 67 MB, checked against the SHA-384 built into `tinymachine`, and
+installed. After that no network is used. A newer pack comes with a newer
+`tinymachine`; an installed one stays until you remove its entry. `python` is
+the only pack published so far.
+
+A publisher not yet trusted here is shown with its
 key's full SHA-384, and trusted only if you answer `y`; compare it with the ID
 the publisher gives. Without a terminal, such as in CI, pass `--key` with the
 publisher's public key file instead. The official packs, from `tinylabscom`,

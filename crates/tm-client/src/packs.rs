@@ -37,18 +37,52 @@ pub struct PackPublisher {
 const OFFICIAL: &str = "tinylabscom";
 /// SHA-384 of its public key, so a new key needs a new release.
 const OFFICIAL_KEY: &str = "0daed2c999c1bd612b2a8560cbd80ad298ee08e548224a289034193fea2d0e257154375e915f5d53c87486e09f9a504a";
+/// A published pack that can be named without having its file.
+struct Published {
+    name: &'static str,
+    arch: &'static str,
+    url: &'static str,
+    size: u64,
+    /// SHA-384 of the file, so other bytes need a new release of this program.
+    pin: &'static str,
+}
+
+/// Every pack `--pack NAME` can fetch. Updating one is an edit here.
+const PUBLISHED: [Published; 2] = [
+    Published {
+        name: "python",
+        arch: "aarch64",
+        url: "https://github.com/tinylabscom/tinymachines-packs/releases/download/python/3.14.11-r1/python-aarch64.tinypack",
+        size: 67_114_008,
+        pin: "b54c6f47733e0aa278e68c50ffe484431a5337988f6459f74419efc09208a11b26b78c8a57f0d785d4de8283f7bce48e",
+    },
+    Published {
+        name: "python",
+        arch: "x86_64",
+        url: "https://github.com/tinylabscom/tinymachines-packs/releases/download/python/3.14.11-r1/python-x86_64.tinypack",
+        size: 67_114_007,
+        pin: "03802add02c5bffc4023b4dc4685c19956dbf70d7613b621262235bc14d338d4402f164705b7a6d0a37ee843ec85508d",
+    },
+];
+
+fn published(name: &str) -> Option<&'static Published> {
+    PUBLISHED
+        .iter()
+        .find(|pack| pack.name == name && pack.arch == std::env::consts::ARCH)
+}
+
 /// The project's own name, which no pack may introduce.
 const RESERVED: &str = "tinymachines";
 
 /// The names `packs` will be selected by. A `.tinypack` value is a file to add,
-/// for a machine this host runs; any other is a name already installed.
+/// for a machine this host runs; any other is a name, installed or published.
 ///
 /// Nothing is verified or trusted: this refuses what would otherwise fail only
 /// after some publisher had been.
 ///
 /// # Errors
-/// Refuses too many packs, two alike, a name not installed and a file that is
-/// no pack for this host.
+/// Refuses too many packs, two alike, a name neither installed nor published
+/// and a file that is no pack for this host.
 pub fn pack_names(owner_config: &Path, packs: &[String]) -> io::Result<Vec<String>> {
     if packs.len() > MAX_PACKS {
         return Err(invalid(format!(
@@ -73,11 +107,13 @@ pub fn pack_names(owner_config: &Path, packs: &[String]) -> io::Result<Vec<Strin
         } else if tm_build::pack_pin(&text, pack)
             .map_err(io::Error::other)?
             .is_some()
+            || published(pack).is_some()
         {
             pack.clone()
         } else {
             return Err(invalid(format!(
-                "{} names no pack named {pack}; a pack file ends in .tinypack",
+                "{} names no pack named {pack}, and none is published for this host; \
+                 a pack file ends in .tinypack",
                 owner_config.display()
             )));
         };
@@ -115,6 +151,62 @@ pub fn claimed_applications(
         }
     }
     Ok(offered)
+}
+
+/// Unless `name` is already installed, download the published pack of that name
+/// and add it. `announce` hears the URL and size before anything is fetched.
+///
+/// # Errors
+/// Refuses a name not published for this host, a failed download and any file
+/// but the pinned one; then as [`add_pack`]. Nothing is then installed.
+pub fn add_published_pack(
+    name: &str,
+    owner_config: &Path,
+    announce: &mut dyn FnMut(&str, u64),
+) -> io::Result<()> {
+    let text = fs::read_to_string(owner_config)
+        .map_err(|error| invalid(format!("{}: {error}", owner_config.display())))?;
+    if tm_build::pack_pin(&text, name)
+        .map_err(io::Error::other)?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let pack =
+        published(name).ok_or_else(|| invalid(format!("no pack named {name} is published")))?;
+    announce(pack.url, pack.size);
+    let pin = pack.pin.parse().map_err(io::Error::other)?;
+    with_download(
+        owner_config,
+        name,
+        pin,
+        |file| tm_runtime::fetch::download(pack.url, pack.size, file),
+        |file| add_pack(file, owner_config, &[], &mut |_| Ok(false)).map(drop),
+    )
+    .map_err(|error| invalid(format!("pack {name} from {}: {error}", pack.url)))
+}
+
+/// Hand `use_it` what `fetch` wrote, only if it has the digest `pin`. The file
+/// is removed afterwards either way.
+fn with_download(
+    owner_config: &Path,
+    name: &str,
+    pin: PackageDigest,
+    fetch: impl FnOnce(&mut File) -> io::Result<()>,
+    use_it: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let owner_config = absolute(owner_config)?;
+    private_dir(&owner_config.with_file_name("packs"))?;
+    let file = owner_config.with_file_name(format!("packs/{name}-{}.download", std::process::id()));
+    publish_with(&file, fetch)?;
+    let used = fs::read(&file).and_then(|bytes| {
+        if PackageDigest::of(&bytes) != pin {
+            return Err(invalid("the file is not the one this release pins"));
+        }
+        use_it(&file)
+    });
+    fs::remove_file(&file)?;
+    used
 }
 
 /// Make `pack` selectable and return its name, installing it unless it already
@@ -540,6 +632,35 @@ mod tests {
             assert_eq!(asked, 0, "{name}");
         }
         assert_eq!(scratch.text(), before);
+    }
+
+    #[test]
+    fn only_the_pinned_download_is_used_and_none_is_kept() {
+        let scratch = Scratch::new("download");
+        let mut used = 0;
+        let mut fetch = |sent: &[u8]| {
+            with_download(
+                &scratch.config(),
+                "python",
+                PackageDigest::of(b"pinned"),
+                |file| file.write_all(sent),
+                |_| {
+                    used += 1;
+                    Ok(())
+                },
+            )
+        };
+        assert!(fetch(b"other").is_err());
+        fetch(b"pinned").unwrap();
+        assert_eq!(used, 1);
+        assert_eq!(fs::read_dir(scratch.0.join("packs")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn every_published_pin_parses() {
+        for pack in PUBLISHED {
+            assert!(pack.pin.parse::<PackageDigest>().is_ok(), "{}", pack.url);
+        }
     }
 
     #[test]
