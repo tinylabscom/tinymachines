@@ -649,7 +649,7 @@ fn metadata(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use tar::EntryType as Kind;
 
     use super::Tree;
@@ -658,10 +658,10 @@ mod tests {
     use crate::ext4::{BuildOptions, Node, Owner, emit_image};
 
     /// A layer under construction. Names go into the header unchecked.
-    struct Layer(tar::Builder<Vec<u8>>);
+    pub(crate) struct Layer(tar::Builder<Vec<u8>>);
 
     impl Layer {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self(tar::Builder::new(Vec::new()))
         }
 
@@ -688,7 +688,7 @@ mod tests {
             self
         }
 
-        fn file(self, path: &str, body: &str) -> Self {
+        pub(crate) fn file(self, path: &str, body: &str) -> Self {
             self.add(Kind::Regular, path, "", body.as_bytes(), |_| {})
         }
 
@@ -696,7 +696,7 @@ mod tests {
             self.add(Kind::Directory, path, "", b"", |h| h.set_mode(0o755))
         }
 
-        fn symlink(self, path: &str, target: &str) -> Self {
+        pub(crate) fn symlink(self, path: &str, target: &str) -> Self {
             self.add(Kind::Symlink, path, target, b"", |_| {})
         }
 
@@ -705,14 +705,14 @@ mod tests {
         }
 
         /// PAX records for the entry added next.
-        fn pax(mut self, records: &[(&str, &[u8])]) -> Self {
+        pub(crate) fn pax(mut self, records: &[(&str, &[u8])]) -> Self {
             self.0
                 .append_pax_extensions(records.iter().copied())
                 .expect("pax records");
             self
         }
 
-        fn bytes(self) -> Vec<u8> {
+        pub(crate) fn bytes(self) -> Vec<u8> {
             self.0.into_inner().expect("tar")
         }
     }

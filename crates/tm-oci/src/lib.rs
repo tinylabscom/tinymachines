@@ -3,6 +3,7 @@
 pub mod ext4;
 mod flatten;
 mod manifest;
+mod record;
 mod reference;
 
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ pub use manifest::{
     ContentDescriptor, ImageIndexManifest, ImageManifest, ManifestDescriptor, OciManifest,
     PlatformDescriptor,
 };
+pub use record::launch_record;
 pub use reference::ImageReference;
 
 /// Why an image could not be named, fetched or converted.
@@ -75,6 +77,8 @@ pub enum Error {
         /// Why reading failed; `None` when the file is longer than planned.
         error: Option<std::io::Error>,
     },
+    /// The image configuration cannot be run.
+    BadConfig(&'static str),
     /// A layer is not a readable tar.
     BadLayer(std::io::Error),
     /// A layer entry is of a kind, or has a field, that is not accepted.
@@ -141,6 +145,7 @@ impl std::fmt::Display for Error {
             Error::BadSymlinkTarget { len } => {
                 write!(f, "bad symlink target of {len} bytes")
             }
+            Error::BadConfig(why) => write!(f, "bad image configuration: {why}"),
             Error::BadLayer(error) => write!(f, "bad image layer: {error}"),
             Error::BadEntry { path, why } => write!(f, "bad layer entry {path:?}: {why}"),
             Error::PathTooLong { len } => write!(f, "a path of {len} bytes is too long"),
