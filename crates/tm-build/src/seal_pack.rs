@@ -46,6 +46,8 @@ pub struct PackSeal<'a> {
     pub mailbox: Option<MailboxContract>,
     /// Programs offered by name; software disks only.
     pub applications: &'a [Application],
+    /// The publisher's version of this pack.
+    pub version: &'a str,
 }
 
 enum Body {
@@ -103,6 +105,7 @@ pub fn seal_pack(seal: &PackSeal<'_>, key: &[u8]) -> Result<SealedPack, BuildEvi
         resources: seal.resources,
         mailbox: seal.mailbox,
         applications: seal.applications,
+        version: seal.version,
     }
     .sign(key)
     .map_err(BuildEvidenceError::ArtifactTrust)?;

@@ -75,7 +75,7 @@ A pack adds software to a machine without changing its entrypoint. Give
 
 ```sh
 tinymachine key generate tools
-tinymachine package seal-pack --name tools --publisher tools-publisher \
+tinymachine package seal-pack --name tools --pack-version 1 --publisher tools-publisher \
   --rootfs tools.cpio --key tools.key tools.tinypack
 ```
 

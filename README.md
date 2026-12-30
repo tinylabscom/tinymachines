@@ -281,6 +281,9 @@ can read them, so never pass a credential. A publisher declares applications wit
 `package seal-pack --applications FILE`, a TOML list of `[[application]]`
 tables. The published `python` pack declares `python`.
 
+Every pack is sealed with `--pack-version VERSION`. Another version of an
+installed pack is refused until its `[pack_sources]` entry is removed.
+
 It adds the pack, seals the script with it, signs the machine with this
 machine's key and runs it.
 

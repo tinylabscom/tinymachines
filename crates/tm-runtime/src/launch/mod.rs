@@ -343,6 +343,7 @@ fn acceptance_or(error: &tm_package::Error, otherwise: Refusal) -> Refusal {
         tm_package::Error::TrustRolledBack => Refusal::TrustRolledBack,
         tm_package::Error::TrustKeyChanged => Refusal::TrustKeyChanged,
         tm_package::Error::ClockBehind => Refusal::ClockBehind,
+        tm_package::Error::OlderPack => Refusal::OlderPack,
         _ => otherwise,
     }
 }

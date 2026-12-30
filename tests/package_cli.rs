@@ -551,7 +551,7 @@ fn inspect_reports_pack_contracts_only_when_pack_publishers_are_trusted()
     let public: Vec<u8> = pack_key.public_key().as_ref().to_vec();
     let public_key: String = public.iter().map(|byte| format!("{byte:02x}")).collect();
     let manifest = format!(
-        "version = 1\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = 'tools'\n\
+        "version = 1\npack_version = '1'\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = 'tools'\n\
          contribution_len = 1\ncontribution_digest = '{}'\n\
          public_key = '{public_key}'\n[publisher]\nname = 'tools'\nkey_id = '{}'\n\
          [target]\narch = 'aarch64'\nabi = 'linux-mailbox-v1'\n\
@@ -649,6 +649,8 @@ fn seals_a_software_disk_as_a_pack() -> Result<(), Box<dyn Error>> {
         &scratch,
         &[
             "seal-pack",
+            "--pack-version",
+            "1",
             "--name",
             "tools",
             "--publisher",
@@ -687,6 +689,8 @@ fn refuses_partial_disk_blocks_without_publishing_a_pack() -> Result<(), Box<dyn
             &scratch,
             &[
                 "seal-pack",
+                "--pack-version",
+                "1",
                 "--name",
                 "tools",
                 "--publisher",

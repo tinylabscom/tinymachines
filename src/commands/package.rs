@@ -184,6 +184,9 @@ struct SealPackArgs {
     /// Pack name; a software disk is mounted at `/software/NAME`.
     #[arg(long)]
     name: String,
+    /// The pack's version, such as `3.14.11-r2`.
+    #[arg(long, value_name = "VERSION")]
+    pack_version: String,
     /// Publisher name the operator will enroll.
     #[arg(long)]
     publisher: String,
@@ -261,6 +264,7 @@ impl SealPackArgs {
         let mut sealed = Client::local().seal_pack(
             &PackSeal {
                 applications: &applications,
+                version: &self.pack_version,
                 name: &self.name,
                 publisher: &self.publisher,
                 arch: self.arch,
@@ -279,15 +283,17 @@ impl SealPackArgs {
         let pin = local::publish_with(&self.output, |file| sealed.write(file))?;
         format.summary(
             format_args!(
-                "sealed pack {} in {}\narchive pin: {pin}\nmanifest: {}\npublisher key id: {}",
+                "sealed pack {} in {}\nversion: {}\narchive pin: {pin}\nmanifest: {}\npublisher key id: {}",
                 self.name,
                 self.output.display(),
+                self.pack_version,
                 sealed.manifest,
                 sealed.key_id,
             ),
             || {
                 json!({
                     "status": "sealed", "artifact": "pack", "name": self.name,
+                    "version": self.pack_version,
                     "path": self.output.display().to_string(), "archive_pin": pin.to_string(),
                     "manifest": sealed.manifest.to_string(), "key_id": sealed.key_id.to_string(),
                 })
@@ -323,13 +329,14 @@ impl InstallArgs {
         let pack = tm_client::install_pack(&self.pack, &key, self.key_id, &config)?;
         format.summary(
             format_args!(
-                "installed pack {} from {} for {}\narchive pin: {}\nselect it with: --pack {}",
-                pack.name, pack.publisher, pack.arch, pack.archive_pin, pack.name,
+                "installed pack {} {} from {} for {}\narchive pin: {}\nselect it with: --pack {}",
+                pack.name, pack.version, pack.publisher, pack.arch, pack.archive_pin, pack.name,
             ),
             || {
                 json!({
                     "status": "installed", "artifact": "pack", "name": pack.name,
                     "publisher": pack.publisher, "arch": pack.arch,
+                    "version": pack.version,
                     "archive_pin": pack.archive_pin.to_string(),
                     "config": config.display().to_string(),
                 })

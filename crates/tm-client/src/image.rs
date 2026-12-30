@@ -18,6 +18,8 @@ use crate::{
 const PUBLISHER: &str = "local-image";
 /// The guest finds an image's disk by this name.
 const NAME: &str = "root";
+/// Every pack states a version. An image is told apart by its disk's digest.
+const VERSION: &str = "1";
 
 const _: () = assert!(tm_oci::MAX_DISK == tm_package::pack::MAX_SOFTWARE_DISK_BYTES);
 
@@ -105,6 +107,7 @@ impl Client {
             &PackSeal {
                 name: NAME,
                 publisher: PUBLISHER,
+                version: VERSION,
                 arch: host,
                 contents: PackContents::SoftwareDisk(disk),
                 resources: Default::default(),
@@ -411,6 +414,7 @@ mod tests {
             &PackSeal {
                 name: NAME,
                 publisher: PUBLISHER,
+                version: VERSION,
                 arch: host().unwrap(),
                 contents: PackContents::SoftwareDisk(&other.disk),
                 resources: Default::default(),

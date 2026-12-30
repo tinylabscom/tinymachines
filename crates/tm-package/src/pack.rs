@@ -114,6 +114,11 @@ pub fn manifest_length(header: &[u8; HEADER_BYTES]) -> Result<usize, Error> {
     }
 }
 
+/// An identifier that may also hold dots, as upstream versions do.
+fn version(value: &str) -> bool {
+    !value.starts_with('.') && identifier(&value.replace('.', "_"))
+}
+
 /// A program a software-disk pack offers by name.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -240,6 +245,8 @@ struct Manifest {
     name: String,
     // Optional only so that an older pack gets a refusal that says what to do.
     public_key: Option<String>,
+    // Optional for the same reason. `version` above is this manifest's format.
+    pack_version: Option<String>,
     target: GuestTarget,
     #[serde(default)]
     contribution_kind: ContributionKind,
@@ -261,8 +268,9 @@ impl Manifest {
         })
     }
 
-    /// Names are printed from unverified claims, so this also guards those.
-    fn check_applications(&self) -> Result<(), Error> {
+    /// The version and names are printed from unverified claims, so this also
+    /// guards those.
+    fn check_printed(&self) -> Result<(), Error> {
         let unique = |index: usize, name: &str| {
             !self.applications[..index]
                 .iter()
@@ -274,7 +282,8 @@ impl Manifest {
             .enumerate()
             .all(|(index, app)| app.usable() && unique(index, &app.name));
         let on_a_disk = self.contribution_kind == ContributionKind::SoftwareDisk;
-        if usable && (on_a_disk || self.applications.is_empty()) {
+        let versioned = self.pack_version.as_deref().is_some_and(version);
+        if versioned && usable && (on_a_disk || self.applications.is_empty()) {
             Ok(())
         } else {
             Err(Error::Manifest)
@@ -283,7 +292,7 @@ impl Manifest {
 
     /// Declarations every pack must satisfy, whoever signed it.
     fn check(&self) -> Result<(), Error> {
-        self.check_applications()?;
+        self.check_printed()?;
         if self.mailbox.is_some()
             && !crate::GuestArch::ALL
                 .iter()
@@ -340,6 +349,8 @@ pub struct PackDeclaration<'a> {
     pub mailbox: Option<MailboxContract>,
     /// Programs offered by name; software disks only.
     pub applications: &'a [Application],
+    /// The publisher's version of this pack.
+    pub version: &'a str,
 }
 
 /// Signed evidence, framed so that only the contribution has to follow it.
@@ -401,6 +412,7 @@ impl PackDeclaration<'_> {
             resources: self.resources,
             mailbox: self.mailbox,
             applications: self.applications.to_vec(),
+            pack_version: Some(self.version.into()),
         };
         manifest.check()?;
         let manifest = toml::to_string(&manifest).map_err(|_| Error::Manifest)?;
@@ -497,6 +509,8 @@ impl PackResources {
 pub struct PackClaims {
     /// Pack name.
     pub name: String,
+    /// The version it says it is.
+    pub version: String,
     /// Who it says signed it.
     pub publisher: PublisherIdentity,
     /// The key it says signed it, which has the publisher's key ID.
@@ -637,10 +651,12 @@ impl PackEvidence<'_> {
         if !identifier(&manifest.publisher.name) {
             return Err(Error::Manifest);
         }
-        manifest.check_applications()?;
+        manifest.check_printed()?;
         Ok(PackClaims {
             software_disk: manifest.software_disk(),
             name: manifest.name,
+            // `parse` refused a manifest without one.
+            version: manifest.pack_version.unwrap_or_default(),
             public_key,
             publisher: manifest.publisher,
             target: manifest.target,
@@ -664,10 +680,10 @@ impl PackEvidence<'_> {
         {
             return Err(Error::Manifest);
         }
-        let public_key = manifest
-            .public_key
-            .as_deref()
-            .ok_or(Error::PackWithoutKey)?;
+        let public_key = manifest.public_key.as_deref().ok_or(Error::OlderPack)?;
+        if manifest.pack_version.is_none() {
+            return Err(Error::OlderPack);
+        }
         let public_key = crate::decode_hex::<{ tm_keys::PUBLIC_KEY_LEN }>(public_key)
             .filter(|key| PackageDigest::of(key) == manifest.publisher.key_id)
             .ok_or(Error::Manifest)?;
