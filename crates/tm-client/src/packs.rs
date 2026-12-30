@@ -52,16 +52,16 @@ const PUBLISHED: [Published<'static>; 2] = [
     Published {
         name: "python",
         arch: "aarch64",
-        url: "https://github.com/tinylabscom/tinymachines-packs/releases/download/python/3.14.11-r1/python-aarch64.tinypack",
-        size: 67_114_008,
-        pin: "b54c6f47733e0aa278e68c50ffe484431a5337988f6459f74419efc09208a11b26b78c8a57f0d785d4de8283f7bce48e",
+        url: "https://github.com/tinylabscom/tinymachines-packs/releases/download/python/3.14.11-r2/python-aarch64.tinypack",
+        size: 67_119_290,
+        pin: "2e3ec391af0bd21661dd64c4ec18294d99ec07615dec38efe43774bd884403812657f4b951bca15fcb2a7f9e16179117",
     },
     Published {
         name: "python",
         arch: "x86_64",
-        url: "https://github.com/tinylabscom/tinymachines-packs/releases/download/python/3.14.11-r1/python-x86_64.tinypack",
-        size: 67_114_007,
-        pin: "03802add02c5bffc4023b4dc4685c19956dbf70d7613b621262235bc14d338d4402f164705b7a6d0a37ee843ec85508d",
+        url: "https://github.com/tinylabscom/tinymachines-packs/releases/download/python/3.14.11-r2/python-x86_64.tinypack",
+        size: 67_119_289,
+        pin: "8ac37a862e02f936d404d5ffe660cbb71a4eb0db4300c4ba3df8d93f259fe0eee2e62249843ddcd162f23e2c08b367f6",
     },
 ];
 
