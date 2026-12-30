@@ -3090,33 +3090,23 @@ witnessed, and with a concrete workflow that needs PII handling.
   in the rewrite; don't substitute a historical test, a fixture, or a
   benchmark that excludes mandatory admission.
 
-## Moving the repository to `tinylabscom`
+## The repository
 
-The repository moved on 2026-12-29 and was made public the same day.
+`tinylabscom/tinymachines` is public and started from one commit on 2026-12-29
+(owner). The earlier history and pull requests are in the private
+`tinylabscom/tinymachines-archive`; commit hashes and pull request numbers cited
+in `specs/` refer to it.
 
-- [x] **Account:** the repository is `tinylabscom/tinymachines` (2026-12-29).
-- [x] **Public:** this repository itself is public. The plan to publish a
-  cleaned copy instead is dropped; `tinymachines-next` and `tinymachines-clean`
-  are obsolete and can be deleted.
-- [x] **Sources:** `fixture-sources` holds `source-*.tar` for every GPL, LGPL and
-  MPL Alpine package, and `publish-sources.sh` adds them for new pins. The
-  demo kernel's source is in `kernel-source-1e0d5d967b1b`. Source for the
-  older kernel images in history is in `kernel-source-older`.
-- [x] **Share links:** the threads linked from pull requests are private
-  (2026-12-29).
-- [x] **License:** Apache 2.0, in `LICENSE` (owner, 2026-12-29).
-- [x] **Runners:** `intel-runner`, `m1-runner` (with the `tinymachines-hvf`
-  label), `mvm-kvm`, `rpi1` and `rpi2` are online (2026-12-29).
-- [x] **Mac check:** `TM_NATIVE_COVERAGE` is `1` (2026-12-29).
-- [x] **"Protect main" ruleset:** enforced, with all five required checks, no
-  bypass actors and zero required approvals (2026-12-29). Require at least one
-  approval if other people will merge.
-- [x] **Old owner in files:** replaced. The `fixture-sources` release moved with
-  all 121 pinned sources.
-- [x] **Auto-merge:** stays on (owner, 2026-12-29). Only people with write access
-  can use it, and it waits for the checks that "Protect main" requires.
-- [x] **Access:** the owner keeps the self-hosted runners (2026-12-29). Workflow
-  runs from every outside contributor need approval. An approved run executes
-  that contributor's code on the runner's machine, and so does pushing a branch.
-- [ ] **Merge queue:** turn it on; a public organization repository has it on
-  GitHub Free. The required checks already run in a merge queue.
+- Workflow runs from every outside contributor need approval. An approved run
+  executes that contributor's code on a self-hosted runner, and so does pushing
+  a branch.
+- "Protect main" requires six checks and no approvals. Require at least one if
+  other people will merge. Merges go through the merge queue.
+- Auto-merge is switched on for every pull request from a branch in this
+  repository, unless it is a draft or a bot's (`auto-merge.yml`, owner). It needs
+  the `AUTOMERGE_TOKEN` secret: a fine-grained token for this repository with
+  Contents and Pull requests write. The built-in token would not start the
+  queue's checks.
+- `fixture-sources` holds `source-*.tar` for every GPL, LGPL and MPL Alpine
+  package, and `publish-sources.sh` adds them for new pins. The demo kernel's
+  source is in `kernel-source-1e0d5d967b1b`.

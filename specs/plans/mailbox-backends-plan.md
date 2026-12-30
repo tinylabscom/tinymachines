@@ -4,7 +4,7 @@
 
 **Goal:** the mailbox is part of every backend, proven by the same scenarios on each, and is the only guest mode.
 
-**Architecture:** [PR #60](https://github.com/tinylabscom/tinymachines/pull/60) (`linux-mailboxes`) ports the guest, transport, broker and commands to Firecracker. This plan builds on it and does not redo it: the transport moves into `tm_vmm::RunningVm`, the command scenarios run on Linux KVM, and cold mode goes.
+**Architecture:** An earlier change (`linux-mailboxes`) ports the guest, transport, broker and commands to Firecracker. This plan builds on it and does not redo it: the transport moves into `tm_vmm::RunningVm`, the command scenarios run on Linux KVM, and cold mode goes.
 
 **Tech Stack:** the workspace language, the C guest init in `tools/boot-bundle`, Firecracker, bubblewrap. No new dependencies beyond those in #60.
 
