@@ -10,8 +10,8 @@ use serde_json::json;
 use tm_client::{
     BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalBackend, LocalPolicy, LocalRun,
     MAX_KEY_BYTES, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
-    ProgramSelection, SealedMachine, TrustSource, add_pack, choose_word, claimed_applications,
-    pack_names, read_bounded,
+    ProgramSelection, SealedMachine, TrustSource, add_pack, add_published_pack, choose_word,
+    claimed_applications, pack_names, read_bounded,
 };
 
 use super::reply::read_input;
@@ -32,6 +32,17 @@ pub(super) struct Packs {
 }
 
 impl Packs {
+    /// Download and install each published pack named and not yet installed.
+    fn fetch(&self, config: &Path, output: Output) -> Result<(), Error> {
+        pack_names(config, &self.packs)?;
+        for pack in self.packs.iter().filter(|p| !p.ends_with(".tinypack")) {
+            add_published_pack(pack, config, &mut |url, size| {
+                downloading(pack, url, size, output);
+            })?;
+        }
+        Ok(())
+    }
+
     /// Install the pack files and return every pack's name, in order.
     fn add(&self, config: &Path, output: Output) -> Result<Vec<String>, Error> {
         let mut names = pack_names(config, &self.packs)?;
@@ -49,6 +60,14 @@ impl Packs {
             }
         }
         Ok(names)
+    }
+}
+
+/// Tell a person that a pack is about to be fetched.
+fn downloading(pack: &str, url: &str, size: u64, output: Output) {
+    if matches!(output, Output::Text) {
+        let megabytes = size / 1_000_000;
+        eprintln!("Downloading pack {pack} ({megabytes} MB) from {url}");
     }
 }
 
@@ -100,6 +119,7 @@ pub(super) fn run(
     );
     let input = input.map(read_input).transpose()?;
     let config = owner_config(config)?;
+    packs.fetch(&config, output)?;
     let names = packs.add(&config, output)?;
     let key = app_signing_key()?;
     let built = Client::local().build_with(
@@ -131,6 +151,8 @@ pub(super) fn run_words(
     output: Output,
 ) -> Result<(), Error> {
     let config = owner_config(config)?;
+    // What a published pack offers can only be read once it is here.
+    packs.fetch(&config, output)?;
     refuse_early(words, env, &config, packs)?;
     let shown = Path::new(&words[0]).display();
     announce(&format!("Sealing {shown}"), output);
@@ -277,6 +299,13 @@ fn owner_backend(config: &[u8], root: &Path) -> Result<LocalBackend, Error> {
 mod tests {
     use super::*;
     use tm_client::FirecrackerSandbox;
+
+    #[test]
+    fn a_download_is_announced_in_either_output() {
+        for output in [Output::Text, Output::Json] {
+            downloading("python", "https://a/p", 67_119_290, output);
+        }
+    }
 
     #[test]
     fn the_owner_config_pins_the_vmm_for_what_it_builds() {

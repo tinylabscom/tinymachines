@@ -8,6 +8,7 @@ pub mod boot;
 pub mod claude;
 pub mod config;
 pub mod disk;
+pub mod fetch;
 pub mod input;
 pub mod launch;
 pub mod machine;
