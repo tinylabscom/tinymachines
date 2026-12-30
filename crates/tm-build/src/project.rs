@@ -1060,6 +1060,26 @@ fn select(
         {
             return Err(BuildEvidenceError::SignerOverlap);
         }
+        // Whoever signs a pulled disk must not also be able to sign what runs it.
+        if image_root.is_some() {
+            for input in &prepared.inputs {
+                let signer = input
+                    .evidence()
+                    .claims()
+                    .map_err(BuildEvidenceError::ArtifactTrust)?
+                    .publisher
+                    .key_id;
+                if [
+                    output_signer,
+                    prepared.base.signer(),
+                    workload_base.signer(),
+                ]
+                .contains(&signer)
+                {
+                    return Err(BuildEvidenceError::SignerOverlap);
+                }
+            }
+        }
         Some(prepared)
     } else {
         None

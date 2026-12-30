@@ -425,7 +425,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn host() -> GuestArch {
+    fn host() -> GuestArch {
         if cfg!(target_arch = "aarch64") {
             GuestArch::Aarch64
         } else {

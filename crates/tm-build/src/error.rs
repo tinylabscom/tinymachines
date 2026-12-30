@@ -95,7 +95,7 @@ impl fmt::Display for BuildEvidenceError {
             Self::Clock => "trusted build clock unavailable",
             Self::ArtifactTrust(error) => return error.fmt(f),
             Self::Rootfs(error) => return error.fmt(f),
-            Self::SignerOverlap => "builder, workload base and application must have distinct signers",
+            Self::SignerOverlap => "builder, workload base, pulled image and application must have distinct signers",
             Self::NotManaged => "source is an import, not a managed build",
             Self::Unavailable => "selected builder is unavailable for this guest target",
             Self::Request => "builder request does not match pinned inputs",

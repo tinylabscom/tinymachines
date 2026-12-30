@@ -9,7 +9,7 @@ mod snapshot;
 #[cfg(unix)]
 pub use snapshot::VerifiedFile;
 mod software_pack;
-pub use software_pack::{PackPayload, VerifiedPackInput, pack_claims, pack_manifest};
+pub use software_pack::{PackPayload, VerifiedPackInput, check_pack, pack_claims, pack_manifest};
 
 /// Capture a regular file into owned bytes without trusting a size sampled at open.
 ///

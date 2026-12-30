@@ -1030,6 +1030,41 @@ fn an_image_root_is_the_only_pack_and_is_verified_like_one() {
             Error::ArtifactTrust(_)
         );
     }
+    // Its key may be neither the application's nor the base's.
+    let archive = owner.path("overlap.tinypack");
+    let trusts = ["app.toml", "base.toml"].map(|name| owner.path(name));
+    for (key, publisher, trust) in [
+        ("app", "fixture", &trusts[0]),
+        ("base", "boot-fixture", &trusts[1]),
+    ] {
+        owner.write("root.ext4", &disk(2));
+        let mut bytes = Vec::new();
+        tm_build::seal_pack(
+            &tm_build::PackSeal {
+                name: "root",
+                publisher,
+                arch: GuestArch::Aarch64,
+                contents: tm_build::PackContents::SoftwareDisk(&owner.path("root.ext4")),
+                resources: Default::default(),
+                mailbox: None,
+            },
+            &owner.read(&format!("{key}.der")),
+        )
+        .expect("signed")
+        .write(&mut bytes)
+        .expect("written");
+        owner.write("overlap.tinypack", &bytes);
+        let overlap = tm_build::ImageRoot {
+            archive: &archive,
+            pin: PackageDigest::of(&bytes),
+            trust,
+            publisher,
+        };
+        assert_refused!(
+            seal("record", overlap, &[]).unwrap_err(),
+            Error::SignerOverlap
+        );
+    }
     let archive = owner.path("tools.tinypack");
     let pin = owner.pin("tools.tinypack");
     assert_refused!(

@@ -42,7 +42,7 @@ pub(crate) fn chosen_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn root_in(chosen: Option<&Path>, tree: LocalTree) -> io::Result<PathBuf> {
+pub(crate) fn root_in(chosen: Option<&Path>, tree: LocalTree) -> io::Result<PathBuf> {
     fn absolute_env(variable: &str) -> Option<PathBuf> {
         std::env::var_os(variable)
             .map(PathBuf::from)

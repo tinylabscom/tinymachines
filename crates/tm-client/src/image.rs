@@ -6,12 +6,12 @@ use std::path::Path;
 
 use tm_oci::Image;
 use tm_runtime::disk::Tree;
-use tm_runtime::input::pack_claims;
+use tm_runtime::input::{check_pack, pack_claims};
 
-use crate::local::{chosen_home, enroll_own, invalid, own_key, publish_with};
+use crate::local::{LocalTree, chosen_home, enroll_own, invalid, own_key, publish_with, root_in};
 use crate::{
     BuildEvidenceError, Client, GuestArch, GuestTarget, ImageRoot, PackContents, PackSeal,
-    PackageDigest, ProgramSelection, SealedMachine,
+    PackageDigest, ProgramSelection, SealedMachine, TrustSource,
 };
 
 /// The publisher name of the images this user pulled.
@@ -39,6 +39,7 @@ impl Client {
     ) -> Result<SealedMachine, BuildEvidenceError> {
         let home = self.home.clone().or_else(chosen_home);
         let home = home.as_deref();
+        key_not_lost(home).map_err(BuildEvidenceError::Image)?;
         let (keys, key, signer) = own_key(home, "image").map_err(BuildEvidenceError::Image)?;
         let trust = keys.join("image.trust");
         enroll_own(home, &trust, PUBLISHER, &signer).map_err(BuildEvidenceError::Image)?;
@@ -61,13 +62,7 @@ impl Client {
                 ..ProgramSelection::default()
             },
         )
-        .map_err(|error| match error {
-            // The pack's bytes are not the ones its signature names.
-            BuildEvidenceError::Io(error) if error.kind() == io::ErrorKind::InvalidData => {
-                changed(&archive)
-            }
-            error => error,
-        })?;
+        .map_err(|error| blame(error, &archive, &trust))?;
         self.sealed(sealed)
     }
 
@@ -81,10 +76,7 @@ impl Client {
         key: &[u8],
         key_id: PackageDigest,
     ) -> Result<PackageDigest, BuildEvidenceError> {
-        let host = GuestArch::ALL
-            .into_iter()
-            .find(|arch| arch.as_str() == std::env::consts::ARCH)
-            .ok_or(BuildEvidenceError::Unavailable)?;
+        let host = host()?;
         let file = File::open(disk).map_err(BuildEvidenceError::Image)?;
         // Another run of this image waits here, then finds the pack.
         file.lock().map_err(BuildEvidenceError::Image)?;
@@ -107,6 +99,8 @@ impl Client {
             }
             return Ok(pin);
         }
+        // This trusts the private cache as the pull left it, disk and record: nothing
+        // here checks them against the image's digest.
         let mut sealed = self.seal_pack(
             &PackSeal {
                 name: NAME,
@@ -126,6 +120,66 @@ impl Client {
     }
 }
 
+/// The guest of this host.
+fn host() -> Result<GuestArch, BuildEvidenceError> {
+    GuestArch::ALL
+        .into_iter()
+        .find(|arch| arch.as_str() == std::env::consts::ARCH)
+        .ok_or(BuildEvidenceError::Unavailable)
+}
+
+/// `error`, unless its cause is the pack at `archive`: then what to delete.
+fn blame(error: BuildEvidenceError, archive: &Path, trust: &Path) -> BuildEvidenceError {
+    use tm_package::Error::{Publisher, TrustEvidence};
+    if !matches!(
+        error,
+        BuildEvidenceError::Io(_)
+            | BuildEvidenceError::ArtifactTrust(_)
+            | BuildEvidenceError::Digest
+    ) {
+        return error;
+    }
+    let trust = TrustSource {
+        snapshot: trust,
+        publisher: PUBLISHER,
+        minimum_generation: 1,
+    };
+    let Ok(host) = host() else { return error };
+    match check_pack(archive, &trust, &GuestTarget::fixture(host)) {
+        Err(why)
+            if matches!(
+                why.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) && !matches!(
+                why.get_ref().and_then(|why| why.downcast_ref()),
+                // The trust file's fault: a new pack would fail the same way.
+                Some(Publisher | TrustEvidence)
+            ) =>
+        {
+            changed(archive)
+        }
+        _ => error,
+    }
+}
+
+/// Refuses to make a new image key while the old one's trust file is there: it
+/// would not verify what the new one signs.
+fn key_not_lost(home: Option<&Path>) -> io::Result<()> {
+    let keys = root_in(home, LocalTree::State)?.join("keys");
+    let [key, public, trust] =
+        ["image.pkcs8", "image.public", "image.trust"].map(|name| keys.join(name));
+    // The trust file is written last, so look for it first.
+    if trust.symlink_metadata().is_ok() && key.symlink_metadata().is_err() {
+        return Err(invalid(format!(
+            "{} is missing; restore it, or remove {} and {} to start with a new key",
+            key.display(),
+            trust.display(),
+            public.display()
+        )));
+    }
+    Ok(())
+}
+
 fn changed(archive: &Path) -> BuildEvidenceError {
     let entry = archive.parent().unwrap_or(archive);
     BuildEvidenceError::Image(invalid(format!(
@@ -140,7 +194,7 @@ mod tests {
 
     use crate::Signer;
     use crate::local::{enroll, private_dir};
-    use crate::packs::tests::{cpio, host};
+    use crate::packs::tests::cpio;
 
     /// A user's directory: a base `image` signed by `boot.key`, and no packs.
     struct Home(PathBuf, PackageDigest);
@@ -157,7 +211,7 @@ mod tests {
             private_dir(&dir).unwrap();
             let key = tm_keys::generate().unwrap();
             let boot = tm_runtime::boot::seal_fixture_with_software_mount(
-                host(),
+                host().unwrap(),
                 b"kernel",
                 &cpio(&[("init", 0o100_755, b"init")]),
                 PackageDigest::of(b"provenance"),
@@ -237,7 +291,7 @@ mod tests {
         let image = home.image(1);
         let mut sealed = home.seal(&image).unwrap();
         assert_eq!(sealed.input_base, home.1);
-        assert_eq!(sealed.arch, host());
+        assert_eq!(sealed.arch, host().unwrap());
         assert_eq!(sealed.launch_memory_mib(), 512);
         assert_eq!(sealed.pack_trust.len(), 1);
         assert_eq!(sealed.pack_trust[0].publisher, "local-image");
@@ -294,19 +348,55 @@ mod tests {
         // The signature, just before the 8192 bytes of disk.
         fs::write(pack(&image), &signed).unwrap();
         flip(&pack(&image), 8193);
-        let error = home.seal(&image).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                BuildEvidenceError::ArtifactTrust(tm_package::Error::Signature)
-            ),
-            "{error:?}"
-        );
+        home.refused(&image);
+        for len in [signed.len() - 1, signed.len() - 8192] {
+            fs::write(pack(&image), &signed[..len]).unwrap();
+            home.refused(&image);
+        }
         // The disk itself is not signed as it is now.
         fs::write(pack(&image), &signed).unwrap();
         flip(&image.disk, 1);
         home.refused(&image);
         assert_eq!(fs::read(pack(&image)).unwrap(), signed);
+    }
+
+    #[test]
+    fn what_is_not_the_packs_fault_is_not_blamed_on_it() {
+        let home = Home::new("blame");
+        let image = home.image(1);
+        home.seal(&image).unwrap();
+        let trust = home.0.join("state/keys/image.trust");
+        let staging = || BuildEvidenceError::Io(io::ErrorKind::InvalidData.into());
+        let blamed = blame(staging(), &pack(&image), &trust);
+        assert!(matches!(blamed, BuildEvidenceError::Io(_)), "{blamed:?}");
+        let blamed = blame(staging(), &pack(&image), &home.0.join("boot.trust"));
+        assert!(matches!(blamed, BuildEvidenceError::Io(_)), "{blamed:?}");
+        // The base's own signature, with a good pack.
+        flip(&home.0.join("image.boot"), 1);
+        let error = home.seal(&image).unwrap_err();
+        assert!(!matches!(error, BuildEvidenceError::Image(_)), "{error:?}");
+    }
+
+    #[test]
+    fn a_missing_image_key_beside_its_trust_names_the_files() {
+        let home = Home::new("missing-key");
+        let image = home.image(1);
+        home.seal(&image).unwrap();
+        let keys = home.0.join("state/keys");
+        fs::remove_file(keys.join("image.pkcs8")).unwrap();
+        for public in [true, false] {
+            if !public {
+                fs::remove_file(keys.join("image.public")).unwrap();
+            }
+            let error = home.seal(&image).unwrap_err().to_string();
+            for file in ["image.pkcs8", "image.public", "image.trust"] {
+                let path = keys.join(file);
+                assert!(error.contains(path.to_str().unwrap()), "{error}");
+            }
+            assert!(!keys.join("image.pkcs8").exists());
+        }
+        fs::remove_file(keys.join("image.trust")).unwrap();
+        home.seal(&image).unwrap();
     }
 
     #[test]
@@ -318,7 +408,7 @@ mod tests {
             &PackSeal {
                 name: NAME,
                 publisher: PUBLISHER,
-                arch: host(),
+                arch: host().unwrap(),
                 contents: PackContents::SoftwareDisk(&other.disk),
                 resources: Default::default(),
                 mailbox: None,

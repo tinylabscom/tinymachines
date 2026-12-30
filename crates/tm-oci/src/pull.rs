@@ -58,7 +58,7 @@ fn pull_from(
 ) -> Result<Image, Error> {
     make_private(cache)?;
     let refs = cache.join("refs");
-    fs::create_dir_all(&refs)?;
+    private_dir(&refs)?;
     let name = refs.join(sha256(format!("{image} {arch}")));
     let named = || match fresh {
         true => None,
@@ -78,7 +78,7 @@ fn pull_from(
     let partial = cache.join("partial");
     // A killed pull leaves its files.
     remove(&partial)?;
-    fs::create_dir(&partial)?;
+    private_dir(&partial)?;
     let result = fetch(registry, image, arch, cache, &partial, max_disk).and_then(|found| {
         let new = partial.join("ref");
         fs::write(&new, &found.digest)?;
@@ -117,7 +117,7 @@ fn fetch(
     }
 
     let spool = partial.join("spool");
-    fs::create_dir(&spool)?;
+    private_dir(&spool)?;
     let mut tree = Tree::new(&spool);
     let mut left = MAX_UNPACKED;
     let download = partial.join("layer");
@@ -136,7 +136,7 @@ fn fetch(
 
     let record = launch_record(&config, &mut tree)?;
     let done = partial.join("entry");
-    fs::create_dir(&done)?;
+    private_dir(&done)?;
     let disk = File::create_new(done.join("root.ext4"))?;
     let options = BuildOptions {
         max_len: Some(max_disk),
@@ -167,6 +167,11 @@ fn entry(cache: &Path, digest: &str) -> Option<Image> {
     validate_digest(digest).ok()?;
     let place = cache.join(digest);
     let disk = place.join("root.ext4");
+    // An earlier version left what the umask gave, and `tm-client` publishes only
+    // into a private directory. Nobody else came past the cache's own mode.
+    if fs::metadata(&place).ok()?.mode() & 0o077 != 0 {
+        fs::set_permissions(&place, PermissionsExt::from_mode(0o700)).ok()?;
+    }
     let record = fs::read(place.join("record")).ok()?;
     disk.is_file().then(|| Image {
         disk,
@@ -213,10 +218,15 @@ fn is_gzip(media_type: &str) -> Result<bool, Error> {
     }
 }
 
+/// Makes the directory `path`, if it is missing, for this user only.
+fn private_dir(path: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
 /// Makes the directory `path` for this user only. One that others may enter is
 /// refused, not changed: it may not be meant as a cache.
 fn make_private(path: &Path) -> Result<(), Error> {
-    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    private_dir(path)?;
     if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
         return Err(Error::Io(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -574,6 +584,25 @@ mod tests {
             assert!(matches!(got, Err(Error::Io(_))), "{got:?}");
         }
         assert_eq!(world.requests(), 0);
+    }
+
+    #[test]
+    fn an_entry_is_private_whatever_the_umask_was() {
+        let world = World::new("mode", simple("1").0);
+        let got = world.pull("a/b", "arm64", false).unwrap();
+        let entry = got.disk.parent().unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o777;
+        assert_eq!(mode(entry), 0o700);
+        assert_eq!(mode(&world.cache.0.join("refs")), 0o700);
+        // As an earlier pull under umask 002 left it, found by name and by digest.
+        let requests = world.requests();
+        for fresh in [false, true] {
+            std::fs::set_permissions(entry, PermissionsExt::from_mode(0o775)).unwrap();
+            assert_eq!(world.pull("a/b", "arm64", fresh).unwrap(), got);
+            assert_eq!(mode(entry), 0o700);
+        }
+        // The manifest and the configuration, and no layer.
+        assert_eq!(world.requests(), requests + 2);
     }
 
     #[test]
