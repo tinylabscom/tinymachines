@@ -721,7 +721,7 @@ mod tests {
             &PackSeal {
                 name: "tools",
                 publisher: "tools",
-                arch: GuestArch::Aarch64,
+                arch: host(),
                 contents: PackContents::SoftwareDisk(&image),
                 resources: Default::default(),
                 mailbox: None,
