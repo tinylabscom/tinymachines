@@ -4,7 +4,7 @@
 //! hashing what was written before using it.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,12 +24,31 @@ const SILENCE: Duration = Duration::from_secs(10 * 60);
 /// Refuses anything but `https`, a status other than 200, a longer file and a
 /// connection that fails. `out` may then hold part of the file.
 pub fn download(url: &str, size: u64, out: &mut dyn Write) -> io::Result<()> {
-    match get(url, size, out)? {
-        None => Ok(()),
-        Some(next) => match get(&next, size, out)? {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Server {
+        roots,
+        address: None,
+    }
+    .download(url, size, out)
+}
+
+/// Whom to believe and where to connect. Tests stand in for both.
+struct Server {
+    roots: RootCertStore,
+    /// Instead of port 443 of the URL's host.
+    address: Option<SocketAddr>,
+}
+
+impl Server {
+    fn download(&self, url: &str, size: u64, out: &mut dyn Write) -> io::Result<()> {
+        match self.get(url, size, out)? {
             None => Ok(()),
-            Some(_) => Err(bad("redirected twice")),
-        },
+            Some(next) => match self.get(&next, size, out)? {
+                None => Ok(()),
+                Some(_) => Err(bad("redirected twice")),
+            },
+        }
     }
 }
 
@@ -49,29 +68,32 @@ fn split(url: &str) -> io::Result<(&str, &str)> {
     Ok((host, path))
 }
 
-/// One request: the redirect's target, or nothing once the file is written.
-fn get(url: &str, size: u64, out: &mut dyn Write) -> io::Result<Option<String>> {
-    let (host, path) = split(url)?;
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = ClientConfig::builder_with_provider(default_provider().into())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(io::Error::other)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
-    let tls = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
-    let socket = TcpStream::connect((host, 443))?;
-    socket.set_read_timeout(Some(SILENCE))?;
-    socket.set_write_timeout(Some(SILENCE))?;
-    let mut tls = StreamOwned::new(tls, socket);
-    write!(
-        tls,
-        "GET {path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\
-         user-agent: tinymachine\r\n\r\n"
-    )?;
-    tls.flush()?;
-    read_answer(&mut BufReader::new(tls), size, out)
+impl Server {
+    /// One request: the redirect's target, or nothing once the file is written.
+    fn get(&self, url: &str, size: u64, out: &mut dyn Write) -> io::Result<Option<String>> {
+        let (host, path) = split(url)?;
+        let config = ClientConfig::builder_with_provider(default_provider().into())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(io::Error::other)?
+            .with_root_certificates(self.roots.clone())
+            .with_no_client_auth();
+        let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
+        let tls = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
+        let socket = match self.address {
+            Some(address) => TcpStream::connect(address)?,
+            None => TcpStream::connect((host, 443))?,
+        };
+        socket.set_read_timeout(Some(SILENCE))?;
+        socket.set_write_timeout(Some(SILENCE))?;
+        let mut tls = StreamOwned::new(tls, socket);
+        write!(
+            tls,
+            "GET {path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\
+             user-agent: tinymachine\r\n\r\n"
+        )?;
+        tls.flush()?;
+        read_answer(&mut BufReader::new(tls), size, out)
+    }
 }
 
 fn read_answer(
@@ -134,8 +156,66 @@ fn read_answer(
 }
 
 #[cfg(test)]
+#[allow(dead_code, clippy::duplicate_mod)] // A part of the connector's stand-in server.
+#[path = "../tests/support/tls_upstream.rs"]
+mod support;
+
+#[cfg(test)]
 mod tests {
+    use super::support::{CA, Reply, serve_each};
     use super::*;
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+
+    /// What a download of `/file` gives when a server answers with `replies`.
+    fn served(replies: &[&'static str], trusted: bool) -> (io::Result<()>, Vec<u8>, Vec<String>) {
+        let replies = replies
+            .iter()
+            .map(|&reply| -> Reply {
+                Box::new(move |tls| {
+                    tls.write_all(reply.as_bytes()).expect("reply");
+                    tls.conn.send_close_notify();
+                    tls.flush().expect("flush");
+                })
+            })
+            .collect();
+        let (address, seen) = serve_each(replies);
+        let mut roots = RootCertStore::empty();
+        if trusted {
+            roots
+                .add(CertificateDer::from_pem_slice(CA).expect("ca"))
+                .expect("root");
+        }
+        let server = Server {
+            roots,
+            address: Some(address),
+        };
+        let mut out = Vec::new();
+        let result = server.download("https://api.anthropic.com/file", 4, &mut out);
+        (result, out, seen.iter().collect())
+    }
+
+    const MOVED: &str = "HTTP/1.1 302 Found\r\nLocation: https://api.anthropic.com/there\r\n\r\n";
+    const FILE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npack";
+
+    #[test]
+    fn a_download_follows_one_redirect_and_no_more() {
+        let (result, out, asked) = served(&[MOVED, FILE], true);
+        result.unwrap();
+        assert_eq!(out, b"pack");
+        assert!(asked[0].starts_with("GET /file HTTP/1.1\r\n"), "{asked:?}");
+        assert!(asked[1].starts_with("GET /there HTTP/1.1\r\n"), "{asked:?}");
+        assert!(served(&[FILE], true).0.is_ok());
+        assert!(served(&[MOVED, MOVED], true).0.is_err());
+    }
+
+    #[test]
+    fn a_server_that_cannot_prove_its_name_is_sent_nothing() {
+        let (result, out, asked) = served(&[FILE], false);
+        assert!(result.is_err());
+        assert!(out.is_empty() && asked.is_empty());
+        assert!(download("http://api.anthropic.com/file", 4, &mut Vec::new()).is_err());
+    }
 
     fn answer(response: &str) -> (io::Result<Option<String>>, Vec<u8>) {
         let mut out = Vec::new();

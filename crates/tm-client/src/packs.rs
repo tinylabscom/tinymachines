@@ -38,17 +38,17 @@ const OFFICIAL: &str = "tinylabscom";
 /// SHA-384 of its public key, so a new key needs a new release.
 const OFFICIAL_KEY: &str = "0daed2c999c1bd612b2a8560cbd80ad298ee08e548224a289034193fea2d0e257154375e915f5d53c87486e09f9a504a";
 /// A published pack that can be named without having its file.
-struct Published {
-    name: &'static str,
-    arch: &'static str,
-    url: &'static str,
+struct Published<'a> {
+    name: &'a str,
+    arch: &'a str,
+    url: &'a str,
     size: u64,
     /// SHA-384 of the file, so other bytes need a new release of this program.
-    pin: &'static str,
+    pin: &'a str,
 }
 
 /// Every pack `--pack NAME` can fetch. Updating one is an edit here.
-const PUBLISHED: [Published; 2] = [
+const PUBLISHED: [Published<'static>; 2] = [
     Published {
         name: "python",
         arch: "aarch64",
@@ -65,9 +65,8 @@ const PUBLISHED: [Published; 2] = [
     },
 ];
 
-fn published(name: &str) -> Option<&'static Published> {
-    PUBLISHED
-        .iter()
+fn published<'a>(list: &'a [Published<'a>], name: &str) -> Option<&'a Published<'a>> {
+    list.iter()
         .find(|pack| pack.name == name && pack.arch == std::env::consts::ARCH)
 }
 
@@ -107,7 +106,7 @@ pub fn pack_names(owner_config: &Path, packs: &[String]) -> io::Result<Vec<Strin
         } else if tm_build::pack_pin(&text, pack)
             .map_err(io::Error::other)?
             .is_some()
-            || published(pack).is_some()
+            || published(&PUBLISHED, pack).is_some()
         {
             pack.clone()
         } else {
@@ -164,6 +163,27 @@ pub fn add_published_pack(
     owner_config: &Path,
     announce: &mut dyn FnMut(&str, u64),
 ) -> io::Result<()> {
+    let official = OFFICIAL_KEY.parse().map_err(io::Error::other)?;
+    add_listed(
+        name,
+        owner_config,
+        &PUBLISHED,
+        announce,
+        tm_runtime::fetch::download,
+        (chosen_home().as_deref(), official),
+    )
+}
+
+/// [`add_published_pack`] from `list`, got by `download`, trusting `official`
+/// under `home`.
+fn add_listed(
+    name: &str,
+    owner_config: &Path,
+    list: &[Published],
+    announce: &mut dyn FnMut(&str, u64),
+    download: impl FnOnce(&str, u64, &mut dyn Write) -> io::Result<()>,
+    (home, official): (Option<&Path>, PackageDigest),
+) -> io::Result<()> {
     let text = fs::read_to_string(owner_config)
         .map_err(|error| invalid(format!("{}: {error}", owner_config.display())))?;
     if tm_build::pack_pin(&text, name)
@@ -172,16 +192,16 @@ pub fn add_published_pack(
     {
         return Ok(());
     }
-    let pack =
-        published(name).ok_or_else(|| invalid(format!("no pack named {name} is published")))?;
+    let pack = published(list, name)
+        .ok_or_else(|| invalid(format!("no pack named {name} is published")))?;
     announce(pack.url, pack.size);
     let pin = pack.pin.parse().map_err(io::Error::other)?;
     with_download(
         owner_config,
         name,
         pin,
-        |file| tm_runtime::fetch::download(pack.url, pack.size, file),
-        |file| add_pack(file, owner_config, &[], &mut |_| Ok(false)).map(drop),
+        |file| download(pack.url, pack.size, file),
+        |file| add(file, owner_config, &[], &mut |_| Ok(false), home, official).map(drop),
     )
     .map_err(|error| invalid(format!("pack {name} from {}: {error}", pack.url)))
 }
@@ -654,6 +674,46 @@ mod tests {
         fetch(b"pinned").unwrap();
         assert_eq!(used, 1);
         assert_eq!(fs::read_dir(scratch.0.join("packs")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_published_name_is_fetched_once_and_a_failure_installs_nothing() {
+        let scratch = Scratch::new("published");
+        let (pack, public) = scratch.pack("python", "tinylabscom", &key(), b"one");
+        let bytes = fs::read(&pack).unwrap();
+        let pin = PackageDigest::of(&bytes).to_string();
+        let list = [Published {
+            name: "python",
+            arch: std::env::consts::ARCH,
+            url: "https://example.test/python.tinypack",
+            size: bytes.len() as u64,
+            pin: &pin,
+        }];
+        let mut announced = 0;
+        let mut add = |name: &str, sent: io::Result<&[u8]>| {
+            add_listed(
+                name,
+                &scratch.config(),
+                &list,
+                &mut |_, _| announced += 1,
+                |_, _, file| file.write_all(sent?),
+                (Some(&scratch.0), PackageDigest::of(&public)),
+            )
+        };
+        let before = scratch.text();
+        let lost = add("python", Err(io::Error::other("connection lost")));
+        let lost = lost.unwrap_err().to_string();
+        assert!(
+            lost.contains("example.test") && lost.contains("lost"),
+            "{lost}"
+        );
+        assert!(add("absent", Ok(&bytes)).is_err());
+        assert_eq!(scratch.text(), before);
+        add("python", Ok(&bytes)).unwrap();
+        add("python", Err(io::Error::other("asked again"))).unwrap();
+        assert_eq!(announced, 2);
+        // Once installed, the public call needs no network either.
+        add_published_pack("python", &scratch.config(), &mut |_, _| panic!("fetched")).unwrap();
     }
 
     #[test]
