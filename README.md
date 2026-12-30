@@ -174,7 +174,7 @@ tinymachine machine run ./checker.tinymachine --input artifact
 ```
 
 - The program can be a script if a pack's disk has its interpreter: start a Python
-  script with `#!/software/python/bin/python3` and seal it with `package seal --program`.
+  script with `#!/usr/bin/env python3` and seal it with `package seal --program`.
 - Its stdout and stderr are the command's, as they arrive, and so is its exit
   status; a signal reads as 128 plus its number. TinyMachines' own messages,
   including the receipt, go to stderr. `--json` prints one object holding both
@@ -249,7 +249,7 @@ picks between two packs. `--env NAME=VALUE` gives a value the application
 accepts. Arguments and values are stored in the machine, where anyone holding it
 can read them, so never pass a credential. A publisher declares applications with
 `package seal-pack --applications FILE`, a TOML list of `[[application]]`
-tables. No published pack declares one yet.
+tables. The published `python` pack declares `python`.
 
 It adds the pack, seals the script with it, signs the machine with this
 machine's key and runs it.
