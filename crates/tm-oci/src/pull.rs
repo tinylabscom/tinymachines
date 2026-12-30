@@ -162,14 +162,19 @@ fn fetch(
     })
 }
 
-/// The cache's entry for `digest`, if it is one and is whole.
+/// The cache's entry for `digest`, if it is one and is whole. A link, or a
+/// directory of another user than the cache's, is not one.
 fn entry(cache: &Path, digest: &str) -> Option<Image> {
     validate_digest(digest).ok()?;
     let place = cache.join(digest);
     let disk = place.join("root.ext4");
+    let found = fs::symlink_metadata(&place).ok()?;
+    if !found.is_dir() || found.uid() != fs::metadata(cache).ok()?.uid() {
+        return None;
+    }
     // An earlier version left what the umask gave, and `tm-client` publishes only
     // into a private directory. Nobody else came past the cache's own mode.
-    if fs::metadata(&place).ok()?.mode() & 0o077 != 0 {
+    if found.mode() & 0o077 != 0 {
         fs::set_permissions(&place, PermissionsExt::from_mode(0o700)).ok()?;
     }
     let record = fs::read(place.join("record")).ok()?;
@@ -603,6 +608,22 @@ mod tests {
         }
         // The manifest and the configuration, and no layer.
         assert_eq!(world.requests(), requests + 2);
+    }
+
+    #[test]
+    fn a_linked_entry_is_not_used_and_what_it_leads_to_is_left_alone() {
+        let world = World::new("link", simple("1").0);
+        let got = world.pull("a/b", "arm64", false).unwrap();
+        let entry = got.disk.parent().unwrap();
+        let outside = Spool::new("link-outside");
+        let moved = outside.0.join("entry");
+        std::fs::rename(entry, &moved).unwrap();
+        std::fs::set_permissions(&moved, PermissionsExt::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&moved, entry).unwrap();
+        assert_eq!(world.pull("a/b", "arm64", false).unwrap(), got);
+        assert!(std::fs::symlink_metadata(entry).unwrap().is_dir());
+        assert_eq!(std::fs::metadata(&moved).unwrap().mode() & 0o777, 0o755);
+        assert!(moved.join("root.ext4").exists());
     }
 
     #[test]
