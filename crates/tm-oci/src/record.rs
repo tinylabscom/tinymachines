@@ -1,6 +1,8 @@
 //! The launch record the guest reads to start an image's program, built from
 //! the image configuration. The format is in `tools/boot-bundle/guest-init.c`.
 
+use std::collections::BTreeSet;
+
 use serde::Deserialize;
 
 use crate::{Error, Tree};
@@ -38,17 +40,32 @@ pub fn launch_record(config: &[u8], tree: &Tree) -> Result<Vec<u8>, Error> {
         .config
         .unwrap_or_default();
     let mut argv = config.entrypoint.unwrap_or_default();
-    argv.extend(config.cmd.unwrap_or_default());
-    let mut env = config.env.unwrap_or_default();
-    if !env.iter().any(|variable| variable.starts_with("PATH=")) {
-        env.push(DEFAULT_PATH.to_owned());
+    // `[""]` is how an image drops its base's entrypoint.
+    if argv == [""] {
+        argv.clear();
     }
+    argv.extend(config.cmd.unwrap_or_default());
+    let mut env = last_of_each(config.env.unwrap_or_default());
     let cwd = match config.working_dir {
         Some(dir) if !dir.is_empty() => dir,
         _ => "/".to_owned(),
     };
-    if argv.is_empty() {
+    if argv.first().is_none_or(String::is_empty) {
         return Err(Error::BadConfig("no command to run"));
+    }
+    let (uid, gid, home) = user(config.user.as_deref().unwrap_or_default(), tree);
+    let (uid, gid) = uid
+        .zip(gid)
+        // The guest refuses -1, which would leave it root.
+        .filter(|&(uid, gid)| uid != u32::MAX && gid != u32::MAX)
+        .ok_or(Error::BadConfig("a user or group the image does not have"))?;
+    for (key, default) in [
+        ("PATH=", DEFAULT_PATH.to_owned()),
+        ("HOME=", format!("HOME={home}")),
+    ] {
+        if !env.iter().any(|variable| variable.starts_with(key)) {
+            env.push(default);
+        }
     }
     if argv.len() > MAX_STRINGS || env.len() > MAX_STRINGS {
         return Err(Error::BadConfig("too many arguments or variables"));
@@ -56,7 +73,6 @@ pub fn launch_record(config: &[u8], tree: &Tree) -> Result<Vec<u8>, Error> {
     if !cwd.starts_with('/') {
         return Err(Error::BadConfig("a working directory that is not absolute"));
     }
-    let (uid, gid) = user(config.user.as_deref().unwrap_or_default(), tree)?;
 
     let mut record = b"TMIMAGE1".to_vec();
     record.extend(uid.to_be_bytes());
@@ -77,54 +93,65 @@ pub fn launch_record(config: &[u8], tree: &Tree) -> Result<Vec<u8>, Error> {
     Ok(record)
 }
 
-/// The ids for `uid`, `uid:gid`, `name` or `name:group`; root when empty. A user
-/// given alone gets the group its `/etc/passwd` line names, else root's.
-fn user(spec: &str, tree: &Tree) -> Result<(u32, u32), Error> {
-    if spec.is_empty() {
-        return Ok((0, 0));
-    }
-    let (name, group) = match spec.split_once(':') {
-        Some((name, group)) => (name, Some(group)),
-        None => (spec, None),
-    };
-    let unknown = || Error::BadConfig("a user or group the image does not have");
-    // `name:password:id:...`, where passwd has the group id next.
-    let passwd = table(tree, "/etc/passwd")?;
-    let (uid, primary) = match number(name) {
-        Some(uid) => {
-            let line = passwd
-                .lines()
-                .map(|line| line.split(':').collect::<Vec<_>>())
-                .find(|line| line.get(2).copied().and_then(number) == Some(uid));
-            let primary = line.and_then(|line| line.get(3).copied().and_then(number));
-            (uid, primary.unwrap_or(0))
-        }
-        None => {
-            let line = named(&passwd, name).ok_or_else(unknown)?;
-            let id = |at: usize| line.get(at).copied().and_then(number);
-            (id(2).ok_or_else(unknown)?, id(3).ok_or_else(unknown)?)
-        }
-    };
-    let gid = match group {
-        None => primary,
-        Some(group) => match number(group) {
-            Some(gid) => gid,
-            None => named(&table(tree, "/etc/group")?, group)
-                .and_then(|line| line.get(2).copied().and_then(number))
-                .ok_or_else(unknown)?,
-        },
-    };
-    // The guest refuses -1, which would leave it root.
-    if uid == u32::MAX || gid == u32::MAX {
-        return Err(unknown());
-    }
-    Ok((uid, gid))
+/// Each variable's last value only: the guest's `getenv` would take the first.
+fn last_of_each(env: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut kept: Vec<String> = env
+        .into_iter()
+        .rev()
+        .filter(|variable| {
+            let key = variable.split_once('=').map_or(&**variable, |(key, _)| key);
+            seen.insert(key.to_owned())
+        })
+        .collect();
+    kept.reverse();
+    kept
 }
 
-/// The image's file at `path`, empty if it has none. [`Tree::read`] bounds it.
-fn table(tree: &Tree, path: &str) -> Result<String, Error> {
-    let bytes = tree.read(path)?.unwrap_or_default();
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+/// The uid, gid and home directory for `uid`, `uid:gid`, `name` or
+/// `name:group`; an id the image does not give is `None`. An empty user is uid 0
+/// and an empty group the user's own: the one its `/etc/passwd` line names for a
+/// name or number, else root's.
+fn user(spec: &str, tree: &Tree) -> (Option<u32>, Option<u32>, String) {
+    let (name, group) = spec.split_once(':').unwrap_or((spec, ""));
+    // `name:password:uid:gid:comment:home:shell`
+    let passwd = table(tree, "/etc/passwd");
+    let field = |line: &[&str], at: usize| line.get(at).copied().and_then(number);
+    let by_uid = |uid: u32| {
+        passwd
+            .lines()
+            .map(|line| line.split(':').collect::<Vec<_>>())
+            .find(|line| field(line, 2) == Some(uid))
+    };
+    let (uid, primary, line) = if name.is_empty() {
+        (Some(0), Some(0), by_uid(0))
+    } else if let Some(uid) = number(name) {
+        let line = by_uid(uid);
+        let primary = line.as_ref().and_then(|line| field(line, 3));
+        (Some(uid), primary.or(Some(0)), line)
+    } else {
+        let line = named(&passwd, name);
+        let id = |at| line.as_ref().and_then(|line| field(line, at));
+        (id(2), id(3), line)
+    };
+    let gid = if group.is_empty() {
+        primary
+    } else {
+        number(group)
+            .or_else(|| named(&table(tree, "/etc/group"), group).and_then(|line| field(&line, 2)))
+    };
+    let home = line
+        .and_then(|line| line.get(5).copied())
+        .filter(|home| !home.is_empty() && !home.contains('\0'))
+        .unwrap_or("/");
+    (uid, gid, home.to_owned())
+}
+
+/// The image's file at `path`; empty if it is missing, unreadable or over what
+/// [`Tree::read`] loads.
+fn table(tree: &Tree, path: &str) -> String {
+    let bytes = tree.read(path).ok().flatten().unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// The fields of the first line for `name`, which is not empty.
@@ -157,6 +184,7 @@ mod tests {
     const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     const PASSWD: &str =
         "root:x:0:0::/root:/bin/sh\nbad:x:-1:0\napp:x:100:101:\u{e9}:/:\nmax:x:4294967295:0\n";
+    const HOME: &str = "HOME=/root";
     const GROUP: &str = "root:x:0:\nstaff:x:50:app\n";
 
     fn record_in(layer: Layer, config: &[u8]) -> Result<Vec<u8>, Error> {
@@ -175,6 +203,17 @@ mod tests {
             .file("etc/passwd", PASSWD)
             .file("etc/group", GROUP);
         record_in(layer, json!({ "config": config }).to_string().as_bytes())
+    }
+
+    /// The strings after argv: the environment.
+    fn env_of(record: &[u8]) -> Vec<String> {
+        let argc = usize::from(u16::from_be_bytes([record[16], record[17]]));
+        record[20..]
+            .split(|&byte| byte == 0)
+            .skip(1 + argc)
+            .filter(|text| !text.is_empty())
+            .map(|text| String::from_utf8_lossy(text).into_owned())
+            .collect()
     }
 
     fn expected(uid: u32, gid: u32, cwd: &str, argv: &[&str], env: &[&str]) -> Vec<u8> {
@@ -207,7 +246,7 @@ mod tests {
             "Entrypoint": ["/e", "-a"], "Cmd": ["b"], "Env": ["PATH=/x", "A="],
             "WorkingDir": "/srv", "ExposedPorts": {},
         }));
-        let want = expected(0, 0, "/srv", &["/e", "-a", "b"], &["PATH=/x", "A="]);
+        let want = expected(0, 0, "/srv", &["/e", "-a", "b"], &["PATH=/x", "A=", HOME]);
         assert_eq!(record.expect("record"), want);
     }
 
@@ -216,9 +255,15 @@ mod tests {
         let got = record(json!({
             "Entrypoint": ["/e"], "Cmd": null, "Env": null, "User": null, "WorkingDir": "",
         }));
-        assert_eq!(got.expect("record"), expected(0, 0, "/", &["/e"], &[PATH]));
+        assert_eq!(
+            got.expect("record"),
+            expected(0, 0, "/", &["/e"], &[PATH, HOME])
+        );
         let got = record(json!({ "Cmd": ["c"] }));
-        assert_eq!(got.expect("record"), expected(0, 0, "/", &["c"], &[PATH]));
+        assert_eq!(
+            got.expect("record"),
+            expected(0, 0, "/", &["c"], &[PATH, HOME])
+        );
     }
 
     #[test]
@@ -232,6 +277,9 @@ mod tests {
             ("5", (5, 0)),
             ("5:6", (5, 6)),
             ("5:staff", (5, 50)),
+            ("app:", (100, 101)),
+            (":5", (0, 5)),
+            (":staff", (0, 50)),
         ] {
             assert_eq!(ids(user).expect(user), want, "{user}");
         }
@@ -244,8 +292,6 @@ mod tests {
             "app:nogroup",
             "bad",
             "max",
-            "app:",
-            ":5",
             "4294967295",
             "0:4294967295",
             "4294967296",
@@ -286,14 +332,16 @@ mod tests {
 
     #[test]
     fn over_the_guest_limits_is_refused() {
-        let many = |n| vec!["a"; n];
+        let many = |n| (0..n).map(|at| format!("V{at}=")).collect::<Vec<_>>();
         assert!(record(json!({ "Cmd": many(256) })).is_ok());
         assert!(refused(record(json!({ "Cmd": many(257) }))));
-        // The added PATH counts too.
-        assert!(record(json!({ "Cmd": ["x"], "Env": many(255) })).is_ok());
-        assert!(refused(record(json!({ "Cmd": ["x"], "Env": many(256) }))));
-        // Head, "/", the argument and its NUL, and PATH and its NUL.
-        let room = 65536 - 20 - 2 - 1 - (PATH.len() + 1);
+        // The added PATH and HOME count too.
+        assert!(record(json!({ "Cmd": ["x"], "Env": many(254) })).is_ok());
+        assert!(refused(record(json!({ "Cmd": ["x"], "Env": many(255) }))));
+        // Repeats of one key count once.
+        assert!(record(json!({ "Cmd": ["x"], "Env": vec!["A="; 300] })).is_ok());
+        // Head, "/", the argument's NUL, and PATH and HOME with theirs.
+        let room = 65536 - 20 - 2 - 1 - (PATH.len() + 1) - (HOME.len() + 1);
         let full = record(json!({ "Cmd": ["a".repeat(room)] })).expect("record");
         assert_eq!(full.len(), 65536);
         assert!(refused(record(json!({ "Cmd": ["a".repeat(room + 1)] }))));
@@ -317,13 +365,75 @@ mod tests {
     }
 
     #[test]
+    fn the_last_value_of_a_repeated_variable_wins() {
+        let got = record(json!({
+            "Cmd": ["x"], "Env": ["A=1", "PATH=/a", "B=2", "A=3", "PATH=/b", "HOME=/h", "HOME=/i"],
+        }));
+        let got = env_of(&got.expect("record"));
+        assert_eq!(got, ["B=2", "A=3", "PATH=/b", "HOME=/i"]);
+    }
+
+    #[test]
+    fn home_comes_from_the_users_passwd_line() {
+        let passwd = "root:x:0:0::/root:/bin/sh\napp:x:100:101::/srv/app:\nnone:x:8:8:::\n";
+        let home = |passwd: &str, user: &str| {
+            let layer = Layer::new().file("etc/passwd", passwd);
+            let config = json!({ "config": { "User": user, "Cmd": ["x"], "Env": ["PATH=/x"] } });
+            env_of(&record_in(layer, config.to_string().as_bytes()).expect(user))
+        };
+        for (user, want) in [
+            ("", "/root"),
+            (":5", "/root"),
+            ("app", "/srv/app"),
+            ("100:7", "/srv/app"),
+            ("none", "/"),
+            ("9", "/"),
+        ] {
+            assert_eq!(
+                home(passwd, user),
+                ["PATH=/x", &format!("HOME={want}")],
+                "{user}"
+            );
+        }
+        // Over what `Tree::read` loads.
+        let huge = format!("{passwd}{}", "#".repeat(1 << 20));
+        for user in ["", "100", "100:7"] {
+            assert_eq!(home(&huge, user), ["PATH=/x", "HOME=/"], "{user}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_passwd_gives_the_root_directory() {
+        for layer in [Layer::new(), Layer::new().symlink("etc/passwd", "passwd")] {
+            let got = record_in(layer, br#"{"config":{"Cmd":["x"]}}"#).expect("record");
+            assert_eq!(env_of(&got), [PATH, "HOME=/"]);
+        }
+    }
+
+    #[test]
+    fn an_empty_entrypoint_string_is_no_entrypoint() {
+        let got = record(json!({ "Entrypoint": [""], "Cmd": ["c"] }));
+        assert_eq!(
+            got.expect("record"),
+            expected(0, 0, "/", &["c"], &[PATH, HOME])
+        );
+        for config in [
+            json!({ "Entrypoint": [""] }),
+            json!({ "Cmd": [""] }),
+            json!({ "Entrypoint": ["", "a"] }),
+        ] {
+            assert!(refused(record(config.clone())), "{config}");
+        }
+    }
+
+    #[test]
     fn bytes_match_the_guest_format() {
-        // What `tools/seed/image-fixture.sh ... -- /bin/sh -c true` writes.
+        // What `tools/seed/image-fixture.sh ... -- /bin/sh -c true` writes, plus HOME.
         let want = [
-            b"TMIMAGE1\0\0\0\0\0\0\0\0\0\x03\0\x01".as_slice(),
+            b"TMIMAGE1\0\0\0\0\0\0\0\0\0\x03\0\x02".as_slice(),
             b"/\0/bin/sh\0-c\0true\0",
             PATH.as_bytes(),
-            b"\0",
+            b"\0HOME=/root\0",
         ]
         .concat();
         let got = record(json!({ "Cmd": ["/bin/sh", "-c", "true"] }));
