@@ -24,14 +24,14 @@ just run
 
 It builds [`examples/hello`](examples/hello/app.c), signs it, boots it in a VM
 and prints `hello`, then the path of a signed receipt. The first run also builds
-whatever is missing: about 25 minutes and several GiB on a Mac, and two
+whatever is missing: about 20 minutes and several GiB on a Mac, and two
 Linux kernels on Linux. Later runs reuse that work.
 
 Edit `app.c` and run it again, or give it a folder of your own with an `app.c`:
 
 ```sh
 just run /path/to/project
-echo hi | just run     # the program gets this as its input
+printf 'name = "demo"\n' | just run examples/checker   # input for the program; hello reads none
 ```
 
 You need [`just`](https://just.systems), [Rust](https://rustup.rs) and CMake, and:
@@ -165,7 +165,8 @@ Neither `run` nor a detached machine puts a time limit on a call.
 ## Run an ordinary program
 
 The program in a machine needs no code of ours. It reads stdin, writes stdout
-and stderr, and exits:
+and stderr, and exits. A built file needs a run configuration (`installed.toml`
+or `--config`); a project folder does not:
 
 ```sh
 printf 'name = "demo"\n' | tinymachine machine run ./checker.tinymachine
@@ -424,9 +425,10 @@ From a source checkout on Apple Silicon, use `just doctor` or
 `just doctor -- --json`. The recipe signs a disposable development copy under
 `/tmp`; it does not change the executable in your `PATH`.
 
-A plain Cargo build does not carry the hypervisor entitlement. Use the
+A plain Cargo build does not carry the hypervisor entitlement; `just build` adds
+it. For a witness, use the
 [development-signed installation](#witness-a-development-signed-installation)
-steps for a local witness, and invoke the signed copy directly so your shell
+steps, and invoke the signed copy directly so your shell
 doesn't pick up an older binary on `PATH`. The installed-candidate test checks
 `doctor` on the verified bytes without requiring run configuration or trust files.
 
@@ -591,22 +593,41 @@ sample separately, without enforcing the qualification limits.
 
 [`examples/checker`](examples/checker/app.c) is a source project whose one
 entrypoint checks a text file on stdin and prints a JSON verdict. The guest gets
-the file as its only input: no host directory, secret or network. Building it
-needs the managed builder's owner configuration, with a mailbox workload base,
-which is what builds expect unless it says otherwise; no pack is involved. Add the printed `application`
-digest to your run configuration as `expected_application`, then:
+the file as its only input: no host directory, secret or network. Run it from a checkout, with the file on its input:
 
 ```sh
-tinymachine build examples/checker --config build.toml --output checker.tinymachine
-printf 'name = "demo"\nversion = 1 \n' > artifact
-tinymachine machine run checker.tinymachine --config run.toml --input artifact --json
+printf 'name = "demo"\nversion = 1 \n' | just run examples/checker
 ```
 
-Its `stdout` is `{"accepted":false,"line":2,"reason":"trailing whitespace"}`,
-next to the attempt ID. `tinymachine machine inspect ATTEMPT_ID --evidence-root ... --trust
-...` verifies that attempt's receipt independently of the guest. The project asks
-for 128 MiB: with `max_memory_mib = 64` the run is refused with
-`resource_ceiling` before boot, and inspect reports that guest work did not run.
+It prints `{"accepted":false,"line":2,"reason":"trailing whitespace"}`, because the
+second line ends in a space, which is one of the things it rejects. Without that
+space it prints `{"accepted":true,...}`. The first run builds whatever is missing.
+
+Each run also prints its attempt ID, as `attempt:`, and the path of its signed
+receipt. On a Mac this verifies and prints that attempt's records,
+independently of the guest (`--json` for one object):
+
+```sh
+./target/release/tinymachine machine inspect ATTEMPT_ID
+```
+
+To ship it as one file, build it. Running a built file also needs a run
+configuration that pins the printed `application` digest. After `just builder`,
+this writes one from [`run.toml`](examples/config/run.toml) beside the keys it
+names, then runs the file:
+
+```sh
+home=${TINYMACHINES_HOME:-$HOME/.config/tinymachines}
+app=$(./target/release/tinymachine build examples/checker --output checker.tinymachine |
+  sed -n 's/^application: sha384://p')
+sed "s/<SHA-384 of the application.*>/$app/" examples/config/run.toml > "$home/builder/run.toml"
+printf 'name = "demo"\n' |
+  ./target/release/tinymachine machine run checker.tinymachine --config "$home/builder/run.toml"
+```
+
+The project asks for 128 MiB: with `max_memory_mib = 64` in that configuration the
+run is refused with `resource_ceiling` before boot, and inspect reports that guest
+work did not run.
 
 ## Warm launches
 
@@ -881,7 +902,7 @@ The [Justfile](Justfile) wraps the Cargo commands for local development:
 | `just` or `just --list` | Lists the available commands.                                                                                                                                                       |
 | `just bootstrap`        | Prepares the pinned Rust toolchain, locked Cargo dependencies and proof tools; the first run downloads several GiB.                                                                  |
 | `just run [FOLDER]`     | Boots a project in a VM, `examples/hello` by default, first building whatever is missing. |
-| `just build`            | Builds the optimized local CLI at `target/release/tinymachine`.                                                                                                                     |
+| `just build`            | Builds the optimized local CLI at `target/release/tinymachine`, signed to start VMs on a Mac.                                                                                                                     |
 | `just build-fips`       | On Linux, builds the CLI at the same path with the [FIPS-validated crypto module](docs/operators.md#the-fips-build). Its launches start slower.                                      |
 | `just build-otlp`       | Builds the optimized CLI at the same path with optional OTLP support.                                                                                                               |
 | `just clean-preview`    | Runs Cargo’s dry-run for cleanup of this checkout’s `target/`.                                                                                                                      |
@@ -921,7 +942,7 @@ just coverage-check
 
 `just coverage` and `just coverage-check` run `just coverage-fixtures` themselves
 when a fixture is missing or stale, or its 30-day trust has expired. The first
-build of the kernels takes about 25 minutes. To save disk, `just coverage` does not build
+build of the kernels takes about 20 minutes. To save disk, `just coverage` does not build
 the BitBake builder, which one test uses; `just coverage-check` requires it.
 `just clean-bitbake-fixtures` deletes a built one, freeing about 2 GB until the
 next `just coverage-check` or `just coverage-fixtures`.
@@ -1013,7 +1034,7 @@ signing keys or other credentials, and never one that builds releases.
    its work directory.
 3. Set the repository Actions variable `TM_NATIVE_COVERAGE` to `1`.
 4. Dispatch the workflow from `main` to verify the setup. The first run builds the
-   fixtures, including three kernels that take about 25 minutes.
+   fixtures, including three kernels that take about 20 minutes.
 5. After it passes, add the **Apple Silicon HVF coverage** status to the `main`
    ruleset and require branches to be up to date. GitHub counts a skipped job as
    passing, so requiring it while the variable is unset checks nothing.
