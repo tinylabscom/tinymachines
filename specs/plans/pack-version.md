@@ -1,6 +1,6 @@
 # Signed pack version
 
-A design only; nothing is implemented. Part of [Slice 6b](../plan.md#6b-packs-declared-applications-and-boot-time-choice).
+Implemented in TinyMachines; the packs repository still has to pass it. Part of [Slice 6b](../plan.md#6b-packs-declared-applications-and-boot-time-choice).
 
 ## Why
 

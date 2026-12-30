@@ -502,6 +502,8 @@ impl PackResources {
 pub struct PackClaims {
     /// Pack name.
     pub name: String,
+    /// The version it says it is.
+    pub version: String,
     /// Who it says signed it.
     pub publisher: PublisherIdentity,
     /// The key it says signed it, which has the publisher's key ID.
@@ -650,6 +652,8 @@ impl PackEvidence<'_> {
         manifest.check_printed()?;
         Ok(PackClaims {
             name: manifest.name,
+            // `parse` refused a manifest without one.
+            version: manifest.pack_version.unwrap_or_default(),
             public_key,
             software_disk: manifest.contribution_kind == ContributionKind::SoftwareDisk,
             publisher: manifest.publisher,

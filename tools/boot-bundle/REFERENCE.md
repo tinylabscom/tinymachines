@@ -507,7 +507,7 @@ Then, on the Mac, with `home` the TinyMachines directory that `just builder` wro
 ```sh
 bash tools/seed/image-fixture.sh "$downloads" "$d" -- cat /etc/alpine-release  # in the container
 key_id=$(tinymachine key generate packs | sed -n 's/^key id: //p')
-tinymachine package seal-pack --name root --publisher images \
+tinymachine package seal-pack --name root --pack-version 1 --publisher images \
   --disk "$d/root.ext4" --key packs.key root.tinypack
 tinymachine package install root.tinypack --key packs.public --key-id "$key_id"
 application=$(tinymachine package seal --program "$d/launch" --pack root release.tinymachine |

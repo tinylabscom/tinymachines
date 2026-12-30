@@ -93,6 +93,7 @@ Scenario: a pack is signed once and only from contents a build accepts
   When I run "--json package seal-pack --pack-version 1 --name tools --publisher tools --rootfs extra.cpio --input utf8 --reply utf8 --key home/state/keys/app.pkcs8 tools.tinypack"
   Then it succeeds
   And the field "status" is "sealed"
+  And the field "version" is "1"
   When I run "package seal-pack --name tools --publisher tools --rootfs extra.cpio --key home/state/keys/app.pkcs8 unversioned.tinypack"
   Then it is refused
   When I run "package seal-pack --pack-version R2 --name tools --publisher tools --rootfs extra.cpio --key home/state/keys/app.pkcs8 capital.tinypack"
@@ -147,6 +148,7 @@ Scenario: a publisher's pack is installed once its key ID is given
   And I run "--json package install tools.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
   Then it succeeds
   And the field "status" is "installed"
+  And the field "version" is "1"
   And the field "publisher" is "tools-publisher"
   When I run "audit operations"
   Then the output contains "${publisher}"

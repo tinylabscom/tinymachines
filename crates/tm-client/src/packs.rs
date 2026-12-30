@@ -15,6 +15,8 @@ use crate::{PackageDigest, TrustSource};
 pub struct InstalledPack {
     /// The name to select it by.
     pub name: String,
+    /// The publisher's version of it.
+    pub version: String,
     /// Who signed it.
     pub publisher: String,
     /// The guest architecture it was made for.
@@ -27,6 +29,8 @@ pub struct InstalledPack {
 pub struct PackPublisher {
     /// The pack's name.
     pub pack: String,
+    /// The version, as the pack states it.
+    pub version: String,
     /// The publisher's name, as the pack states it.
     pub publisher: String,
     /// Digest of the publisher's public key.
@@ -172,6 +176,7 @@ fn add(
     } else if !keys.iter().any(|key| PackageDigest::of(key) == key_id) {
         let asked = PackPublisher {
             pack: name.clone(),
+            version: claims.version.clone(),
             publisher: publisher.clone(),
             key_id,
         };
@@ -273,6 +278,7 @@ fn install(
         return if checked == Some(installed) {
             Ok(InstalledPack {
                 name,
+                version: claims.version,
                 publisher,
                 arch: claims.target.arch,
                 archive_pin: pin,
@@ -342,6 +348,7 @@ fn install(
     }
     Ok(InstalledPack {
         name,
+        version: claims.version,
         publisher,
         arch: claims.target.arch,
         archive_pin: pin,
@@ -434,7 +441,8 @@ mod tests {
                 pack,
                 &self.config(),
                 keys,
-                &mut |_| {
+                &mut |publisher| {
+                    assert_eq!(publisher.version, "1");
                     asked += 1;
                     Ok(yes)
                 },

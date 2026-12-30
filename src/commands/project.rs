@@ -56,6 +56,7 @@ impl Packs {
 fn ask(asked: &PackPublisher, output: Output) -> io::Result<bool> {
     let PackPublisher {
         pack,
+        version,
         publisher,
         key_id,
     } = asked;
@@ -66,7 +67,9 @@ fn ask(asked: &PackPublisher, output: Output) -> io::Result<bool> {
              pass --key with its public key file"
         )));
     }
-    eprint!("New publisher {publisher:?}, pack {pack}\nkey SHA-384: {key_id}\nTrust it? [y/N] ");
+    eprint!(
+        "New publisher {publisher:?}, pack {pack} {version}\nkey SHA-384: {key_id}\nTrust it? [y/N] "
+    );
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))

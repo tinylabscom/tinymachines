@@ -2366,11 +2366,13 @@ The guest startup change comes first, because the rest depends on it.
   of 100: median ready 122/124 ms against 126/125 ms cold fresh, 66/63 against
   62/63 ms cold repeat, 24/28 against 28/27 ms warm. Both had occasional slow
   launches.
-- [ ] Require a signed pack version before outside publishers exist
+- [x] Require a signed pack version before outside publishers exist
   ([design](plans/pack-version.md)). Pack identity is
   `publisher/pack`, and the pack already carries its publisher's public key and
   its named applications. No component and license list (owner, 2026-12-29):
   nothing would read or check it, and a pack's disk carries its license texts.
+  Done with format, command and scenario tests on macOS. The Python pack is
+  sealed with a version once `tinymachines-packs` passes it.
 - [ ] Add what a pack needs, each field together with the code that enforces it,
   as optional manifest fields: what it needs from the base, with the base
   contract; and at run time, with forwarding: other packs, each by publisher,
