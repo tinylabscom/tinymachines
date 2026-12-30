@@ -79,7 +79,7 @@ The field breaks every constructor, so the library, the command and the callers 
 **Files:**
 - Modify: `python/release.sh`, `python/tinymachines.rev`, and any other `seal-pack` call that `git grep seal-pack` finds there
 
-- [ ] **Step 1:** in `release.sh`, pass `--pack-version "$(cat "$here/VERSION")"`. It is `3.14.11-r2`.
+- [ ] **Step 1:** in `release.sh`, pass `--pack-version "$(cat "$here/VERSION")"`, and move `VERSION` to `3.14.11-r3`: `r2` is already published without a signed version.
 - [ ] **Step 2:** set `python/tinymachines.rev` to the merged TinyMachines commit.
 - [ ] **Step 3:** the repository's `Check` workflow passes; commit "Sign the pack's version" and open a pull request.
-- [ ] **Step 4 (owner):** cancel the waiting Release disks run made before this change, then approve the new one.
+- [ ] **Step 4 (owner):** approve the Release disks run that publishes `r3`.
