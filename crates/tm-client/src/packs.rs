@@ -717,6 +717,20 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_left_without_its_entry_is_installed_again() {
+        let scratch = Scratch::new("left");
+        let (pack, public) = scratch.pack("tools", "acme", &key(), b"one");
+        let before = scratch.text();
+        scratch
+            .add(&pack, std::slice::from_ref(&public), false)
+            .0
+            .unwrap();
+        fs::write(scratch.config(), before).unwrap();
+        scratch.add(&pack, &[public], false).0.unwrap();
+        assert!(scratch.text().contains("[pack_sources.tools]"));
+    }
+
+    #[test]
     fn every_published_pin_parses() {
         for pack in PUBLISHED {
             assert!(pack.pin.parse::<PackageDigest>().is_ok(), "{}", pack.url);

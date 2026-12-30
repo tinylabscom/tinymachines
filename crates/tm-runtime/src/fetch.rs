@@ -215,6 +215,8 @@ mod tests {
         assert!(result.is_err());
         assert!(out.is_empty() && asked.is_empty());
         assert!(download("http://api.anthropic.com/file", 4, &mut Vec::new()).is_err());
+        // Nothing here has a certificate for this machine's own name.
+        assert!(download("https://localhost/file", 4, &mut Vec::new()).is_err());
     }
 
     fn answer(response: &str) -> (io::Result<Option<String>>, Vec<u8>) {
