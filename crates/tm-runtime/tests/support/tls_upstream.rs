@@ -29,10 +29,18 @@ pub fn credential(contents: &str, mode: u32) -> Result<Credential, Error> {
     loaded
 }
 
+pub type Tls = StreamOwned<ServerConnection, std::net::TcpStream>;
+pub type Reply = Box<dyn FnOnce(&mut Tls) + Send>;
+
 /// Serve one connection; `reply` writes the response after the request is read.
 pub fn serve(
-    reply: impl FnOnce(&mut StreamOwned<ServerConnection, std::net::TcpStream>) + Send + 'static,
+    reply: impl FnOnce(&mut Tls) + Send + 'static,
 ) -> (SocketAddr, mpsc::Receiver<String>) {
+    serve_each(vec![Box::new(reply)])
+}
+
+/// Serve one connection for each of `replies`, in turn.
+pub fn serve_each(replies: Vec<Reply>) -> (SocketAddr, mpsc::Receiver<String>) {
     let certs = CertificateDer::pem_slice_iter(LEAF)
         .collect::<Result<Vec<_>, _>>()
         .expect("leaf");
@@ -48,33 +56,36 @@ pub fn serve(
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let address = listener.local_addr().expect("address");
     let (sent, seen) = mpsc::channel();
+    let config = Arc::new(config);
     thread::spawn(move || {
-        let (socket, _) = listener.accept().expect("accept");
-        let conn = ServerConnection::new(Arc::new(config)).expect("conn");
-        let mut tls = StreamOwned::new(conn, socket);
-        let mut reader = BufReader::new(&mut tls);
-        let mut head = String::new();
-        let mut length = 0;
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                return;
+        for reply in replies {
+            let (socket, _) = listener.accept().expect("accept");
+            let conn = ServerConnection::new(config.clone()).expect("conn");
+            let mut tls = StreamOwned::new(conn, socket);
+            let mut reader = BufReader::new(&mut tls);
+            let mut head = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().expect("length");
+                }
+                let end = line == "\r\n";
+                head.push_str(&line);
+                if end {
+                    break;
+                }
             }
-            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = v.trim().parse().expect("length");
-            }
-            let end = line == "\r\n";
-            head.push_str(&line);
-            if end {
-                break;
-            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).expect("body");
+            head.push_str(&String::from_utf8(body).expect("utf8"));
+            drop(reader);
+            let _ = sent.send(head);
+            reply(&mut tls);
         }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).expect("body");
-        head.push_str(&String::from_utf8(body).expect("utf8"));
-        drop(reader);
-        let _ = sent.send(head);
-        reply(&mut tls);
     });
     (address, seen)
 }
