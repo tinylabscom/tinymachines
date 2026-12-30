@@ -3,7 +3,6 @@
 //! Layers are hostile. Paths exist only as map keys: the host sees numbered
 //! files in the spool directory and nothing else.
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read};
@@ -12,20 +11,20 @@ use std::path::{Path, PathBuf};
 use tar::EntryType;
 
 use crate::Error;
-use crate::ext4::{Node, Owner};
+use crate::ext4::{BLOCK_SIZE, Node, Owner};
 
 const MAX_ENTRIES: u64 = 2_000_000;
 const MAX_BYTES: u64 = 1 << 30;
-/// Most bytes the tar reader may take between two entries. It holds long-name
-/// and PAX records in memory whole.
-const MAX_RECORDS: u64 = 1 << 20;
-/// Header and padding bytes every entry may cost without being counted.
-const ENTRY_OVERHEAD: u64 = 1024;
+/// Longest long-name or PAX record. Each is held in memory whole.
+const MAX_RECORD: u64 = 1 << 20;
 /// `PATH_MAX`, less its NUL.
 const MAX_PATH: usize = 4095;
 const MAX_NAME: usize = 255;
 /// The writer keeps a target in one block.
 const MAX_TARGET: usize = 4095;
+/// ext4 keeps a target shorter than this in the inode.
+const INLINE_TARGET: usize = 60;
+const BLOCK: u64 = BLOCK_SIZE as u64;
 /// Linux's own limit on links followed for one path.
 const MAX_LINKS_FOLLOWED: u32 = 40;
 /// Most bytes [`Tree::read`] loads.
@@ -50,6 +49,20 @@ enum Entry {
     },
 }
 
+impl Entry {
+    /// What [`Tree::charge`] counts for it, besides its path.
+    fn cost(&self) -> u64 {
+        match self {
+            // shortcut: one block, though a long listing takes more; the names in
+            // it are charged with their paths. Count them if disks outgrow the limit.
+            Entry::Dir { .. } => BLOCK,
+            Entry::File { len, .. } => whole_blocks(*len),
+            Entry::Symlink { target, .. } if target.len() < INLINE_TARGET => target.len() as u64,
+            Entry::Symlink { .. } => BLOCK,
+        }
+    }
+}
+
 type Entries = BTreeMap<String, Entry>;
 
 /// The merged file tree of the layers applied so far.
@@ -71,22 +84,101 @@ pub struct Tree {
     max_bytes: u64,
 }
 
-/// A reader that fails once `left` bytes are taken.
-struct Metered<'a, R> {
-    layer: R,
-    left: &'a Cell<u64>,
+/// What the members before an entry say about it.
+#[derive(Default)]
+struct Records {
+    /// GNU long name and long link, which win over the PAX ones.
+    long_path: Option<Vec<u8>>,
+    long_link: Option<Vec<u8>>,
+    pax: Option<Pax>,
 }
 
-impl<R: Read> Read for Metered<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let left = self.left.get();
-        if left == 0 {
-            return Err(io::Error::other("oversized record between two entries"));
+/// The PAX records that change how an entry is read. The tar crate's own parser
+/// splits at newlines, which an attribute's value may hold, so it is not used.
+#[derive(Default)]
+struct Pax {
+    path: Option<Vec<u8>>,
+    link: Option<Vec<u8>>,
+    uid: Option<u64>,
+    gid: Option<u64>,
+    size: Option<u64>,
+}
+
+impl Records {
+    fn any(&self) -> bool {
+        self.long_path.is_some() || self.long_link.is_some() || self.pax.is_some()
+    }
+
+    /// Takes the records in `member`, if it is one that describes the next.
+    fn take(&mut self, member: &mut tar::Entry<'_, impl Read>) -> Result<bool, Error> {
+        let kind = member.header().entry_type();
+        let known = match kind {
+            EntryType::GNULongName => self.long_path.is_some(),
+            EntryType::GNULongLink => self.long_link.is_some(),
+            EntryType::XHeader => self.pax.is_some(),
+            _ => return Ok(false),
+        };
+        if known {
+            return Err(bad_layer("two records of one kind for one entry"));
         }
-        let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-        let n = self.layer.read(&mut buf[..want])?;
-        self.left.set(left - n as u64);
-        Ok(n)
+        let size = member.size();
+        if size > MAX_RECORD {
+            return Err(bad_layer("an oversized record"));
+        }
+        let mut data = Vec::new();
+        member.read_to_end(&mut data).map_err(Error::BadLayer)?;
+        if data.len() as u64 != size {
+            return Err(Error::BadLayer(io::ErrorKind::UnexpectedEof.into()));
+        }
+        if kind == EntryType::XHeader {
+            self.pax = Some(Pax::parse(&data)?);
+            return Ok(true);
+        }
+        if data.last() == Some(&0) {
+            data.pop();
+        }
+        if kind == EntryType::GNULongName {
+            self.long_path = Some(data);
+        } else {
+            self.long_link = Some(data);
+        }
+        Ok(true)
+    }
+}
+
+impl Pax {
+    /// Parses `LENGTH KEY=VALUE\n` records, where the length is the whole record's.
+    fn parse(mut data: &[u8]) -> Result<Self, Error> {
+        let mut pax = Pax::default();
+        while !data.is_empty() {
+            let malformed = || bad_layer("a malformed PAX record");
+            let space = data.iter().position(|&b| b == b' ').ok_or_else(malformed)?;
+            let len = number(&data[..space])?;
+            let (record, rest) = usize::try_from(len)
+                .ok()
+                .and_then(|len| data.split_at_checked(len))
+                .ok_or_else(malformed)?;
+            let body = record
+                .get(space + 1..)
+                .and_then(|body| body.strip_suffix(b"\n"))
+                .ok_or_else(malformed)?;
+            let equals = body.iter().position(|&b| b == b'=').ok_or_else(malformed)?;
+            let (key, value) = (&body[..equals], &body[equals + 1..]);
+            let twice = match key {
+                b"path" => pax.path.replace(value.to_vec()).is_some(),
+                b"linkpath" => pax.link.replace(value.to_vec()).is_some(),
+                b"uid" => pax.uid.replace(number(value)?).is_some(),
+                b"gid" => pax.gid.replace(number(value)?).is_some(),
+                b"size" => pax.size.replace(number(value)?).is_some(),
+                _ if key.starts_with(b"GNU.sparse.") => return Err(bad_layer("a sparse file")),
+                _ => false,
+            };
+            if twice {
+                return Err(bad_layer("a PAX record given twice"));
+            }
+            data = rest;
+        }
+        Ok(pax)
     }
 }
 
@@ -111,33 +203,63 @@ impl Tree {
     /// Reading stops at the end-of-archive marker. After an error the tree is
     /// half changed and must be dropped.
     pub fn apply(&mut self, layer: impl Read) -> Result<(), Error> {
-        let left = Cell::new(MAX_RECORDS);
-        let mut archive = tar::Archive::new(Metered { layer, left: &left });
-        let mut members = archive.entries().map_err(Error::BadLayer)?;
-        loop {
-            left.set(MAX_RECORDS);
-            let Some(member) = members.next() else { break };
+        let mut archive = tar::Archive::new(layer);
+        let mut records = Records::default();
+        for member in archive.entries().map_err(Error::BadLayer)?.raw(true) {
             let mut member = member.map_err(Error::BadLayer)?;
-            let records = MAX_RECORDS - left.get();
-            self.charge(1, records.saturating_sub(ENTRY_OVERHEAD))?;
-            // A regular file's body is bounded by its size, charged before it is read.
-            left.set(u64::MAX);
-            self.add(&mut member)?;
+            // Before anything of the body is read, kept or skipped.
+            let size = match member.header().entry_type() {
+                EntryType::Regular => whole_blocks(member.size()),
+                _ => member.size(),
+            };
+            self.charge(0, size)?;
+            if !records.take(&mut member)? {
+                self.charge(1, 0)?;
+                self.add(&mut member, std::mem::take(&mut records))?;
+            }
+        }
+        if records.any() {
+            return Err(bad_layer("a record that describes no entry"));
         }
         // Not `append`, which rebuilds the whole map for the smallest layer.
         self.lower.extend(std::mem::take(&mut self.upper));
         Ok(())
     }
 
-    fn add(&mut self, member: &mut tar::Entry<'_, impl Read>) -> Result<(), Error> {
+    fn add(
+        &mut self,
+        member: &mut tar::Entry<'_, impl Read>,
+        records: Records,
+    ) -> Result<(), Error> {
         let kind = member.header().entry_type();
         if kind.is_pax_global_extensions() {
-            return Ok(());
+            // Readers disagree on which entry records before this one describe.
+            return match records.any() {
+                true => Err(bad_layer("a global header inside an entry's records")),
+                false => Ok(()),
+            };
         }
-        let raw = member.path_bytes().into_owned();
-        let path = normalize(&raw)?;
+        let pax = records.pax.unwrap_or_default();
+        let raw = records
+            .long_path
+            .or(pax.path)
+            .unwrap_or_else(|| member.path_bytes().into_owned());
+        let path = match kind {
+            EntryType::Directory if raw == b"/" => String::new(),
+            _ => normalize(&raw)?,
+        };
         self.charge(0, path.len() as u64)?;
         let refuse = |why| Err(bad_entry(&path, why));
+        let len = member.size();
+        if kind != EntryType::Regular && len != 0 {
+            return refuse("a body on an entry that is not a file");
+        }
+        // Writers put a size here only when the header cannot hold it, which is
+        // past every limit.
+        if pax.size.is_some_and(|size| size != len) {
+            return refuse("a PAX size that is not the header's");
+        }
+        let (mode, owner) = metadata(member.header(), pax.uid, pax.gid, &path)?;
 
         let Some((parent, name)) = path.rsplit_once('/') else {
             // The writer makes the root itself, as root's with mode 0755.
@@ -146,6 +268,13 @@ impl Tree {
                 _ => Err(Error::BadPath("/".into())),
             };
         };
+        // AUFS's own bookkeeping, which some old layers still hold.
+        if path
+            .split('/')
+            .any(|name| name.starts_with(".wh..wh.") && name != ".wh..wh..opq")
+        {
+            return Ok(());
+        }
         if kind != EntryType::Directory
             && let Some(hidden) = name.strip_prefix(".wh.")
         {
@@ -163,15 +292,19 @@ impl Tree {
             return Ok(());
         }
 
-        let (mode, owner) = metadata(member, &path)?;
+        let link_name = || {
+            records
+                .long_link
+                .or(pax.link)
+                .or_else(|| member.link_name_bytes().map(|name| name.into_owned()))
+                .unwrap_or_default()
+        };
         let entry = match kind {
             EntryType::Directory => Entry::Dir { mode, owner },
             EntryType::Regular if raw.ends_with(b"/") => {
                 return refuse("a file whose name ends in a slash");
             }
             EntryType::Regular => {
-                let len = member.size();
-                self.charge(0, len)?;
                 let spooled = self.spooled;
                 self.spooled += 1;
                 let mut file = File::create_new(self.spool.join(spooled.to_string()))?;
@@ -186,35 +319,41 @@ impl Tree {
                 }
             }
             EntryType::Symlink => {
-                let target = member.link_name_bytes().unwrap_or_default();
+                let target = link_name();
                 let len = target.len();
                 if len == 0 || len > MAX_TARGET || target.contains(&0) {
                     return Err(Error::BadSymlinkTarget { len });
                 }
-                self.charge(0, len as u64)?;
-                match String::from_utf8(target.into_owned()) {
+                match String::from_utf8(target) {
                     Ok(target) => Entry::Symlink { target, owner },
                     Err(_) => return refuse("a link target that is not UTF-8"),
                 }
             }
             EntryType::Link => {
-                let target = normalize(&member.link_name_bytes().unwrap_or_default())?;
+                let target = normalize(&link_name())?;
                 self.charge(0, target.len() as u64)?;
                 let (parent, name) = target.rsplit_once('/').unwrap_or_default();
                 let (parent, work) = self.resolve(parent)?;
                 self.charge(0, work)?;
-                match self.get(&format!("{parent}/{name}")).cloned() {
-                    // The disk gets a second copy of the contents.
-                    Some(file @ Entry::File { len, .. }) => {
-                        self.charge(0, len)?;
-                        file
-                    }
-                    _ => return refuse("a hard link to no earlier regular file"),
+                match self.get(&format!("{parent}/{name}")) {
+                    // The disk gets a second copy.
+                    Some(entry @ (Entry::File { .. } | Entry::Symlink { .. })) => entry.clone(),
+                    _ => return refuse("a hard link to no earlier file or symbolic link"),
                 }
             }
-            EntryType::Char | EntryType::Block => return Ok(()),
+            EntryType::Char | EntryType::Block => {
+                // Not stored, but it does replace what was there.
+                let (parent, work) = self.resolve(parent)?;
+                self.charge(0, work)?;
+                self.remove(&format!("{parent}/{name}"));
+                return Ok(());
+            }
             _ => return refuse("not a file, directory, link or device"),
         };
+        // A regular file's blocks were charged before its body was read.
+        if kind != EntryType::Regular {
+            self.charge(0, entry.cost())?;
+        }
         let (parent, work) = self.resolve(parent)?;
         self.charge(0, work)?;
         self.insert(format!("{parent}/{name}"), entry)
@@ -285,16 +424,16 @@ impl Tree {
         self.upper.get(path).or_else(|| self.lower.get(path))
     }
 
-    /// `path` with every link in it followed, and the bytes of path looked up
+    /// `path` with every link in it followed, and the bytes read and looked up
     /// to do so, for [`Tree::charge`]: links make a short path costly. `..`
     /// stops at the root. Names that do not exist are kept.
     fn resolve<'a>(&'a self, path: &'a str) -> Result<(String, u64), Error> {
         // A stored directory has no link above it.
         if path.is_empty() || matches!(self.get(path), Some(Entry::Dir { .. })) {
-            return Ok((path.to_owned(), 0));
+            return Ok((path.to_owned(), path.len() as u64));
         }
         let mut at = String::new();
-        let mut work = 0;
+        let mut work = path.len() as u64;
         let mut links = 0;
         let mut todo = Vec::new();
         push_names(&mut todo, path);
@@ -319,6 +458,7 @@ impl Tree {
                         return Err(bad_entry(path, "too many symbolic links"));
                     }
                     at.truncate(if target.starts_with('/') { 0 } else { parent });
+                    work += target.len() as u64;
                     push_names(&mut todo, target);
                 }
                 Some(Entry::File { .. }) if !todo.is_empty() => {
@@ -354,11 +494,12 @@ impl Tree {
             let dir = match self.lower.remove(parent) {
                 Some(dir) => dir,
                 None => {
-                    self.charge(1, parent.len() as u64)?;
-                    Entry::Dir {
+                    let dir = Entry::Dir {
                         mode: 0o755,
                         owner: Owner::ROOT,
-                    }
+                    };
+                    self.charge(1, parent.len() as u64 + dir.cost())?;
+                    dir
                 }
             };
             self.upper.insert(parent.to_owned(), dir);
@@ -367,12 +508,19 @@ impl Tree {
         let merges = matches!(entry, Entry::Dir { .. })
             && matches!(self.get(&path), Some(Entry::Dir { .. }));
         if !merges {
-            remove_below(&mut self.lower, &path);
-            remove_below(&mut self.upper, &path);
+            self.remove(&path);
         }
         self.lower.remove(&path);
         self.upper.insert(path, entry);
         Ok(())
+    }
+
+    /// Removes what is at a resolved path, whichever layer it is from.
+    fn remove(&mut self, path: &str) {
+        for entries in [&mut self.lower, &mut self.upper] {
+            remove_below(entries, path);
+            entries.remove(path);
+        }
     }
 }
 
@@ -387,6 +535,23 @@ fn remove_below(entries: &mut Entries, path: &str) {
 /// Pushes the names in `path` so that the first is popped first.
 fn push_names<'a>(todo: &mut Vec<&'a str>, path: &'a str) {
     todo.extend(path.rsplit('/').filter(|name| !matches!(*name, "" | ".")));
+}
+
+fn whole_blocks(len: u64) -> u64 {
+    len.div_ceil(BLOCK).saturating_mul(BLOCK)
+}
+
+/// A PAX number: decimal digits and nothing else.
+fn number(text: &[u8]) -> Result<u64, Error> {
+    std::str::from_utf8(text)
+        .ok()
+        .filter(|text| text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| bad_layer("a PAX number that is not one"))
+}
+
+fn bad_layer(why: &'static str) -> Error {
+    Error::BadLayer(io::Error::other(why))
 }
 
 fn bad_entry(path: &str, why: &'static str) -> Error {
@@ -422,43 +587,13 @@ fn normalize(raw: &[u8]) -> Result<String, Error> {
     Ok(path)
 }
 
-/// The mode and owner of `member`. Checks its PAX records too: the tar reader
-/// skips what it cannot parse, so another reader could see another entry.
-fn metadata(member: &mut tar::Entry<'_, impl Read>, path: &str) -> Result<(u16, Owner), Error> {
-    let mut seen = Vec::new();
-    let (mut uid, mut gid) = (None, None);
-    for record in member
-        .pax_extensions()
-        .map_err(Error::BadLayer)?
-        .into_iter()
-        .flatten()
-    {
-        let record = record.map_err(Error::BadLayer)?;
-        let key = record.key_bytes();
-        let number = || {
-            std::str::from_utf8(record.value_bytes())
-                .ok()
-                .filter(|text| text.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|text| text.parse::<u64>().ok())
-                .ok_or_else(|| bad_entry(path, "a PAX number that is not one"))
-        };
-        match key {
-            b"uid" => uid = Some(number()?),
-            b"gid" => gid = Some(number()?),
-            b"size" => drop(number()?),
-            b"path" | b"linkpath" => {}
-            _ if key.starts_with(b"GNU.sparse.") => {
-                return Err(bad_entry(path, "a sparse file"));
-            }
-            _ => continue,
-        }
-        if seen.contains(&key) {
-            return Err(bad_entry(path, "a PAX record given twice"));
-        }
-        seen.push(key);
-    }
-
-    let header = member.header();
+/// The mode and owner an entry declares; PAX ids win over the header's.
+fn metadata(
+    header: &tar::Header,
+    uid: Option<u64>,
+    gid: Option<u64>,
+    path: &str,
+) -> Result<(u16, Owner), Error> {
     let old = header.as_old();
     // A field left blank is zero.
     let field = |raw: &[u8], parsed: io::Result<u64>| {
@@ -813,6 +948,9 @@ mod tests {
         for path in ["../x", "a/../../x", "a/../x", "/etc/x", "..", "/", "a\0b"] {
             // A header name ends at its first NUL, so names go in a PAX record.
             for kind in [Kind::Regular, Kind::Directory, Kind::Symlink, Kind::Char] {
+                if (path, kind) == ("/", Kind::Directory) {
+                    continue; // The root, like `./`.
+                }
                 let layer =
                     Layer::new()
                         .pax(&[("path", path.as_bytes())])
@@ -919,9 +1057,9 @@ mod tests {
     }
 
     #[test]
-    fn hardlink_needs_an_earlier_regular_file() {
+    fn hardlink_needs_an_earlier_file_or_symlink() {
         let base = || Layer::new().dir("d/").file("d/f", "1").symlink("s", "d");
-        for target in ["none", "d", "s", "h", ""] {
+        for target in ["none", "d", "h", ""] {
             refused(
                 "hardlink-bad",
                 vec![base(), Layer::new().hardlink("h", target)],
@@ -944,6 +1082,14 @@ mod tests {
                 ]
             ),
             ["d /d", "f /d/f 2", "f /h 1", "l /s d"]
+        );
+        // A link to a symlink is another symlink, not another name of its target.
+        assert_eq!(
+            listing(
+                "hardlink-symlink",
+                vec![base(), Layer::new().hardlink("h", "s").file(".wh.s", "")]
+            ),
+            ["d /d", "f /d/f 1", "l /h d"]
         );
     }
 
@@ -980,7 +1126,7 @@ mod tests {
         let layer = |layer: Layer| layer.bytes();
         // Four: the file, its two parents, and a whiteout in a second layer.
         for (limit, ok) in [(4, true), (3, false)] {
-            let mut tree = limited(limit, 1000);
+            let mut tree = limited(limit, 1 << 20);
             tree.apply(&*layer(Layer::new().file("a/b/c", "")))
                 .expect("three entries");
             let second = tree.apply(&*layer(Layer::new().file(".wh.none", "")));
@@ -990,19 +1136,19 @@ mod tests {
             }
         }
         // Contents and names count, across layers, and replacing refunds nothing.
-        for (limit, ok) in [(22, true), (21, false)] {
+        for (limit, ok) in [(8196, true), (8195, false)] {
             let mut tree = limited(9, limit);
             let file = layer(Layer::new().file("f", "123456789"));
-            tree.apply(&*file).expect("eleven bytes");
+            tree.apply(&*file).expect("one block and a name");
             let second = tree.apply(&*file);
             assert_eq!(second.is_ok(), ok);
             if let Err(error) = second {
-                assert!(matches!(error, Error::TooManyBytes { limit: 21 }));
+                assert!(matches!(error, Error::TooManyBytes { limit: 8195 }));
             }
         }
         // A link is a copy on the disk, so it costs its target's length.
         let links = Layer::new().file("f", "123456789").hardlink("g", "f");
-        assert!(limited(8, 21).apply(&*layer(links)).is_err());
+        assert!(limited(8, 8195).apply(&*layer(links)).is_err());
         // A declared size over the limit is refused before anything is spooled.
         let mut huge = Layer::new()
             .add(Kind::Regular, "f", "", b"", |h| h.set_size(1 << 40))
@@ -1033,13 +1179,12 @@ mod tests {
             }
         }
         let spool = Spool::new("flatten-huge");
-        // The last two have a body nobody reads, which must not be skipped over.
+        // The last one has a body nobody reads, which must not be skipped over.
         for kind in [
             Kind::XHeader,
             Kind::GNULongName,
             Kind::GNULongLink,
             Kind::XGlobalHeader,
-            Kind::Directory,
         ] {
             let mut head = Layer::new()
                 .add(kind, "x", "", b"", |h| h.set_size(1 << 40))
@@ -1047,7 +1192,10 @@ mod tests {
             head.truncate(512);
             let mut layer = Endless(&head, 0);
             let error = Tree::new(&spool.0).apply(&mut layer).expect_err("huge");
-            assert!(matches!(error, Error::BadLayer(_)), "{error}");
+            assert!(
+                matches!(error, Error::BadLayer(_) | Error::TooManyBytes { .. }),
+                "{error}"
+            );
             assert!(layer.1 <= 2 << 20, "{kind:?} read {}", layer.1);
         }
         let target = "t".repeat(4096);
@@ -1086,7 +1234,7 @@ mod tests {
                             |_| {}
                         )
                         .pax(&[("path", long.as_bytes()), ("size", b"4")])
-                        .add(Kind::Regular, "short", "", b"body", |h| h.set_size(0))
+                        .add(Kind::Regular, "short", "", b"body", |_| {})
                 ]
             ),
             expected
@@ -1108,7 +1256,7 @@ mod tests {
             &[("size", b"x")],
             &[("size", b"+0")],
             &[("GNU.sparse.major", b"1")],
-            &[("SCHILY.xattr.user.a", b"1\n9 path=b\n")],
+            &[("size", b"1")],
         ] {
             refused("pax-odd", vec![Layer::new().pax(records).file("f", "")]);
         }
@@ -1207,5 +1355,173 @@ mod tests {
         assert_eq!(names(&outer.0), ["spool"]);
         assert_eq!(names(&spool), ["0", "1"]);
         assert!(!std::path::Path::new("/escaped").exists());
+    }
+
+    #[test]
+    fn an_attribute_value_may_hold_anything() {
+        // Read line by line, the value would hold a second name for the file.
+        let layer = Layer::new()
+            .pax(&[
+                (
+                    "SCHILY.xattr.security.capability",
+                    b"\x01\n9 path=b\n\n\xff\0",
+                ),
+                ("uid", b"7"),
+            ])
+            .file("f", "1");
+        assert_eq!(
+            metadata("xattr", vec![layer]),
+            [("/f".into(), 0o644, Owner::new(7, 0))]
+        );
+        for body in [
+            &b"11 path=ab"[..],
+            b"10 path=ab\nx",
+            b"99 path=ab\n",
+            b"0 path=ab\n",
+            b"+11 path=ab\n",
+            b"5 ab\n",
+            b"path=ab\n",
+        ] {
+            let layer = Layer::new().add(Kind::XHeader, "x", "", body, |_| {});
+            refused("pax-malformed", vec![layer.file("f", "")]);
+        }
+        // Records must describe an entry.
+        refused("pax-last", vec![Layer::new().pax(&[("path", b"f")])]);
+        let split = Layer::new().pax(&[("path", b"f")]);
+        let split = split.add(Kind::XGlobalHeader, "g", "", b"", |_| {});
+        refused("pax-split", vec![split.file("x", "")]);
+    }
+
+    #[test]
+    fn only_a_regular_file_has_a_body() {
+        for kind in [
+            Kind::Link,
+            Kind::Symlink,
+            Kind::Directory,
+            Kind::Char,
+            Kind::Block,
+            Kind::Fifo,
+        ] {
+            // To a reader that takes these as bodiless, the body is an entry.
+            let mut body = Layer::new().file("smuggled", "").bytes();
+            body.truncate(512);
+            for path in ["x", ".wh.x", ".wh..wh.plnk", "./"] {
+                let layer = Layer::new()
+                    .file("t", "")
+                    .add(kind, path, "t", &body, |_| {});
+                let error = refused("body", vec![layer]);
+                assert!(
+                    matches!(error, Error::BadEntry { why, .. } if why.contains("body")),
+                    "{kind:?} {path}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn entries_that_store_nothing_are_checked_too() {
+        for (kind, path) in [
+            (Kind::Regular, ".wh.x"),
+            (Kind::Regular, ".wh..wh..opq"),
+            (Kind::Regular, ".wh..wh.aufs"),
+            (Kind::Directory, "./"),
+            (Kind::Char, "null"),
+        ] {
+            for records in [
+                &[("size", &b"0"[..]), ("size", b"0")][..],
+                &[("size", b"+0")],
+                &[("uid", b"4294967296")],
+            ] {
+                let layer = Layer::new().pax(records);
+                refused("checked", vec![layer.add(kind, path, "", b"", |_| {})]);
+            }
+            let layer = Layer::new().add(kind, path, "", b"", |h| {
+                h.as_old_mut().gid = *b"garbled\0";
+            });
+            refused("checked-header", vec![layer]);
+        }
+    }
+
+    #[test]
+    fn following_links_is_charged_by_what_is_read() {
+        for pad in ["./", "/", "../"] {
+            let target = format!("{}d", pad.repeat(4000 / pad.len()));
+            let base = Layer::new()
+                .dir("d/")
+                .symlink("plain", "d")
+                .pax(&[("linkpath", target.as_bytes())])
+                .symlink("padded", "");
+            let (_spool, tree) = tree("link-charge", vec![base]);
+            let mut tree = tree.expect("base");
+            tree.max_bytes = tree.bytes + 3000;
+            tree.apply(&*Layer::new().symlink("plain/f", "x").bytes())
+                .expect("a short target is cheap");
+            let result = tree.apply(&*Layer::new().symlink("padded/f", "x").bytes());
+            assert!(
+                matches!(result, Err(Error::TooManyBytes { .. })),
+                "{pad}: {result:?}"
+            );
+            // The path asked for counts as well as what it leads through.
+            let path = "/.".repeat(1000);
+            assert!(tree.resolve(&path).expect("root").1 >= 2000);
+        }
+    }
+
+    #[test]
+    fn whole_blocks_are_charged() {
+        let cost = |layer: Layer| {
+            let (_spool, tree) = tree("blocks", vec![Layer::new().file("one", "1"), layer]);
+            let tree = tree.expect("layers");
+            tree.bytes - 4096 - "/one".len() as u64
+        };
+        let blocks = |layer| cost(layer) / 4096;
+        assert_eq!(blocks(Layer::new().file("f", "")), 0);
+        assert_eq!(blocks(Layer::new().file("f", &"x".repeat(4096))), 1);
+        assert_eq!(blocks(Layer::new().file("f", &"x".repeat(4097))), 2);
+        assert_eq!(blocks(Layer::new().hardlink("g", "one")), 1);
+        assert_eq!(blocks(Layer::new().dir("a/")), 1);
+        assert_eq!(blocks(Layer::new().file("a/b/c", "")), 2);
+        let long = "t".repeat(60);
+        assert_eq!(blocks(Layer::new().symlink("s", &long[1..])), 0);
+        assert_eq!(blocks(Layer::new().symlink("s", &long)), 1);
+        let copies = Layer::new().symlink("s", &long).hardlink("h", "s");
+        assert_eq!(blocks(copies), 2);
+    }
+
+    #[test]
+    fn a_device_removes_what_it_replaces() {
+        let base = || {
+            Layer::new()
+                .file("a/f", "1")
+                .file("b", "1")
+                .symlink("l", "a")
+        };
+        let device = |path| Layer::new().add(Kind::Char, path, "", b"", |_| {});
+        for (path, left) in [
+            ("a", &["f /b 1", "l /l a"][..]),
+            ("b", &["d /a", "f /a/f 1", "l /l a"]),
+            ("l", &["d /a", "f /a/f 1", "f /b 1"]),
+            ("l/f", &["d /a", "f /b 1", "l /l a"]),
+            ("none/x", &["d /a", "f /a/f 1", "f /b 1", "l /l a"]),
+        ] {
+            assert_eq!(listing("device-over", vec![base(), device(path)]), left);
+            let same = base().add(Kind::Block, path, "", b"", |_| {});
+            assert_eq!(listing("device-same", vec![same]), left);
+        }
+    }
+
+    #[test]
+    fn the_root_and_aufs_entries_are_skipped() {
+        let layer = Layer::new()
+            .add(Kind::Directory, "/", "", b"", |h| h.set_mode(0o700))
+            .dir(".wh..wh.plnk/")
+            .file(".wh..wh.plnk/12.34", "x")
+            .file(".wh..wh.aufs", "x")
+            .dir("./.wh..wh.orph/")
+            .file("f", "1");
+        assert_eq!(listing("aufs", vec![layer]), ["f /f 1"]);
+        let old = Layer::new().file("old", "1");
+        let opaque = Layer::new().file(".wh..wh..opq", "");
+        assert!(listing("aufs-opaque", vec![old, opaque]).is_empty());
     }
 }
