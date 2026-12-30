@@ -1479,4 +1479,23 @@ pub(crate) mod tests {
         let err = build_image(gone, &BuildOptions::default()).expect_err("no source");
         assert!(err.to_string().contains("No such file"), "{err}");
     }
+
+    #[test]
+    fn a_path_that_names_no_single_place_is_refused() {
+        for bad in ["a", "/a//b", "/a/./b", "/a/../b", "/a\0b"] {
+            let got = build_image(vec![directory(bad)], &BuildOptions::default());
+            assert!(matches!(got, Err(Error::BadPath(_))), "{bad:?}");
+        }
+        let long = format!("/{}", "x".repeat(256));
+        let got = build_image(vec![directory(&long)], &BuildOptions::default());
+        assert!(matches!(got, Err(Error::NameTooLong { len: 256 })));
+    }
+
+    fn directory(path: &str) -> Node {
+        Node::Dir {
+            path: path.into(),
+            mode: 0o755,
+            owner: Owner::new(0, 0),
+        }
+    }
 }

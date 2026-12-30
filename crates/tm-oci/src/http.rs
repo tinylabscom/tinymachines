@@ -687,4 +687,60 @@ mod tests {
         let got = response.body(9, &mut |_| panic!("a body was read"));
         assert!(matches!(got, Err(Error::Status { code: 429, .. })));
     }
+
+    fn client(loopback: Option<SocketAddr>) -> Client {
+        Client {
+            silence: Duration::from_millis(200),
+            loopback,
+        }
+    }
+
+    fn refusal(client: &Client, to: &str, within: Duration) -> String {
+        let deadline = Instant::now() + within;
+        match client.get(url(to), "*/*", None, deadline) {
+            Ok(_) => panic!("{to} answered"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_connection_that_must_not_be_made_is_refused() {
+        let minute = Duration::from_secs(60);
+        let here: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let other: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        for (client, to) in [
+            (client(None), "http://127.0.0.1:1/"),
+            (client(Some(other)), "http://127.0.0.1:1/"),
+            (client(None), "https://127.0.0.1/"),
+        ] {
+            let text = refusal(&client, to, minute);
+            assert!(text.contains("refusing to connect"), "{to}: {text}");
+        }
+        // Nothing listens on port 1.
+        let text = refusal(&client(Some(here)), "http://127.0.0.1:1/", minute);
+        assert!(text.contains("cannot download"), "{text}");
+        let text = refusal(&client(Some(here)), "http://127.0.0.1:1/", Duration::ZERO);
+        assert!(text.contains("took too long"), "{text}");
+    }
+
+    #[test]
+    fn a_silent_server_is_given_up_on() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut socket = Timed {
+            socket: TcpStream::connect(listener.local_addr().unwrap()).unwrap(),
+            silence: Duration::from_millis(50),
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
+        let _held = listener.accept().unwrap();
+        socket.write_all(b"GET").unwrap();
+        socket.flush().unwrap();
+        let error = socket.read(&mut [0]).unwrap_err();
+        assert_eq!(error.to_string(), "the server stopped sending");
+    }
+
+    #[test]
+    fn tls_is_set_up_for_a_name_that_can_have_a_certificate() {
+        assert!(tls("registry.example").is_ok());
+        assert!(tls("not a name").is_err());
+    }
 }

@@ -234,3 +234,101 @@ impl From<std::io::Error> for Error {
         Error::Io(error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn every_error_says_what_is_wrong() {
+        let io = || std::io::Error::other("disk on fire");
+        let path = || "/p".to_owned();
+        let host = || "registry".to_owned();
+        for (error, part) in [
+            (Error::InvalidReference("no tag".into()), "no tag"),
+            (Error::TooLarge { blocks: 7 }, "7 blocks"),
+            (Error::DiskTooLarge { len: 7, limit: 6 }, "7 bytes"),
+            (Error::FileTooFragmented { ino: 7, extents: 9 }, "9 extents"),
+            (Error::MissingParent(path()), "no parent"),
+            (Error::BadPath(path()), "bad path"),
+            (Error::NotADirectory(path()), "not a directory"),
+            (Error::DuplicatePath(path()), "duplicate"),
+            (Error::NameTooLong { len: 300 }, "300 bytes"),
+            (Error::TooManySubdirectories { ino: 7 }, "subdirectories"),
+            (Error::BadHardLink(path()), "hard link"),
+            (Error::TooManyNames { ino: 7 }, "too many names"),
+            (
+                Error::HostFileChanged {
+                    path: path().into(),
+                    error: Some(io()),
+                },
+                "disk on fire",
+            ),
+            (
+                Error::HostFileChanged {
+                    path: path().into(),
+                    error: None,
+                },
+                "changed",
+            ),
+            (Error::FileTooLarge { len: 7 }, "too large"),
+            (Error::BadSymlinkTarget { len: 0 }, "symlink"),
+            (Error::BadConfig("no command"), "no command"),
+            (
+                Error::UnsupportedLayer {
+                    media_type: "x/zstd".into(),
+                },
+                "x/zstd",
+            ),
+            (Error::BadLayer(io()), "disk on fire"),
+            (
+                Error::BadEntry {
+                    path: path(),
+                    why: "a device",
+                },
+                "a device",
+            ),
+            (Error::PathTooLong { len: 5000 }, "5000"),
+            (Error::TooManyEntries { limit: 7 }, "more than 7"),
+            (Error::TooManyBytes { limit: 7 }, "over 7 bytes"),
+            (
+                Error::Unreachable {
+                    host: host(),
+                    error: io(),
+                },
+                "disk on fire",
+            ),
+            (
+                Error::Forbidden {
+                    host: host(),
+                    why: "not HTTPS",
+                },
+                "not HTTPS",
+            ),
+            (
+                Error::Status {
+                    host: host(),
+                    code: 500,
+                },
+                "HTTP 500",
+            ),
+            (Error::BadResponse("body too long"), "body too long"),
+            (
+                Error::WrongDigest {
+                    expected: "sha256:ab".into(),
+                },
+                "sha256:ab",
+            ),
+            (
+                Error::NoPlatform {
+                    arch: "arm64".into(),
+                },
+                "linux/arm64",
+            ),
+            (Error::from(io()), "disk on fire"),
+        ] {
+            let text = error.to_string();
+            assert!(text.contains(part), "{text}");
+        }
+    }
+}
