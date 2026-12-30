@@ -37,9 +37,8 @@ impl Packs {
         pack_names(config, &self.packs)?;
         for pack in self.packs.iter().filter(|p| !p.ends_with(".tinypack")) {
             add_published_pack(pack, config, &mut |url, size| {
-                if matches!(output, Output::Text) {
-                    let megabytes = size / 1_000_000;
-                    eprintln!("Downloading pack {pack} ({megabytes} MB) from {url}");
+                if let Some(message) = downloading(pack, url, size, output) {
+                    eprintln!("{message}");
                 }
             })?;
         }
@@ -64,6 +63,13 @@ impl Packs {
         }
         Ok(names)
     }
+}
+
+/// What a person is told before a pack is fetched.
+fn downloading(pack: &str, url: &str, size: u64, output: Output) -> Option<String> {
+    let megabytes = size / 1_000_000;
+    matches!(output, Output::Text)
+        .then(|| format!("Downloading pack {pack} ({megabytes} MB) from {url}"))
 }
 
 /// Trust on first use: only a person at a terminal can say yes.
@@ -291,6 +297,16 @@ fn owner_backend(config: &[u8], root: &Path) -> Result<LocalBackend, Error> {
 mod tests {
     use super::*;
     use tm_client::FirecrackerSandbox;
+
+    #[test]
+    fn only_a_person_is_told_of_a_download() {
+        let told = downloading("python", "https://a/p", 67_119_290, Output::Text);
+        assert_eq!(
+            told.as_deref(),
+            Some("Downloading pack python (67 MB) from https://a/p")
+        );
+        assert!(downloading("python", "https://a/p", 1, Output::Json).is_none());
+    }
 
     #[test]
     fn the_owner_config_pins_the_vmm_for_what_it_builds() {

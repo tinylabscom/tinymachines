@@ -226,7 +226,7 @@ mod tests {
     #[test]
     fn a_whole_file_and_a_redirect_are_read() {
         for response in [
-            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npack",
+            "HTTP/1.1 200 OK\r\nServer: any\r\nContent-Length: 4\r\n\r\npack",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npack\r\n0\r\n\r\n",
         ] {
             let (result, out) = answer(response);
@@ -243,6 +243,8 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\npacks",
             "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npa",
             "HTTP/1.1 200 OK\r\n\r\npack",
+            "HTTP/1.1 200 OK\r\nnot a header\r\n\r\npack",
+            "HTTP/2 200\r\n\r\npack",
             "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\npack",
             "HTTP/1.1 302 Found\r\n\r\n",
         ] {
