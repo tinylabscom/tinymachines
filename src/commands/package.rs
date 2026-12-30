@@ -1,6 +1,7 @@
 //! File and process boundary for development package commands.
 
 use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write as _};
@@ -10,9 +11,9 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use serde_json::json;
 use tm_client::{
-    Client, Encoding, GuestArch, GuestTarget, MAX_MEMBER_BYTES, MailboxBodyType, MailboxContract,
-    PackContents, PackResources, PackSeal, PackageDigest, ProgramSelection, Role, TrustSource,
-    VerifiedPackage, read_bounded,
+    Application, Client, Encoding, GuestArch, GuestTarget, MAX_MEMBER_BYTES, MailboxBodyType,
+    MailboxContract, PackContents, PackResources, PackSeal, PackageDigest, Program,
+    ProgramSelection, Role, TrustSource, VerifiedPackage, read_bounded,
 };
 
 use crate::{error::Error, local, output::Output};
@@ -79,8 +80,17 @@ enum Command {
 struct SealArgs {
     /// Linux program for the base's architecture, or a `#!` script whose
     /// interpreter is on a software disk.
-    #[arg(long)]
-    program: PathBuf,
+    #[arg(long, conflicts_with = "words", required_unless_present = "words")]
+    program: Option<PathBuf>,
+    /// A value the application accepts. Anyone holding the sealed machine can
+    /// read it, so never a credential.
+    #[arg(
+        long = "env",
+        value_name = "NAME=VALUE",
+        requires = "words",
+        conflicts_with = "program"
+    )]
+    env: Vec<String>,
     /// Override the local operator's owner-build.toml.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -95,6 +105,10 @@ struct SealArgs {
     memory_mib: Option<NonZeroU32>,
     /// New .tinymachine path (must not already exist).
     output: PathBuf,
+    /// After `--`, in place of --program: an application a `--pack` declares
+    /// and its arguments. Anyone holding the sealed machine can read them.
+    #[arg(last = true, value_name = "APPLICATION")]
+    words: Vec<OsString>,
 }
 
 impl SealArgs {
@@ -107,8 +121,15 @@ impl SealArgs {
             #[cfg(not(unix))]
             None => return Err("pass --config".into()),
         };
+        let program = self.program.as_deref().map_or_else(
+            || Program::Words {
+                words: &self.words,
+                env: &self.env,
+            },
+            Program::File,
+        );
         let mut sealed = Client::local().seal_program(
-            &self.program,
+            program,
             &config,
             ProgramSelection {
                 memory_mib: self.memory_mib,
@@ -175,6 +196,9 @@ struct SealPackArgs {
     /// Memory the software cannot run without.
     #[arg(long)]
     minimum_memory_mib: Option<NonZeroU32>,
+    /// TOML file of `[[application]]` tables naming the programs on the disk.
+    #[arg(long, value_name = "FILE")]
+    applications: Option<PathBuf>,
     /// New pack path (must not already exist).
     output: PathBuf,
 }
@@ -197,6 +221,18 @@ fn body_type(value: &str) -> Result<MailboxBodyType, &'static str> {
         .ok_or("expected empty or utf8")
 }
 
+fn read_applications(path: &Path) -> Result<Vec<Application>, Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        application: Vec<Application>,
+    }
+    let bytes = read_bounded(path, 64 * 1024)?;
+    let file: File = toml::from_str(std::str::from_utf8(&bytes)?)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(file.application)
+}
+
 impl SealPackArgs {
     fn run(self, format: Output) -> Result<(), Error> {
         local::unused_output(&self.output)?;
@@ -205,8 +241,15 @@ impl SealPackArgs {
             (None, Some(disk)) => PackContents::SoftwareDisk(disk),
             _ => return Err("name one of --rootfs and --disk".into()),
         };
+        let applications = self
+            .applications
+            .as_deref()
+            .map(read_applications)
+            .transpose()?
+            .unwrap_or_default();
         let mut sealed = Client::local().seal_pack(
             &PackSeal {
+                applications: &applications,
                 name: &self.name,
                 publisher: &self.publisher,
                 arch: self.arch,

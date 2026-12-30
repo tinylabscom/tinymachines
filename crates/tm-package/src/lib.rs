@@ -3,6 +3,7 @@
 mod archive;
 mod error;
 pub mod pack;
+pub mod record;
 mod trust;
 
 use std::{fmt, str::FromStr};

@@ -236,6 +236,21 @@ Silicon and Linux:
 tinymachine machine run --pack ./python.tinypack -- main.py
 ```
 
+A pack can also declare applications, which run without a script. The first word
+after `--` names one and the rest are its arguments:
+
+```sh
+tinymachine machine run --pack ./python.tinypack -- python -c 'print(1)'
+tinymachine package seal --pack python app.tinymachine -- python -c 'print(1)'
+```
+
+A script sharing an application's name is written `./NAME`, and `PACK:NAME`
+picks between two packs. `--env NAME=VALUE` gives a value the application
+accepts. Arguments and values are stored in the machine, where anyone holding it
+can read them, so never pass a credential. A publisher declares applications with
+`package seal-pack --applications FILE`, a TOML list of `[[application]]`
+tables. No published pack declares one yet.
+
 It adds the pack, seals the script with it, signs the machine with this
 machine's key and runs it. A publisher not yet trusted here is shown with its
 key's full SHA-384, and trusted only if you answer `y`; compare it with the ID

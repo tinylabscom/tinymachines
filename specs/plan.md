@@ -2359,6 +2359,13 @@ The guest startup change comes first, because the rest depends on it.
   `tools/boot-bundle/guest-init.c`. Same-named packs from two publishers refuse
   until disk names and mount paths carry the publisher. Pull request #222 changes the same file and
   the kernel build, so land it first.
+  Done in the guest, manifest and command line (design:
+  `specs/plans/pack-applications.md`); open until the bases are signed. The
+  `@linux` application scenario passed on Firecracker x86_64 and arm64. Launch
+  timing on a Raspberry Pi 5, `main` against the change, two alternating rounds
+  of 100: median ready 122/124 ms against 126/125 ms cold fresh, 66/63 against
+  62/63 ms cold repeat, 24/28 against 28/27 ms warm. Both had occasional slow
+  launches.
 - [ ] Change the signed pack manifest once, before outside publishers exist.
   It declares named applications (command, whether it takes arguments, and the
   environment names it accepts; none by default, official packs included), what
