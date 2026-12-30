@@ -15,7 +15,7 @@
 - The guest never reads a manifest. The boot protocol does not change.
 - A run that names no application behaves as today.
 - A pack without applications encodes byte for byte as today; published packs keep verifying.
-- Record: the image launch record's layout under the magic `TMRUN01\0` (see the design). `argv[0]` is `/software/PACK/PROGRAM`. Limits: 64 KiB, 256 arguments, 256 environment values. Tasks 2 and 3 below show the earlier layout.
+- Record: the image launch record's layout under the magic `TMRUN01\0` (see the design). `argv[0]` is `/software/PACK/PROGRAM`. Limits: Linux's own (see the design). Tasks 2 and 3 below show the earlier layout.
 - No new dependency. No launch gets slower.
 - Help text says arguments and environment are readable by anyone who holds the built file.
 - Each new command form gets a passing and a refusing scenario (HVF, Firecracker x86_64 and arm64).

@@ -35,6 +35,8 @@ pub enum Error {
     Name,
     /// Declared or observed input or expansion exceeds bounds.
     Limit,
+    /// More arguments and environment than Linux passes to a program.
+    ArgumentsTooLong,
     /// Stored or decoded bytes do not match the signed inventory.
     Integrity,
     /// Invalid, incomplete, or non-single zlib stream.
@@ -61,6 +63,9 @@ impl fmt::Display for Error {
             Self::Target => "incompatible guest target",
             Self::Name => "unsafe or duplicate package member name",
             Self::Limit => "package size limit exceeded",
+            Self::ArgumentsTooLong => {
+                "too long for Linux: arguments and environment take at most 2 MiB in all, and under 128 KiB each"
+            }
             Self::Integrity => "package artifact integrity mismatch",
             Self::Encoding => "invalid package member compression",
             Self::Signing => "development package signing failed",

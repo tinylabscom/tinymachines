@@ -327,12 +327,10 @@ static int deny_vsock(void)
  * "TMIMAGE1" | u32 uid | u32 gid | u16 argc | u16 envc | cwd | argv | env
  * A pack's application is the same record under "TMRUN01\0": it runs as any
  * program does, so its IDs and directory are unused. */
-enum { image_max_bytes = 65536, image_max_strings = 256 };
 struct image_launch {
     uint32_t uid, gid;
     char *cwd;
-    char *argv[image_max_strings + 1];
-    char *envp[image_max_strings + 1];
+    char **argv, **envp; /* one allocated list, each half ended by a NULL */
 };
 
 /* 0, or -1 if the record breaks the format. Pointers point into `bytes`. */
@@ -340,11 +338,11 @@ static int parse_launch(const char *magic, unsigned char *bytes, size_t size,
                         struct image_launch *out)
 {
     enum { head = 8 + 4 + 4 + 2 + 2 };
-    if (size < head || size > image_max_bytes || memcmp(bytes, magic, 8) != 0)
+    if (size < head || size > max_app_bytes || memcmp(bytes, magic, 8) != 0)
         return -1;
     uint32_t argc = (uint32_t)bytes[16] << 8 | bytes[17];
     uint32_t envc = (uint32_t)bytes[18] << 8 | bytes[19];
-    if (argc == 0 || argc > image_max_strings || envc > image_max_strings)
+    if (argc == 0 || (size_t)argc + envc >= size - head) /* each takes a byte */
         return -1;
     memset(out, 0, sizeof(*out)); /* the lists end in NULL */
     out->uid = (uint32_t)bytes[8] << 24 | (uint32_t)bytes[9] << 16 |
@@ -354,11 +352,18 @@ static int parse_launch(const char *magic, unsigned char *bytes, size_t size,
     /* setresuid and setresgid read -1 as "leave unchanged": it would stay root. */
     if (out->uid == UINT32_MAX || out->gid == UINT32_MAX)
         return -1;
+    char **list = calloc((size_t)argc + envc + 2, sizeof(*list));
+    if (list == NULL)
+        return -1;
+    out->argv = list;
+    out->envp = list + argc + 1;
     size_t at = head;
     for (uint32_t i = 0; i < 1 + argc + envc; i++) {
         unsigned char *end = memchr(bytes + at, '\0', size - at);
-        if (end == NULL)
+        if (end == NULL) {
+            free(list);
             return -1;
+        }
         char *string = (char *)bytes + at;
         if (i == 0)
             out->cwd = string;
@@ -368,12 +373,21 @@ static int parse_launch(const char *magic, unsigned char *bytes, size_t size,
             out->envp[i - 1 - argc] = string;
         at = (size_t)(end - bytes) + 1;
     }
-    return at == size && out->cwd[0] == '/' ? 0 : -1;
+    if (at == size && out->cwd != NULL && out->cwd[0] == '/')
+        return 0;
+    free(list);
+    return -1;
 }
 
-static int parse_image_launch(unsigned char *bytes, size_t size, struct image_launch *out)
+/* The record in `fd`, parsed where it is mapped. */
+static int load_launch(const char *magic, int fd, struct image_launch *out)
 {
-    return parse_launch("TMIMAGE1", bytes, size, out);
+    struct stat file;
+    if (fstat(fd, &file) != 0 || file.st_size <= 0 || file.st_size > max_app_bytes)
+        return -1;
+    void *bytes = mmap(NULL, (size_t)file.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    return bytes == MAP_FAILED ? -1 :
+           parse_launch(magic, bytes, (size_t)file.st_size, out);
 }
 
 /* The verified disk an image program sees as `/`, and where its root is built. */
@@ -529,10 +543,8 @@ static void exec_image(const struct image_launch *launch)
 static void exec_app(int fd)
 {
     if (is_image_launch(fd)) {
-        static unsigned char record[image_max_bytes + 1];
         struct image_launch launch;
-        ssize_t size = pread(fd, record, sizeof(record), 0);
-        if (size < 0 || parse_image_launch(record, (size_t)size, &launch) != 0)
+        if (load_launch("TMIMAGE1", fd, &launch) != 0)
             _exit(126);
         exec_image(&launch);
     }
@@ -543,11 +555,9 @@ static void exec_app(int fd)
     char magic[8];
     if (pread(fd, magic, sizeof(magic), 0) == (ssize_t)sizeof(magic) &&
         memcmp(magic, "TMRUN01", sizeof(magic)) == 0) {
-        static unsigned char record[image_max_bytes + 1];
         static const char root[] = SOFTWARE_ROOT "/";
         struct image_launch launch;
-        ssize_t size = pread(fd, record, sizeof(record), 0);
-        if (size >= 0 && parse_launch("TMRUN01", record, (size_t)size, &launch) == 0 &&
+        if (load_launch("TMRUN01", fd, &launch) == 0 &&
             strncmp(launch.argv[0], root, sizeof(root) - 1) == 0)
             execve(launch.argv[0], launch.argv, launch.envp);
         _exit(126); /* a record is never started any other way */

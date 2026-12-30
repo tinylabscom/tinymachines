@@ -107,8 +107,10 @@ count (16-bit), all big endian, then NUL-terminated strings: the directory (`/`)
 `argv[0]` as `/software/PACK/PROGRAM`, the arguments, then `NAME=VALUE`. The IDs
 and directory are unused: an application runs as any program does.
 
-One function owns the format. Its limits are the parser's, 64 KiB and 256
-arguments and 256 environment values, and sealing refuses more. The
+One function owns the format. It has no limit of its own: sealing refuses what
+Linux would not pass to a program (a string of 128 KiB or more, or 2 MiB in all)
+and the counts past 16 bits. The guest reads any record up to its 4 MiB program
+limit, for image records too. The
 record takes the program's place, so its digest is what `package seal` reports
 as `program`. `application` and receipts are unchanged.
 
