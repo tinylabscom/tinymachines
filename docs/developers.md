@@ -34,7 +34,8 @@ tinymachine machine run hello                  # build it and run it
 echo hi | tinymachine machine run hello        # with that on its stdin
 ```
 
-`run` takes a project folder or a signed `.tinymachine` file. A name ending in
+`run` takes a project folder, a signed `.tinymachine` file or a public image
+name. A name ending in
 `.tinymachine` is always verified as a file, even if it is a directory. Given a
 folder, it
 builds the project, signs it with this machine's own signer, keeps only the

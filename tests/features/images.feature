@@ -7,6 +7,7 @@ Scenario: public image: two tags of one image each run on their own disk
   Then it exits with status "7"
   And the output contains "Pulling alpine:3.20"
   And the output contains "no publisher's signature was checked"
+  And the output contains "Running image alpine:3.20 (sha256:"
   And the output contains "3.20."
   When I pipe "script" into "machine run alpine:3.21 --config ${image_config}"
   Then it exits with status "7"
@@ -14,6 +15,7 @@ Scenario: public image: two tags of one image each run on their own disk
   When I pipe "script" into "machine run alpine:3.20 --config ${image_config}"
   Then it exits with status "7"
   And the output contains "3.20."
+  And the output contains "Running image alpine:3.20 (sha256:"
   And the output does not contain "Pulling"
 
 Scenario: public image: Python reads its program from the input

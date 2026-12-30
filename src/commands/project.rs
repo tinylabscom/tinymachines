@@ -204,11 +204,11 @@ pub(super) fn run_image(
         }
     })
     .map_err(|error| not_an_image(name, error))?;
-    if asked && matches!(output, Output::Text) {
-        eprintln!(
-            "Pulled {}\nIt is what the registry names, but no publisher's signature was checked.",
-            image.digest
-        );
+    if matches!(output, Output::Text) {
+        eprintln!("Running image {name} ({})", image.digest);
+        if asked {
+            eprintln!("It is what the registry names, but no publisher's signature was checked.");
+        }
     }
     let built = Client::local().seal_image(&image, &config)?;
     launch_built(built, None, &config, input, output)
@@ -223,6 +223,9 @@ fn not_an_image(name: &str, error: tm_oci::Error) -> Error {
             ..
         } => {
             format!("{name:?} is neither a file or folder here nor a public image: {error}").into()
+        }
+        tm_oci::Error::Status { code: 429, .. } => {
+            format!("{error}: the registry limits anonymous downloads; try again later").into()
         }
         error => error.into(),
     }
@@ -440,6 +443,9 @@ mod tests {
         }
         // The registry's own trouble says nothing about the name.
         assert!(!answered(500).contains("neither"));
+        let limited = answered(429);
+        assert!(limited.contains("429"), "{limited}");
+        assert!(limited.contains("try again later"), "{limited}");
     }
 
     #[test]

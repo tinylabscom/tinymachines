@@ -1,6 +1,6 @@
 //! Turns an image name into a disk and a launch record, kept in a cache.
 //!
-//! The cache holds `<manifest digest>/{root.ext4,record}`, where `tm-client` adds
+//! The cache holds, under [`FORMAT`], `<manifest digest>/{root.ext4,record}`, where `tm-client` adds
 //! the disk it signed as `root.tinypack`, and in `refs` the
 //! digest each name and architecture last led to. Both are renamed into place
 //! whole. `partial` is the pull under way, by whoever holds `lock`.
@@ -18,6 +18,9 @@ use crate::reference::validate_digest;
 use crate::registry::sha256;
 use crate::{Error, ImageReference, PlatformDescriptor, Registry, Tree, launch_record};
 
+/// The cache's directory for what this converter makes. Raise it after a fix that
+/// must reach images already cached.
+const FORMAT: &str = "v1";
 /// The longest disk [`pull`] makes: `tm-client` checks it is what a machine takes.
 pub const MAX_DISK: u64 = 512 << 20;
 /// Most bytes all layers may unpack to. Over what [`Tree`] accepts, headers
@@ -65,6 +68,8 @@ fn pull_from(
     max_disk: u64,
     asking: impl FnOnce(),
 ) -> Result<Image, Error> {
+    make_private(cache)?;
+    let cache = &cache.join(FORMAT);
     make_private(cache)?;
     let refs = cache.join("refs");
     private_dir(&refs)?;
@@ -350,13 +355,17 @@ mod tests {
             )
         }
 
+        fn root(&self) -> PathBuf {
+            self.cache.0.join(FORMAT)
+        }
+
         fn requests(&self) -> usize {
             self.server.requests.lock().unwrap().len()
         }
 
         /// Names in the cache, apart from its two fixed ones.
         fn entries(&self) -> Vec<String> {
-            std::fs::read_dir(&self.cache.0)
+            std::fs::read_dir(self.root())
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name().into_string().unwrap())
                 .filter(|name| name != "lock" && name != "refs")
@@ -425,10 +434,12 @@ mod tests {
         assert!(got.record.starts_with(b"TMIMAGE1"));
         assert!(got.record[20..].starts_with(b"/w\0/f\0"));
         assert_eq!(got.digest, digest);
-        assert_eq!(got.disk, world.cache.0.join(&digest).join("root.ext4"));
+        assert_eq!(got.disk, world.root().join(&digest).join("root.ext4"));
         assert_eq!(world.entries(), [digest]);
-        let mode = std::fs::metadata(&world.cache.0).unwrap().permissions();
-        assert_eq!(mode.mode() & 0o777, 0o700);
+        for dir in [&world.cache.0, &world.root()] {
+            let mode = std::fs::metadata(dir).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o777, 0o700);
+        }
     }
 
     #[test]
@@ -482,7 +493,7 @@ mod tests {
         assert!(matches!(got, Err(Error::WrongDigest { .. })), "{got:?}");
         assert_eq!(world.entries(), [""; 0]);
         assert_eq!(
-            std::fs::read_dir(world.cache.0.join("refs"))
+            std::fs::read_dir(world.root().join("refs"))
                 .unwrap()
                 .count(),
             0
@@ -502,7 +513,7 @@ mod tests {
         let (files, digest) = simple("1");
         let world = World::new("killed", files);
         let good = world.pull("a/b", "arm64", false).unwrap();
-        let partial = world.cache.0.join("partial/spool");
+        let partial = world.root().join("partial/spool");
         std::fs::create_dir_all(&partial).unwrap();
         std::fs::write(partial.join("0"), "stale").unwrap();
         std::fs::remove_file(&good.disk).unwrap();
@@ -510,7 +521,7 @@ mod tests {
         assert!(good.disk.exists());
         assert_eq!(world.entries(), [digest]);
         // A reference is used as a path only if it is a digest.
-        for file in std::fs::read_dir(world.cache.0.join("refs")).unwrap() {
+        for file in std::fs::read_dir(world.root().join("refs")).unwrap() {
             std::fs::write(file.unwrap().path(), "../elsewhere").unwrap();
         }
         assert_eq!(world.pull("a/b", "arm64", false).unwrap(), good);
@@ -607,6 +618,11 @@ mod tests {
             let got = world.pull("a/b", "arm64", false);
             assert!(matches!(got, Err(Error::Io(_))), "{got:?}");
         }
+        std::fs::set_permissions(&world.cache.0, PermissionsExt::from_mode(0o700)).unwrap();
+        std::fs::create_dir(world.root()).unwrap();
+        std::fs::set_permissions(world.root(), PermissionsExt::from_mode(0o755)).unwrap();
+        let got = world.pull("a/b", "arm64", false);
+        assert!(matches!(got, Err(Error::Io(_))), "{got:?}");
         assert_eq!(world.requests(), 0);
     }
 
@@ -617,7 +633,7 @@ mod tests {
         let entry = got.disk.parent().unwrap();
         let mode = |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o777;
         assert_eq!(mode(entry), 0o700);
-        assert_eq!(mode(&world.cache.0.join("refs")), 0o700);
+        assert_eq!(mode(&world.root().join("refs")), 0o700);
         // As an earlier pull under umask 002 left it, found by name and by digest.
         let requests = world.requests();
         for fresh in [false, true] {
