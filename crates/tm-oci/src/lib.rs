@@ -61,6 +61,13 @@ pub enum Error {
         /// Inode of the directory.
         ino: u32,
     },
+    /// The target of the hard link at this path is not a regular file's node.
+    BadHardLink(String),
+    /// A file has more names than its link count can record.
+    TooManyNames {
+        /// Inode of the file.
+        ino: u32,
+    },
     /// A spooled file could not be read at the length it was planned with.
     HostFileChanged {
         /// The host file.
@@ -119,6 +126,10 @@ impl std::fmt::Display for Error {
             Error::TooManySubdirectories { ino } => {
                 write!(f, "directory inode {ino} has too many subdirectories")
             }
+            Error::BadHardLink(path) => {
+                write!(f, "hard link {path:?} does not point at a regular file")
+            }
+            Error::TooManyNames { ino } => write!(f, "file inode {ino} has too many names"),
             Error::HostFileChanged { path, error } => {
                 write!(f, "host file {path:?} changed or became unreadable")?;
                 match error {

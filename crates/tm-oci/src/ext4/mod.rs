@@ -31,6 +31,8 @@ const MAX_FILE_LEN: u64 = i32::MAX as u64;
 const BLOCK_SIZE_USIZE: usize = BLOCK_SIZE as usize;
 const INODE_SIZE: u16 = 256;
 const EXT4_MAGIC: u16 = 0xEF53;
+/// No inode has this number.
+const NO_INO: u32 = 0;
 const ROOT_INO: u32 = 2;
 const FIRST_INO: u32 = 11;
 const EXTENT_MAGIC: u16 = 0xF30A;
@@ -99,6 +101,13 @@ pub enum Node {
         /// Owning uid and gid.
         owner: Owner,
     },
+    /// Another name for a regular file: one inode, one copy of the contents.
+    HardLink {
+        /// Path inside the image.
+        path: String,
+        /// Path of the file's own node, which is not another hard link.
+        target: String,
+    },
 }
 
 /// The uid and gid an inode is owned by. ext4 splits each into two 16-bit
@@ -153,15 +162,8 @@ impl Node {
         match self {
             Node::Dir { path, .. }
             | Node::FileFromHost { path, .. }
-            | Node::Symlink { path, .. } => path,
-        }
-    }
-
-    fn owner(&self) -> Owner {
-        match self {
-            Node::Dir { owner, .. }
-            | Node::FileFromHost { owner, .. }
-            | Node::Symlink { owner, .. } => *owner,
+            | Node::Symlink { path, .. }
+            | Node::HardLink { path, .. } => path,
         }
     }
 }
@@ -336,17 +338,20 @@ where
         .collect::<Result<_, Error>>()?;
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
 
-    // 2. Assign inode numbers: root=2, then FIRST_INO.. in sorted order.
+    // 2. Assign inode numbers: root=2, then FIRST_INO.. in sorted order. A hard
+    //    link has none of its own, so nothing can link to it or be inside it.
     let mut ino_of: BTreeMap<String, u32> = BTreeMap::new();
     ino_of.insert("/".to_string(), ROOT_INO);
     let mut next = FIRST_INO;
-    for (path, _) in &sorted {
+    for (path, node) in &sorted {
+        let linked = matches!(node, Node::HardLink { .. });
+        let ino = if linked { NO_INO } else { next };
         // `ino_of` already holds "/" → ROOT_INO, so a node re-claiming root or
         // any repeated path collides here and is refused before layout.
-        if ino_of.insert(path.clone(), next).is_some() {
+        if ino_of.insert(path.clone(), ino).is_some() {
             return Err(Error::DuplicatePath(path.clone()));
         }
-        next += 1;
+        next += u32::from(!linked);
     }
     let inode_high = next;
 
@@ -370,16 +375,21 @@ where
     // Collected here so step 4 can validate and wire the tree without
     // re-walking the node list, which step 3 consumes.
     let mut child_edges: Vec<ChildEdge> = Vec::with_capacity(sorted.len());
+    let mut links: Vec<(String, u32, String)> = Vec::new();
     for (path, node) in sorted {
         let ino = ino_of[&path];
         let parent_ino = *ino_of
             .get(&parent_of(&path))
             .ok_or_else(|| Error::MissingParent(path.clone()))?;
-        let owner = node.owner();
-        let (kind, mode, source, symlink_target, size, ft) = match node {
-            Node::Dir { mode, .. } => (
+        let (kind, mode, owner, source, symlink_target, size, ft) = match node {
+            Node::HardLink { target, .. } => {
+                links.push((path, parent_ino, target));
+                continue;
+            }
+            Node::Dir { mode, owner, .. } => (
                 Kind::Dir,
                 S_IFDIR | (mode & 0o7777),
+                owner,
                 None,
                 None,
                 0u64,
@@ -389,10 +399,15 @@ where
                 return Err(Error::FileTooLarge { len });
             }
             Node::FileFromHost {
-                mode, source, len, ..
+                mode,
+                source,
+                len,
+                owner,
+                ..
             } => (
                 Kind::File,
                 S_IFREG | (mode & 0o7777),
+                owner,
                 Some((source, len as usize)),
                 None,
                 len,
@@ -405,11 +420,12 @@ where
             {
                 return Err(Error::BadSymlinkTarget { len: target.len() });
             }
-            Node::Symlink { target, .. } => {
+            Node::Symlink { target, owner, .. } => {
                 let size = target.len() as u64;
                 (
                     Kind::Symlink,
                     S_IFLNK | 0o777,
+                    owner,
                     None,
                     Some(target),
                     size,
@@ -449,14 +465,35 @@ where
         .enumerate()
         .map(|(i, p)| (p.ino, i))
         .collect();
+    for (path, parent, target) in links {
+        let file = ino_of
+            .get(&normalize(&target)?)
+            .and_then(|ino| index.get(ino))
+            .map(|&i| &mut planned[i])
+            .filter(|file| file.kind == Kind::File);
+        let Some(file) = file else {
+            return Err(Error::BadHardLink(path));
+        };
+        if file.links >= MAX_LINKS {
+            return Err(Error::TooManyNames { ino: file.ino });
+        }
+        file.links += 1;
+        child_edges.push(ChildEdge {
+            parent,
+            name: leaf_name(&path),
+            child: file.ino,
+            ft: FT_FILE,
+            path,
+        });
+    }
     for edge in child_edges {
         // The parent must be a directory. A file/symlink parent would leave this
         // node orphaned (no dirent references it), so refuse rather than emit an
         // unreachable inode. Root (ROOT_INO) is always a directory.
-        let pi = index[&edge.parent];
-        if planned[pi].kind != Kind::Dir {
+        let parent = index.get(&edge.parent).copied();
+        let Some(pi) = parent.filter(|&pi| planned[pi].kind == Kind::Dir) else {
             return Err(Error::NotADirectory(edge.path));
-        }
+        };
         planned[pi].children.push((edge.name, edge.child, edge.ft));
         if edge.ft == FT_DIR {
             if planned[pi].links >= MAX_LINKS {
@@ -1272,6 +1309,133 @@ pub(crate) mod tests {
             matches!(got, Err(Error::TooManySubdirectories { .. })),
             "{got:?}"
         );
+    }
+
+    fn hardlink(path: &str, target: &str) -> Node {
+        Node::HardLink {
+            path: path.into(),
+            target: target.into(),
+        }
+    }
+
+    /// Where an inode of the first group is in the image.
+    fn inode_at(image: &[u8], ino: u32) -> usize {
+        let block = super::BLOCK_SIZE_USIZE;
+        u32_at(image, block + 0x08) as usize * block
+            + (ino as usize - 1) * super::INODE_SIZE as usize
+    }
+
+    /// The first block of an inode with inline extents.
+    fn first_block(image: &[u8], ino: u32) -> usize {
+        u32_at(image, inode_at(image, ino) + 0x28 + 12 + 8) as usize * super::BLOCK_SIZE_USIZE
+    }
+
+    /// `(name, inode, type)` of each entry in a one-block directory, less the dots.
+    fn entries(image: &[u8], ino: u32) -> Vec<(String, u32, u8)> {
+        let block = first_block(image, ino);
+        let mut found = Vec::new();
+        let mut at = block;
+        while at < block + super::BLOCK_SIZE_USIZE {
+            let name = &image[at + 8..at + 8 + image[at + 6] as usize];
+            let name = String::from_utf8(name.to_vec()).expect("utf-8 name");
+            found.push((name, u32_at(image, at), image[at + 7]));
+            at += u16_at(image, at + 4) as usize;
+        }
+        found.split_off(2)
+    }
+
+    #[test]
+    fn two_names_share_one_inode_and_its_data() {
+        let spool = Spool::new("two-names");
+        let data = [7; 3 * super::BLOCK_SIZE_USIZE];
+        let file = spool.file("/m", &data);
+        let alone = build_image(vec![file.clone()], &BuildOptions::default()).expect("one name");
+        // One name sorts before the file, one after.
+        let mut nodes = vec![hardlink("/a", "/m"), file, hardlink("/z", "/m")];
+        let image = build_image(nodes.clone(), &BuildOptions::default()).expect("three names");
+        assert_eq!(image.len(), alone.len());
+        let ino = super::FIRST_INO;
+        assert_eq!(
+            entries(&image, super::ROOT_INO),
+            ["a", "m", "z"].map(|name| (name.to_owned(), ino, super::FT_FILE))
+        );
+        let start = first_block(&image, ino);
+        assert_eq!(&image[start..start + data.len()], &data);
+        nodes.reverse();
+        let reversed = build_image(nodes, &BuildOptions::default()).expect("reversed");
+        assert_eq!(image, reversed);
+    }
+
+    #[test]
+    fn link_count_matches_names() {
+        let spool = Spool::new("link-count");
+        let nodes = vec![
+            spool.file("/linked", b"1"),
+            spool.file("/single", b"2"),
+            dir("/d".into()),
+            hardlink("/d/x", "/linked"),
+            hardlink("/y", "/linked"),
+        ];
+        let image = build_image(nodes, &BuildOptions::default()).expect("image");
+        let links: Vec<_> = entries(&image, super::ROOT_INO)
+            .into_iter()
+            .map(|(name, ino, _)| (name, u16_at(&image, inode_at(&image, ino) + 0x1A)))
+            .collect();
+        let expected = [("d", 2), ("linked", 3), ("single", 1), ("y", 3)];
+        assert_eq!(
+            links,
+            expected.map(|(name, count)| (name.to_owned(), count))
+        );
+        // The file and 64,999 links are 65,000 names, the most ext4 counts.
+        for (links, ok) in [(64_999, true), (65_000, false)] {
+            let mut nodes = vec![spool.file("/f", b"1")];
+            nodes.extend((0..links).map(|i| hardlink(&format!("/{i}"), "/f")));
+            let got = emit_image(nodes, &BuildOptions::default(), |_, _| Ok(()));
+            match got {
+                Err(Error::TooManyNames { .. }) => assert!(!ok),
+                got => assert!(ok && got.is_ok(), "{got:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn writer_refuses_a_missing_or_directory_target() {
+        let spool = Spool::new("bad-target");
+        let build = |path: &str, target: &str| {
+            let mut nodes = vec![
+                spool.file("/f", b"1"),
+                dir("/d".into()),
+                hardlink("/a", "/f"),
+                hardlink(path, target),
+            ];
+            nodes.extend(link("f"));
+            build_image(nodes, &BuildOptions::default()).map(|image| image.len())
+        };
+        build("/h", "/f").expect("a file");
+        for target in ["/none", "/d", "/", "/l", "/a", "/h", "/f/x"] {
+            let got = build("/h", target);
+            assert!(
+                matches!(&got, Err(Error::BadHardLink(path)) if path == "/h"),
+                "{target}: {got:?}"
+            );
+        }
+        // The link's own path follows the rules of any other node's.
+        for (path, target) in [("/f", "/f"), ("/d", "/f"), ("/a", "/f"), ("/", "/f")] {
+            let got = build(path, target);
+            assert!(
+                matches!(got, Err(Error::DuplicatePath(_))),
+                "{path}: {got:?}"
+            );
+        }
+        for path in ["/f/x", "/a/x"] {
+            let got = build(path, "/f");
+            assert!(
+                matches!(got, Err(Error::NotADirectory(_))),
+                "{path}: {got:?}"
+            );
+        }
+        assert!(matches!(build("/no/x", "/f"), Err(Error::MissingParent(_))));
+        assert!(matches!(build("/h", "f"), Err(Error::BadPath(_))));
     }
 
     #[test]

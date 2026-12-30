@@ -36,7 +36,8 @@ enum Entry {
         mode: u16,
         owner: Owner,
     },
-    /// Contents are in the spool file of this number.
+    /// Contents are in the spool file of this number. Entries with the same
+    /// number are names of one file, and are equal.
     File {
         mode: u16,
         owner: Owner,
@@ -56,7 +57,9 @@ impl Entry {
             // shortcut: one block, though a long listing takes more; the names in
             // it are charged with their paths. Count them if disks outgrow the limit.
             Entry::Dir { .. } => BLOCK,
-            Entry::File { len, .. } => whole_blocks(*len),
+            // Its blocks were charged before its body was read, and another name
+            // for it takes none.
+            Entry::File { .. } => 0,
             Entry::Symlink { target, .. } if target.len() < INLINE_TARGET => target.len() as u64,
             Entry::Symlink { .. } => BLOCK,
         }
@@ -250,6 +253,10 @@ impl Tree {
         };
         self.charge(0, path.len() as u64)?;
         let refuse = |why| Err(bad_entry(&path, why));
+        // Before any return: raw mode takes its extension headers for entries.
+        if kind == EntryType::GNUSparse {
+            return refuse("a sparse file");
+        }
         let len = member.size();
         if kind != EntryType::Regular && len != 0 {
             return refuse("a body on an entry that is not a file");
@@ -269,6 +276,8 @@ impl Tree {
             };
         };
         // AUFS's own bookkeeping, which some old layers still hold.
+        // shortcut: the link sources in `.wh..wh.plnk` are not kept, so a very old
+        // image that links to them is refused. Keep them if such an image matters.
         if path
             .split('/')
             .any(|name| name.starts_with(".wh..wh.") && name != ".wh..wh..opq")
@@ -336,7 +345,7 @@ impl Tree {
                 let (parent, work) = self.resolve(parent)?;
                 self.charge(0, work)?;
                 match self.get(&format!("{parent}/{name}")) {
-                    // The disk gets a second copy.
+                    // The same file by its spool number; a symlink is copied.
                     Some(entry @ (Entry::File { .. } | Entry::Symlink { .. })) => entry.clone(),
                     _ => return refuse("a hard link to no earlier file or symbolic link"),
                 }
@@ -350,10 +359,7 @@ impl Tree {
             }
             _ => return refuse("not a file, directory, link or device"),
         };
-        // A regular file's blocks were charged before its body was read.
-        if kind != EntryType::Regular {
-            self.charge(0, entry.cost())?;
-        }
+        self.charge(0, entry.cost())?;
         let (parent, work) = self.resolve(parent)?;
         self.charge(0, work)?;
         self.insert(format!("{parent}/{name}"), entry)
@@ -376,6 +382,27 @@ impl Tree {
     /// The tree as nodes for [`crate::ext4::emit_image`], without the root.
     #[must_use]
     pub fn into_nodes(self) -> Vec<Node> {
+        // The shortest name of each file, and whether it has others. With the
+        // shortest as target, targets are no longer than the links' own paths.
+        let mut names: BTreeMap<u64, (&str, bool)> = BTreeMap::new();
+        for (path, entry) in &self.lower {
+            if let Entry::File { spooled, .. } = entry {
+                names
+                    .entry(*spooled)
+                    .and_modify(|(shortest, linked)| {
+                        *linked = true;
+                        if path.len() < shortest.len() {
+                            *shortest = path;
+                        }
+                    })
+                    .or_insert((path, false));
+            }
+        }
+        let linked: BTreeMap<u64, String> = names
+            .into_iter()
+            .filter(|(_, (_, linked))| *linked)
+            .map(|(spooled, (shortest, _))| (spooled, shortest.to_owned()))
+            .collect();
         let spool = self.spool;
         self.lower
             .into_iter()
@@ -386,12 +413,18 @@ impl Tree {
                     owner,
                     spooled,
                     len,
-                } => Node::FileFromHost {
-                    path,
-                    mode,
-                    source: spool.join(spooled.to_string()),
-                    len,
-                    owner,
+                } => match linked.get(&spooled) {
+                    Some(target) if *target != path => Node::HardLink {
+                        path,
+                        target: target.clone(),
+                    },
+                    _ => Node::FileFromHost {
+                        path,
+                        mode,
+                        source: spool.join(spooled.to_string()),
+                        len,
+                        owner,
+                    },
                 },
                 Entry::Symlink { target, owner } => Node::Symlink {
                     path,
@@ -696,7 +729,8 @@ mod tests {
         (spool, Ok(tree))
     }
 
-    /// One line per node: `d /path`, `f /path contents`, `l /path target`.
+    /// One line per node: `d /path`, `f /path contents`, `l /path target` or,
+    /// for another name of a file, `h /path target`.
     /// Also checks that the ext4 writer takes the tree.
     fn listing(name: &str, layers: Vec<Layer>) -> Vec<String> {
         let (_spool, tree) = tree(name, layers);
@@ -711,6 +745,7 @@ mod tests {
                     std::fs::read_to_string(source).expect("spooled file")
                 ),
                 Node::Symlink { path, target, .. } => format!("l {path} {target}"),
+                Node::HardLink { path, target } => format!("h {path} {target}"),
             })
             .collect()
     }
@@ -727,12 +762,13 @@ mod tests {
         tree.expect("layers apply")
             .into_nodes()
             .into_iter()
-            .map(|node| match node {
+            .filter_map(|node| match node {
                 Node::Dir { path, mode, owner }
                 | Node::FileFromHost {
                     path, mode, owner, ..
-                } => (path, mode, owner),
-                Node::Symlink { path, owner, .. } => (path, 0o777, owner),
+                } => Some((path, mode, owner)),
+                Node::Symlink { path, owner, .. } => Some((path, 0o777, owner)),
+                Node::HardLink { .. } => None,
             })
             .collect()
     }
@@ -853,15 +889,12 @@ mod tests {
     #[test]
     fn changing_kind_replaces_the_whole_subtree() {
         let dir = || Layer::new().dir("x/").file("x/in", "1").file("x-y", "1");
-        for (layer, line) in [
-            (Layer::new().file("x", "2"), "f /x 2"),
-            (Layer::new().symlink("x", "x-y"), "l /x x-y"),
-            (Layer::new().hardlink("x", "x-y"), "f /x 1"),
+        for (layer, lines) in [
+            (Layer::new().file("x", "2"), ["f /x 2", "f /x-y 1"]),
+            (Layer::new().symlink("x", "x-y"), ["l /x x-y", "f /x-y 1"]),
+            (Layer::new().hardlink("x", "x-y"), ["f /x 1", "h /x-y /x"]),
         ] {
-            assert_eq!(
-                listing("dir-to-other", vec![dir(), layer]),
-                [line, "f /x-y 1"]
-            );
+            assert_eq!(listing("dir-to-other", vec![dir(), layer]), lines);
         }
         for old in [Layer::new().file("x", "1"), Layer::new().symlink("x", "/")] {
             assert_eq!(
@@ -903,7 +936,6 @@ mod tests {
             .add(Kind::Directory, "home/", "", b"", owned(0o700, 1000))
             .add(Kind::Symlink, "link", "tmp", b"", owned(0o777, 5))
             .add(Kind::Regular, "su", "", b"x", owned(0o4755, 0))
-            .hardlink("su2", "su")
             .add(Kind::Directory, "tmp/", "", b"", owned(0o1777, 0))
             .file("var/lib/f", "");
         let own = Owner::new;
@@ -913,7 +945,6 @@ mod tests {
                 ("/home".into(), 0o700, own(1000, 1001)),
                 ("/link".into(), 0o777, own(5, 6)),
                 ("/su".into(), 0o4755, own(0, 1)),
-                ("/su2".into(), 0o4755, own(0, 1)),
                 ("/tmp".into(), 0o1777, own(0, 1)),
                 // Never listed, so made as root's.
                 ("/var".into(), 0o755, Owner::ROOT),
@@ -1146,9 +1177,6 @@ mod tests {
                 assert!(matches!(error, Error::TooManyBytes { limit: 8195 }));
             }
         }
-        // A link is a copy on the disk, so it costs its target's length.
-        let links = Layer::new().file("f", "123456789").hardlink("g", "f");
-        assert!(limited(8, 8195).apply(&*layer(links)).is_err());
         // A declared size over the limit is refused before anything is spooled.
         let mut huge = Layer::new()
             .add(Kind::Regular, "f", "", b"", |h| h.set_size(1 << 40))
@@ -1478,7 +1506,6 @@ mod tests {
         assert_eq!(blocks(Layer::new().file("f", "")), 0);
         assert_eq!(blocks(Layer::new().file("f", &"x".repeat(4096))), 1);
         assert_eq!(blocks(Layer::new().file("f", &"x".repeat(4097))), 2);
-        assert_eq!(blocks(Layer::new().hardlink("g", "one")), 1);
         assert_eq!(blocks(Layer::new().dir("a/")), 1);
         assert_eq!(blocks(Layer::new().file("a/b/c", "")), 2);
         let long = "t".repeat(60);
@@ -1507,6 +1534,126 @@ mod tests {
             assert_eq!(listing("device-over", vec![base(), device(path)]), left);
             let same = base().add(Kind::Block, path, "", b"", |_| {});
             assert_eq!(listing("device-same", vec![same]), left);
+        }
+    }
+
+    /// `/a`, `/b` and `/c`, one setuid file of owner 7:8.
+    fn three_names() -> Layer {
+        Layer::new()
+            .add(Kind::Regular, "a", "", b"1", |h| {
+                h.set_mode(0o4755);
+                h.set_uid(7);
+                h.set_gid(8);
+            })
+            .hardlink("b", "a")
+            .hardlink("c", "a")
+    }
+
+    #[test]
+    fn removing_the_first_name_keeps_the_others() {
+        assert_eq!(
+            listing("names", vec![three_names()]),
+            ["f /a 1", "h /b /a", "h /c /a"]
+        );
+        let removals = || {
+            [
+                Layer::new().file(".wh.a", ""),
+                Layer::new().add(Kind::Char, "a", "", b"", |_| {}),
+            ]
+        };
+        for removal in removals() {
+            let left = listing("names-removed", vec![three_names(), removal]);
+            assert_eq!(left, ["f /b 1", "h /c /b"]);
+        }
+        for removal in removals() {
+            assert_eq!(
+                metadata("names-metadata", vec![three_names(), removal]),
+                [("/b".into(), 0o4755, Owner::new(7, 8))]
+            );
+        }
+        // In the layer that made them, too.
+        let same = three_names().add(Kind::Char, "a", "", b"", |_| {});
+        assert_eq!(listing("names-same", vec![same]), ["f /b 1", "h /c /b"]);
+    }
+
+    #[test]
+    fn replacing_one_name_does_not_change_the_others() {
+        for (name, left) in [
+            ("a", ["f /a 2", "f /b 1", "h /c /b"]),
+            ("b", ["f /a 1", "f /b 2", "h /c /a"]),
+        ] {
+            let layers = || vec![three_names(), Layer::new().file(name, "2")];
+            assert_eq!(listing("names-replaced", layers()), left);
+            let kept = if name == "a" { "/b" } else { "/a" };
+            assert!(metadata("names-kept", layers()).contains(&(
+                kept.into(),
+                0o4755,
+                Owner::new(7, 8)
+            )),);
+        }
+    }
+
+    #[test]
+    fn read_through_a_link() {
+        let (_spool, tree) = tree(
+            "read-link",
+            vec![three_names(), Layer::new().file("a", "2")],
+        );
+        let tree = tree.expect("layers apply");
+        for (path, contents) in [("/a", b"2"), ("/b", b"1"), ("/c", b"1")] {
+            let found = tree.read(path).expect(path);
+            assert_eq!(found.as_deref(), Some(&contents[..]), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_link_shares_the_same_file() {
+        assert_eq!(
+            listing(
+                "link-link",
+                vec![
+                    Layer::new().file("a", "1").hardlink("b", "a"),
+                    Layer::new().hardlink("c", "b").file(".wh.b", ""),
+                ]
+            ),
+            ["f /a 1", "h /c /a"]
+        );
+        // The shortest name is the target, so targets take no more memory than
+        // the links' own paths, which were charged.
+        assert_eq!(
+            listing(
+                "link-shortest",
+                vec![Layer::new().file("a/long", "1").hardlink("b", "a/long")]
+            ),
+            ["d /a", "h /a/long /b", "f /b 1"]
+        );
+    }
+
+    #[test]
+    fn a_linked_file_is_charged_once() {
+        let (_spool, tree) = tree(
+            "charged-once",
+            vec![Layer::new().file("f", &"x".repeat(5000))],
+        );
+        let mut tree = tree.expect("file");
+        let (entries, bytes) = (tree.entries, tree.bytes);
+        tree.apply(&*Layer::new().hardlink("g", "f").bytes())
+            .expect("link");
+        assert_eq!(tree.entries, entries + 1);
+        // The link's path and its target's, and no block.
+        let cost = tree.bytes - bytes;
+        assert!((4..100).contains(&cost), "{cost}");
+    }
+
+    #[test]
+    fn a_sparse_entry_is_refused() {
+        for path in ["f", ".wh.f", ".wh..wh..opq", ".wh..wh.aufs"] {
+            let layer = Layer::new().add(Kind::GNUSparse, path, "", b"", |_| {});
+            let error = refused("sparse", vec![layer]);
+            assert!(
+                matches!(error, Error::BadEntry { why, .. } if why.contains("sparse")),
+                "{path}: {error}"
+            );
         }
     }
 
