@@ -114,7 +114,10 @@ old one is ignored. Update absolute paths in any `run.toml` after moving.
 
 Every command below has a passing and a refusing scenario in
 [`tests/features`](tests/features), and each of its options a passing one; a
-command without these, or missing from this list, fails the tests. CI runs only the scenarios that need no VM, to keep merges
+command without these, or missing from this list, fails the tests. So does a
+shell command or `just` recipe anywhere in this file that no scenario runs
+([`readme.feature`](tests/features/readme.feature)); those that take hours run
+only with `TM_BDD_SLOW=1`, which `just release-check` sets. CI runs only the scenarios that need no VM, to keep merges
 fast. `just bdd` runs them all, first updating its fixtures on Apple Silicon (on x86_64 Linux with KVM it builds Firecracker fixtures and lists what it skips), and `just release-check` runs them with every
 other gate before a release.
 [examples/config](examples/config/README.md) has an example of each configuration file.

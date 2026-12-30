@@ -101,7 +101,8 @@ release-check:
     just check
     # Builds or renews the fixtures that `bdd` needs.
     just coverage-check
-    just bdd
+    # Also runs the README's recipes.
+    TM_BDD_SLOW=1 just bdd
 
 # Run every command scenario. On Apple Silicon and x86_64 Linux this boots VMs and times launches.
 bdd:
