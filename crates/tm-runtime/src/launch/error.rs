@@ -79,8 +79,6 @@ pub enum Refusal {
     ColdApplication,
     /// The boot bundle was sealed for the removed cold guest ABI.
     ColdBootBundle,
-    /// A pack in the application was sealed by an older `tinymachine`.
-    OlderPack,
 }
 
 impl Refusal {
@@ -89,9 +87,7 @@ impl Refusal {
             Self::ClockUnavailable => Reason::ClockUnavailable,
             Self::ApplicationUnavailable => Reason::ApplicationUnavailable,
             Self::ApplicationTrustUnavailable => Reason::ApplicationTrustUnavailable,
-            Self::ApplicationUnverified | Self::ColdApplication | Self::OlderPack => {
-                Reason::ApplicationUnverified
-            }
+            Self::ApplicationUnverified | Self::ColdApplication => Reason::ApplicationUnverified,
             Self::ApplicationDigestMismatch => Reason::ApplicationDigestMismatch,
             Self::BootBundleUnavailable => Reason::BootBundleUnavailable,
             Self::BootTrustUnavailable => Reason::BootTrustUnavailable,
@@ -113,9 +109,6 @@ impl Refusal {
             Self::ApplicationUnverified => "application did not verify",
             Self::ColdApplication | Self::ColdBootBundle => {
                 "rebuild this machine: cold mode was removed"
-            }
-            Self::OlderPack => {
-                "a pack was sealed by an older tinymachine; seal it again and rebuild"
             }
             Self::ApplicationDigestMismatch => "application digest does not match owner pin",
             Self::BootBundleUnavailable => "boot bundle unavailable",
