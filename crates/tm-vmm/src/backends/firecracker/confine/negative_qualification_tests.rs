@@ -119,6 +119,7 @@ fn qualify(mode: FirecrackerSandbox) -> Result<(), Box<dyn Error>> {
         application: &app,
         application_digest: &app_digest,
         software_disks: [None; 4],
+        memory_mib: 128,
     })?;
     ACTIVE.set(true);
     let mut vm = backend.start(prepared)?;

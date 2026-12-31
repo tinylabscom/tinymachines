@@ -10,7 +10,10 @@ tm_audit.event.MailboxControlDecision
 tm_audit.journal.AuditJournal.sign_next
 tm_audit.mailbox.Actor
 tm_audit.mailbox.MailboxEvent
+tm_audit.wire.Chain
+tm_audit.wire.Chain.push
 tm_audit.wire.Record
 tm_audit.wire.Signer.public_key
+tm_audit.wire.field
 tm_audit.wire.sha384
 tm_keys.Signer

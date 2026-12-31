@@ -138,6 +138,10 @@ impl SealArgs {
             },
             Program::File,
         );
+        #[cfg(unix)]
+        let key = super::project::default_signing_key(&config)?;
+        #[cfg(not(unix))]
+        let key: Option<Vec<u8>> = None;
         let mut sealed = Client::local().seal_program(
             program,
             &config,
@@ -145,9 +149,14 @@ impl SealArgs {
                 memory_mib: self.memory_mib,
                 base: self.base.as_deref(),
                 packs: &self.packs,
-                app_signing_key: None,
+                app_signing_key: key.as_deref(),
+                image_root: None,
             },
         )?;
+        #[cfg(unix)]
+        let enrolled = key.is_some() && super::project::enroll(format)?.1;
+        #[cfg(not(unix))]
+        let enrolled = false;
         let machine = local::publish_with(&self.output, |file| sealed.write_archive(file))?;
         let arch = sealed.arch.as_str();
         let memory = sealed
@@ -163,7 +172,7 @@ impl SealArgs {
                 sealed.entrypoint,
             ),
             || {
-                json!({
+                let mut report = json!({
                     "status": "sealed", "artifact": "machine", "arch": arch,
                     "path": self.output.display().to_string(),
                     "machine": format!("sha384:{machine}"),
@@ -172,7 +181,11 @@ impl SealArgs {
                     "base": format!("sha384:{}", sealed.base),
                     "program": format!("sha384:{}", sealed.entrypoint),
                     "memory_mib": sealed.memory_mib,
-                })
+                });
+                if enrolled {
+                    report["signer_enrolled"] = true.into();
+                }
+                report
             },
         )
     }
@@ -183,6 +196,9 @@ struct SealPackArgs {
     /// Pack name; a software disk is mounted at `/software/NAME`.
     #[arg(long)]
     name: String,
+    /// The pack's version, such as `3.14.11-r2`.
+    #[arg(long, value_name = "VERSION")]
+    pack_version: String,
     /// Publisher name the operator will enroll.
     #[arg(long)]
     publisher: String,
@@ -260,6 +276,7 @@ impl SealPackArgs {
         let mut sealed = Client::local().seal_pack(
             &PackSeal {
                 applications: &applications,
+                version: &self.pack_version,
                 name: &self.name,
                 publisher: &self.publisher,
                 arch: self.arch,
@@ -278,15 +295,17 @@ impl SealPackArgs {
         let pin = local::publish_with(&self.output, |file| sealed.write(file))?;
         format.summary(
             format_args!(
-                "sealed pack {} in {}\narchive pin: {pin}\nmanifest: {}\npublisher key id: {}",
+                "sealed pack {} in {}\nversion: {}\narchive pin: {pin}\nmanifest: {}\npublisher key id: {}",
                 self.name,
                 self.output.display(),
+                self.pack_version,
                 sealed.manifest,
                 sealed.key_id,
             ),
             || {
                 json!({
                     "status": "sealed", "artifact": "pack", "name": self.name,
+                    "version": self.pack_version,
                     "path": self.output.display().to_string(), "archive_pin": pin.to_string(),
                     "manifest": sealed.manifest.to_string(), "key_id": sealed.key_id.to_string(),
                 })
@@ -322,13 +341,14 @@ impl InstallArgs {
         let pack = tm_client::install_pack(&self.pack, &key, self.key_id, &config)?;
         format.summary(
             format_args!(
-                "installed pack {} from {} for {}\narchive pin: {}\nselect it with: --pack {}",
-                pack.name, pack.publisher, pack.arch, pack.archive_pin, pack.name,
+                "installed pack {} {} from {} for {}\narchive pin: {}\nselect it with: --pack {}",
+                pack.name, pack.version, pack.publisher, pack.arch, pack.archive_pin, pack.name,
             ),
             || {
                 json!({
                     "status": "installed", "artifact": "pack", "name": pack.name,
                     "publisher": pack.publisher, "arch": pack.arch,
+                    "version": pack.version,
                     "archive_pin": pack.archive_pin.to_string(),
                     "config": config.display().to_string(),
                 })
@@ -546,11 +566,14 @@ impl InspectArgs {
             return Ok((verified, None, unpacked));
         }
         #[cfg(unix)]
-        return local::installed::with_publisher_trust(|app, packs| {
+        {
+            let resolved = local::run_config::Settings::default()
+                .resolve(&self.archive, local::installed::load()?)?;
+            let (app, packs) = resolved.publishers()?;
             let (verified, mailbox) =
-                Client::local().inspect_application(&self.archive, app, packs)?;
+                Client::local().inspect_application(&self.archive, app, &packs)?;
             Ok((verified, mailbox, true))
-        });
+        }
         #[cfg(not(unix))]
         Err("pass --trust, --publisher, --arch, --abi and --minimum-generation".into())
     }

@@ -33,6 +33,8 @@ tm_audit.order_directory
 tm_audit.private_dir_builder
 tm_audit.sync_ordered
 tm_audit.valid_attempt_id
+tm_audit.wire.Chain
+tm_audit.wire.Chain.Insts.CoreDefaultDefault.default
 tm_audit.wire.Record
 tm_audit.wire.Signer.adopt
 tm_keys.Error

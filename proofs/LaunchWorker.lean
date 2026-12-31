@@ -141,14 +141,15 @@ theorem worker_boot_inputs_from_pair
     (protocol : tm_vmm.BootProtocol) (application : Slice Std.U8)
     (digest : Array Std.U8 48#usize)
     (disks : Array (Option tm_vmm.SoftwareDisk) 4#usize)
-    (inputs : tm_vmm.BootInputs)
+    (memory : Std.U32) (inputs : tm_vmm.BootInputs)
     (hread : mailbox.worker.native.read_boot_images readInst stream =
       ok (.Ok (kernel, initramfs), after))
     (hmake : mailbox.worker.native.boot_inputs protocol kernel initramfs
-      application digest disks = ok inputs) :
+      application digest disks memory = ok inputs) :
     inputs.kernel = kernel ∧ inputs.initramfs = initramfs ∧
     inputs.application = application ∧ inputs.application_digest = digest ∧
-    inputs.software_disks = disks ∧ inputs.protocol = protocol ∧
+    inputs.software_disks = disks ∧ inputs.memory_mib = memory ∧
+    inputs.protocol = protocol ∧
     ∃ kbytes kd ibytes id,
       tm_vmm.image.BootImage.check boot.Sha384.Insts.Tm_vmmImageImageHash
         kbytes kd = ok (.Ok inputs.kernel) ∧ inputs.kernel.bytes = kbytes ∧
@@ -158,7 +159,7 @@ theorem worker_boot_inputs_from_pair
     worker_image_pair_bytes hread
   simp only [mailbox.worker.native.boot_inputs, ok.injEq] at hmake
   subst inputs
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, kbytes, kd, ibytes, id, hkc, hk, hic, hi⟩
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, kbytes, kd, ibytes, id, hkc, hk, hic, hi⟩
 
 #print axioms worker_image_rechecked
 #print axioms worker_image_bytes

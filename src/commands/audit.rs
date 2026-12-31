@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use serde_json::json;
-use tm_client::{Client, MAX_RECEIPT_BYTES, PUBLIC_KEY_LEN, read_bounded, read_operations};
+use tm_client::{Client, PUBLIC_KEY_LEN, open_regular, read_bounded, read_operations};
 
 use crate::{error::Error, local, output::Output};
 
@@ -60,18 +60,19 @@ impl Args {
         let client = Client::local();
         let checkpoint = prior_checkpoint
             .map(|path| {
-                let bytes = read_bounded(&path, MAX_RECEIPT_BYTES)?;
+                let bytes = read_bounded(&path, 64 * 1024)?;
                 Ok::<_, Error>(client.verify_audit_checkpoint(&bytes, &key)?)
             })
             .transpose()?;
-        let bytes = read_bounded(&receipt, MAX_RECEIPT_BYTES)?;
-        let verified = client.verify_execution_receipt(&bytes, &key, checkpoint.as_ref())?;
+        let (receipt, _) = open_regular(&receipt, u64::MAX)?;
+        let verified = client.verify_execution_receipt(receipt, &key, checkpoint.as_ref())?;
         if matches!(output, Output::Json) {
             let mut result = json!({
                 "status": "verified",
                 "attempt_id": verified.attempt_id(),
                 "outcome": verified.outcome(),
                 "record_count": verified.events().len(),
+                "unsigned_tail": verified.unsigned_tail(),
                 "sender": verified.mailbox_sender().map(|sender| &sender.name),
             });
             if show_log {
@@ -92,6 +93,13 @@ impl Args {
         )?;
         if let Some(sender) = verified.mailbox_sender() {
             writeln!(out, "signed by {}", sender.name)?;
+        }
+        if verified.unsigned_tail() > 0 {
+            writeln!(
+                out,
+                "the host was interrupted: its last {} stream chunks were never signed",
+                verified.unsigned_tail()
+            )?;
         }
         if show_log {
             for (position, body) in verified.readable_records().enumerate() {

@@ -747,7 +747,7 @@ fn background_commands_report_exactly_what_their_owner_answered() -> TestResult 
 fn an_owner_that_cannot_serve_reports_why_and_publishes_no_run() -> TestResult {
     let scratch = Scratch::new("start")?;
     let start = ["--json", "machine", "run", "--detach", "app.tinymachine"];
-    // Without --config the installed profile is required.
+    // Without a file, a profile or this machine's own trust there is nothing to run.
     let (ok, report, _) = scratch.cli(&start)?;
     let report: Value = serde_json::from_str(&report)?;
     assert!(!ok && report["status"] == "error", "{report}");

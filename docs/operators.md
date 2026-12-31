@@ -8,12 +8,14 @@ about that trust. Signing your own software is in the
 
 ## Provision a one-command installation
 
-The installer or operator supplies
+A machine runs the files it built itself with no profile. To run someone else's, or to
+allow one exact build, the installer or operator supplies
 `~/.config/tinymachines/installed.toml`.
 Use directories controlled by the operator, not shared writable
 directories or paths distributed with the archive. Trust snapshot filenames
 are relative to `installed.toml`. The profile and snapshots must not be
-symlinks or writable by group/others. Pin the
+symlinks or writable by group/others. A profile may name only some settings; the
+[README](../README.md#launch-settings) says where the rest come from. Pin the
 digests from independently trusted distribution metadata:
 
 ```toml
@@ -74,8 +76,8 @@ tinymachine machine run ./filter.tinymachine --input ./input.bin --json
 ```
 
 A machine can make a model turn when the owner grants one (today, one per
-invocation). Name the end-user's key file in the run configuration, in
-`installed.toml`, or in `owner-build.toml` for `run <folder>`, with
+invocation). Name the end-user's key file with `--model-credential`, in the run
+configuration, in `installed.toml`, or in `owner-build.toml` for `run <folder>`, with
 `model_credential` (a path under the owner directory; the file must be a
 regular file with mode 0600 holding one token).
 The host reads it, connects to `api.anthropic.com` over certificate-verified

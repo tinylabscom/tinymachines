@@ -1,6 +1,7 @@
 //! Builder custody errors.
 
 use std::fmt::Write as _;
+use std::num::NonZeroU32;
 use std::{fmt, io};
 
 /// A builder response or a staged input was unacceptable.
@@ -14,18 +15,22 @@ pub enum BuildEvidenceError {
     Template,
     /// A resolved memory setting does not meet a signed pack requirement.
     PackMemoryRequirement,
-    /// The resolved memory is not what a machine with a software disk boots with.
-    DiskMemory,
+    /// A machine with a software disk asks for more than the default, unapproved.
+    MemoryApproval(NonZeroU32),
     /// A software disk is not ext4 with 4096-byte blocks.
     DiskFilesystem,
     /// The selected base does not have an operator-provisioned entry.
     BaseUnavailable,
+    /// The build configuration names no builder, and this work needs one.
+    NoBuilder,
     /// A selected pack holds a disk and no base here can mount one.
     DiskPackBase,
     /// An image launch record was selected with another base, or none is provisioned.
     ImageBase,
     /// An image launch record has no disk pack whose signed name is `root`.
     ImageRoot,
+    /// This machine could not sign a pulled image, or its cached files changed since.
+    Image(io::Error),
     /// A pack selector does not name an independently provisioned pack.
     PackUnavailable,
     /// The word after `--` is offered by more than one pack; lists how to say which.
@@ -85,13 +90,21 @@ impl fmt::Display for BuildEvidenceError {
             Self::Project => "expected a managed project with app.c, entrypoint /bin/app, and no added build inputs or policy effects",
             Self::Template => "expected a bounded template with safe flat file names and literal content",
             Self::PackMemoryRequirement => "resolved memory does not meet a signed pack minimum",
-            Self::DiskMemory => {
-                "a machine with a software disk runs with 512 MiB: set memory_mib to 512 or leave it unset"
+            Self::MemoryApproval(memory) => {
+                return write!(
+                    f,
+                    "this machine asks for {memory} MiB; to give it that much, \
+                     run again with --memory-mib {memory}"
+                );
             }
             Self::DiskFilesystem => {
                 "a software disk must be ext4 with 4096-byte blocks (mke2fs -t ext4 -b 4096)"
             }
             Self::BaseUnavailable => "selected workload base is unavailable; no fallback",
+            Self::NoBuilder => {
+                "the build configuration has no builder; `just builder` in a TinyMachines \
+                 checkout adds one"
+            }
             Self::DiskPackBase => {
                 "a pack with a disk needs a base named disk-packs; `just builder` writes one"
             }
@@ -121,7 +134,7 @@ impl fmt::Display for BuildEvidenceError {
             Self::Clock => "trusted build clock unavailable",
             Self::ArtifactTrust(error) => return error.fmt(f),
             Self::Rootfs(error) => return error.fmt(f),
-            Self::SignerOverlap => "builder, workload base and application must have distinct signers",
+            Self::SignerOverlap => "builder, workload base, pulled image and application must have distinct signers",
             Self::NotManaged => "source is an import, not a managed build",
             Self::Unavailable => "selected builder is unavailable for this guest target",
             Self::Request => "builder request does not match pinned inputs",
@@ -130,7 +143,7 @@ impl fmt::Display for BuildEvidenceError {
             Self::Program => "the program is not a Linux ELF for the selected base, a #! script, or an image record",
             Self::Entrypoint => "builder output is not a supported static Linux entrypoint",
             Self::Scratch(_) => "could not prepare private disposable builder scratch",
-            Self::Unrecorded(error) => return error.fmt(f),
+            Self::Unrecorded(error) | Self::Image(error) => return error.fmt(f),
             Self::Input(path, kind) => {
                 f.write_str("cannot read ")?;
                 // A project can name a path, so it must not drive the terminal.
@@ -159,7 +172,10 @@ impl fmt::Display for BuildEvidenceError {
 impl std::error::Error for BuildEvidenceError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(error) | Self::Scratch(error) | Self::Unrecorded(error) => Some(error),
+            Self::Io(error)
+            | Self::Scratch(error)
+            | Self::Unrecorded(error)
+            | Self::Image(error) => Some(error),
             Self::Config(error) => Some(error),
             Self::ArtifactTrust(error) => Some(error),
             Self::Rootfs(error) => Some(error),

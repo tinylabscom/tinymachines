@@ -81,6 +81,7 @@ fn native_fixture_replies_and_changed_app_is_refused() -> Result<(), Box<dyn std
         application: &app,
         application_digest: &digest,
         software_disks: Default::default(),
+        memory_mib: 128,
     };
     // These are the actual bytes supplied to the native backend, not merely manifest names.
     assert_eq!(&kernel[..], image.as_slice());
@@ -178,6 +179,7 @@ fn restore_a_guest_that_is_waiting_for_its_app(
         application: app,
         application_digest: digest,
         software_disks: Default::default(),
+        memory_mib: 128,
     };
     let saved = Hvf.snapshot(inputs, &writer, hash)?;
     let snapshot = Snapshot {

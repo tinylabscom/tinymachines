@@ -1,12 +1,16 @@
 //! Exact, versioned evidence objects. Signing does not reserialize input bytes.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use tm_contract::mailbox::SignedOperation;
 use tm_package::PackageDigest;
 
-use crate::{Error, Event, MailboxControlDecision, MailboxEvent, Scope, mailbox, merkle::Hash};
+use crate::merkle::{self, Hash, Tree};
+use crate::{Direction, Error, Event, MailboxControlDecision, MailboxEvent, Scope, chunk, mailbox};
 
 pub(crate) const VERSION: u32 = 1;
+/// The most records a version 1 receipt, or an attempt from before `journal.audit`, can hold.
 pub(crate) const MAX_RECORDS: usize = 32;
 pub(crate) const MAX_OBJECT: usize = 16 * 1024;
 /// A tag byte, a scope, the longest evidence signature and the object itself.
@@ -15,6 +19,7 @@ pub(crate) const MAX_SIGNED_OBJECT: usize =
 pub(crate) const RECORD_DOMAIN: &[u8] = b"tinymachines/audit/record/v1\0";
 pub(crate) const ROOT_DOMAIN: &[u8] = b"tinymachines/audit/root/v1\0";
 pub(crate) const RECEIPT_DOMAIN: &[u8] = b"tinymachines/audit/receipt/v1\0";
+pub(crate) const STREAM_RECEIPT_DOMAIN: &[u8] = b"tinymachines/audit/receipt/v2\0";
 
 /// A signing key and the attempt (or log) its hardware certificate may vouch for.
 pub(crate) struct Signer(tm_keys::Signer, String);
@@ -144,7 +149,7 @@ impl Scoped for Root {
     }
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Root {
     pub version: u32,
@@ -236,23 +241,128 @@ pub(crate) fn check_transition(history: &[Record], record: &Record) -> Result<()
     if valid { Ok(()) } else { Err(Error::Integrity) }
 }
 
-// Callers pass between one and `MAX_RECORDS` records.
-pub(crate) fn verify_records(bytes: &[Vec<u8>], trust: &[u8]) -> Result<Vec<Record>, Error> {
-    let mut previous = None;
-    let mut records: Vec<Record> = Vec::with_capacity(bytes.len());
-    for (position, bytes) in bytes.iter().enumerate() {
-        let record: Record = authenticate(RECORD_DOMAIN, bytes, trust)?;
-        let attempt_matches = records
-            .first()
-            .is_none_or(|first| first.attempt == record.attempt);
-        if record.position != position || record.predecessor != previous || !attempt_matches {
+pub(crate) fn is_fenced(records: &[Record]) -> bool {
+    records
+        .iter()
+        .any(|record| record.event == Event::Mailbox(MailboxEvent::DispatchFenced))
+}
+
+/// Chunks belong to a message that may have been dispatched and has not ended.
+pub(crate) fn check_chunk(history: &[Record]) -> Result<(), Error> {
+    let open = history
+        .last()
+        .is_some_and(|last| last.event.outcome().is_none());
+    if open && is_fenced(history) {
+        Ok(())
+    } else {
+        Err(Error::Integrity)
+    }
+}
+
+/// What the next entry must follow: all signed records and chunk entries so far.
+/// Read it through its methods: the Lean translation keeps this type opaque.
+#[derive(Default)]
+pub(crate) struct Chain {
+    tree: Tree,
+    last: Option<Hash>,
+}
+
+impl Chain {
+    pub(crate) fn count(&self) -> usize {
+        self.tree.count()
+    }
+
+    pub(crate) fn root(&self) -> Hash {
+        self.tree.root()
+    }
+
+    /// The digest of the newest entry.
+    pub(crate) fn last(&self) -> Option<Hash> {
+        self.last
+    }
+
+    pub(crate) fn push(&mut self, entry: &[u8]) {
+        self.tree.push(merkle::leaf(entry));
+        self.last = Some(sha384(entry));
+    }
+}
+
+/// Entries verified one at a time, in order. Chunk entries are not kept.
+#[derive(Default)]
+pub(crate) struct History {
+    pub records: Vec<Record>,
+    /// The exact bytes of each record.
+    pub signed: Vec<Vec<u8>>,
+    pub chain: Chain,
+    /// The newest signature over the entries, which must reach and match it.
+    pub anchor: Option<Root>,
+    /// How many chunks each stream and sender had, and their bytes.
+    pub streams: BTreeMap<(Direction, u32), (u64, u64)>,
+}
+
+impl History {
+    /// Verify the next entry of a log that may hold chunks.
+    pub(crate) fn entry(&mut self, bytes: &[u8], trust: &[u8]) -> Result<(), Error> {
+        if bytes.first() != Some(&chunk::CHUNK_TAG) {
+            return self.record(bytes, trust);
+        }
+        // Nothing signs a chunk by itself: the next record or root covers it.
+        let (chunk, predecessor) = chunk::decode(bytes).ok_or(Error::Format)?;
+        if self.chain.last() != Some(predecessor) {
             return Err(Error::Integrity);
         }
-        check_transition(&records, &record)?;
-        previous = Some(sha384(bytes));
-        records.push(record);
+        check_chunk(&self.records)?;
+        let (chunks, bytes_held) = self
+            .streams
+            .entry((chunk.direction, chunk.sender))
+            .or_default();
+        *chunks += 1;
+        *bytes_held = bytes_held
+            .checked_add(chunk.length.into())
+            .ok_or(Error::Integrity)?;
+        self.extend(bytes)
     }
-    Ok(records)
+
+    /// Verify the next entry, which must be a signed record.
+    pub(crate) fn record(&mut self, bytes: &[u8], trust: &[u8]) -> Result<(), Error> {
+        let record: Record = authenticate(RECORD_DOMAIN, bytes, trust)?;
+        let attempt_matches = self
+            .records
+            .first()
+            .is_none_or(|first| first.attempt == record.attempt);
+        if record.position != self.chain.count()
+            || record.predecessor != self.chain.last()
+            || !attempt_matches
+        {
+            return Err(Error::Integrity);
+        }
+        check_transition(&self.records, &record)?;
+        self.records.push(record);
+        self.signed.push(bytes.to_vec());
+        self.extend(bytes)
+    }
+
+    fn extend(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.chain.push(bytes);
+        match &self.anchor {
+            Some(root)
+                if root.count == self.chain.count()
+                    && (root.commitment != self.chain.root()
+                        || root.attempt != self.records[0].attempt) =>
+            {
+                Err(Error::Integrity)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuse entries that end before the signature over them does.
+    pub(crate) fn check_anchor(&self) -> Result<(), Error> {
+        match &self.anchor {
+            Some(root) if root.count > self.chain.count() => Err(Error::Integrity),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]

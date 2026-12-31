@@ -15,8 +15,6 @@ pub enum Error {
     Version,
     /// Invalid or unsupported manifest fields.
     Manifest,
-    /// A pack signed before packs carried their publisher's key.
-    PackWithoutKey,
     /// Invalid, missing, stale or revoking trust evidence.
     TrustEvidence,
     /// Trust older than this host has already accepted from the publisher.
@@ -53,7 +51,6 @@ impl fmt::Display for Error {
             Self::Format => "invalid or unsupported package framing or suite",
             Self::Version => "made by another version of TinyMachines; build it again",
             Self::Manifest => "invalid package manifest",
-            Self::PackWithoutKey => "this pack was sealed by an older tinymachine; seal it again",
             Self::TrustEvidence => "missing or unacceptable offline trust evidence",
             Self::TrustRolledBack => "trust evidence is older than this host already accepted",
             Self::TrustKeyChanged => "trust evidence changes the key without a newer generation",

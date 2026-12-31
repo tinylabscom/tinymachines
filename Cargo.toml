@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/tm-audit", "crates/tm-build", "crates/tm-client", "crates/tm-contract", "crates/tm-keys", "crates/tm-package", "crates/tm-runtime", "crates/tm-telemetry", "crates/tm-vmm"]
+members = ["crates/tm-audit", "crates/tm-build", "crates/tm-client", "crates/tm-contract", "crates/tm-keys", "crates/tm-oci", "crates/tm-package", "crates/tm-runtime", "crates/tm-telemetry", "crates/tm-vmm"]
 resolver = "3"
 
 [workspace.package]
@@ -42,6 +42,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+tm-oci = { path = "crates/tm-oci" }
 
 [dev-dependencies]
 # Writes the BDD software disk in-process, so no host tool is needed.

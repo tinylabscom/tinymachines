@@ -797,7 +797,8 @@ fn private_worker_rejects_bad_commands_and_closes_on_eof(cli: &Path, fixture: &P
                 .stdout(Stdio::from(output))
                 .spawn()?,
         ));
-        host.write_all(b"TMWORK07\x01\0")?; // Mailbox protocol, no software disk.
+        // Mailbox protocol, no software disk, 128 MiB.
+        host.write_all(b"TMWORK07\x01\0\0\0\0\x80")?;
         host.write_all(app_digest.as_ref())?;
         for (image, bytes) in [(true, &kernel), (true, &initramfs), (false, &app)] {
             if image {
@@ -2251,7 +2252,7 @@ fn receipt(
     trust: &[u8],
 ) -> TestResult<tm_client::VerifiedReceipt> {
     Ok(client.verify_execution_receipt(
-        &fs::read(
+        fs::File::open(
             root.join("evidence")
                 .join(attempt)
                 .join("audit/execution.receipt"),
@@ -2559,7 +2560,7 @@ fn managed_runs_outlive_each_command_on_native_hvf() -> TestResult {
     let waited = waiting.wait_with_output()?;
     assert!(waited.status.success(), "{waited:?}");
     let receipt = client.verify_execution_receipt(
-        &fs::read(stopped["execution_receipt"].as_str().ok_or("receipt")?)?,
+        fs::File::open(stopped["execution_receipt"].as_str().ok_or("receipt")?)?,
         &trust,
         None,
     )?;

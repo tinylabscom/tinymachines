@@ -1,6 +1,7 @@
 # Policy for `tinymachine machine run <machine>` without --config. Copy it to
 # ~/.config/tinymachines/installed.toml (or $TINYMACHINES_HOME). The file and
-# its trust snapshots must not be symlinks or writable by group or others.
+# its trust snapshots must not be symlinks or writable by group or others. Every
+# setting may be left out: see "Launch settings" in the README.
 
 expected_application = "<SHA-384 of the signed application>"
 expected_boot_bundle = "<digest of the signed base>"

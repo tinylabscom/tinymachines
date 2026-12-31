@@ -167,3 +167,9 @@ fn an_unbound_or_unbounded_request_cannot_be_encoded() {
         );
     }
 }
+
+#[test]
+fn source_and_artifact_budgets_are_four_mebibytes() {
+    assert_eq!(MAX_SOURCE_BYTES, 4_194_304);
+    assert_eq!(MAX_ARTIFACT_BYTES, 4_194_304);
+}

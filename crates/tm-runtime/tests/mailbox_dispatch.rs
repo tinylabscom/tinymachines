@@ -85,7 +85,7 @@ fn cancellation_and_dispatch_take_exclusive_paths_in_signed_evidence()
     let cancelled = pending.cancel()?;
     assert!(!dir.join("mailbox-input").exists());
     assert_eq!(
-        verify_receipt(cancelled.as_bytes(), trust, None)?.outcome(),
+        verify_receipt(&cancelled.bytes()?, trust, None)?.outcome(),
         Outcome::Mailbox(MailboxOutcome::Cancelled)
     );
 
@@ -115,13 +115,13 @@ fn cancellation_and_dispatch_take_exclusive_paths_in_signed_evidence()
     assert!(fenced.take_frame().is_none(), "no second dispatch frame");
 
     let unknown = fenced.unknown(MailboxReason::Interrupted)?;
-    let verified = verify_receipt(unknown.as_bytes(), trust, None)?;
+    let verified = verify_receipt(&unknown.bytes()?, trust, None)?;
     assert_eq!(
         verified.outcome(),
         Outcome::Mailbox(MailboxOutcome::Unknown(MailboxReason::Interrupted))
     );
     for receipt in [&cancelled, &unknown] {
-        let verified = verify_receipt(receipt.as_bytes(), trust, None)?;
+        let verified = verify_receipt(&receipt.bytes()?, trust, None)?;
         assert_eq!(verified.mailbox_request(), Some(&REQUEST));
         for body in verified.record_bodies() {
             assert!(!body?.contains(std::str::from_utf8(INPUT)?));
@@ -142,7 +142,7 @@ fn cancellation_and_dispatch_take_exclusive_paths_in_signed_evidence()
         key.as_ref(),
         SCOPE,
     )?;
-    let verified = verify_receipt(receipt.as_bytes(), trust, None)?;
+    let verified = verify_receipt(&receipt.bytes()?, trust, None)?;
     assert_eq!(verified.attempt_id(), attempt);
     assert!(verified.events().ends_with(&[
         Event::Mailbox(MailboxEvent::DomainExportFenced),

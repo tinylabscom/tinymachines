@@ -49,6 +49,8 @@ pub(crate) struct Cli {
 }
 
 #[derive(Subcommand)]
+// Parsed once per process, so its size does not matter.
+#[expect(clippy::large_enum_variant)]
 enum Command {
     /// Create a starter project.
     Init(init::Args),

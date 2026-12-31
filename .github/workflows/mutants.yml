@@ -1,0 +1,61 @@
+name: Mutation testing
+
+# A mutant that survives is a change to the code that no test notices. These two
+# crates decide what is accepted from outside: signatures, packages and messages.
+on:
+  pull_request: # Only the lines the pull request changes.
+  # A required check must report in the merge queue. The pull request already tested
+  # its lines, so nothing runs there.
+  merge_group:
+  schedule:
+    - cron: '41 4 * * 1' # Weekly, all of both crates.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    name: Mutation testing (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    # One machine could not finish both crates within GitHub's six hours.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - name: Install pinned cargo-mutants
+        if: github.event_name != 'merge_group'
+        run: |
+          read -r _ version sum < <(grep '^cargo-mutants/linux-x86_64 ' tools/pins.txt)
+          install_dir="$(mktemp -d "$RUNNER_TEMP/mutants.XXXXXX")"
+          cd "$install_dir"
+          archive=cargo-mutants-x86_64-unknown-linux-gnu.tar.gz
+          curl --fail --silent --show-error --location --output "$archive" \
+            "https://github.com/sourcefrog/cargo-mutants/releases/download/v$version/$archive"
+          echo "${sum#sha256:}  $archive" | sha256sum --check
+          tar -xzf "$archive"
+          echo "$install_dir" >> "$GITHUB_PATH"
+      - name: Test the mutants
+        if: github.event_name != 'merge_group'
+        run: |
+          args=(--cargo-arg=--locked -p tm-contract -p tm-package --shard ${{ matrix.shard }}/4)
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # The checkout is the merge commit; its first parent is the base.
+            git diff HEAD^1 HEAD > "$RUNNER_TEMP/pr.diff"
+            args+=(--in-diff "$RUNNER_TEMP/pr.diff")
+          fi
+          cargo mutants "${args[@]}"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: failure()
+        with:
+          name: mutants-${{ matrix.shard }}
+          path: mutants.out

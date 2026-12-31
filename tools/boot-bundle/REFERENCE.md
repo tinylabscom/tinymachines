@@ -507,7 +507,7 @@ Then, on the Mac, with `home` the TinyMachines directory that `just builder` wro
 ```sh
 bash tools/seed/image-fixture.sh "$downloads" "$d" -- cat /etc/alpine-release  # in the container
 key_id=$(tinymachine key generate packs | sed -n 's/^key id: //p')
-tinymachine package seal-pack --name root --publisher images \
+tinymachine package seal-pack --name root --pack-version 1 --publisher images \
   --disk "$d/root.ext4" --key packs.key root.tinypack
 tinymachine package install root.tinypack --key packs.public --key-id "$key_id"
 application=$(tinymachine package seal --program "$d/launch" --pack root release.tinymachine |
@@ -555,9 +555,10 @@ alternated and the host was busy, so this shows no difference between them.
 
 The same cases under Firecracker are `native_alpine_runs_as_the_root_filesystem` in
 `tests/firecracker_cli.rs`. There the guest kernel checks the disk, so a changed block
-is expected to be a read error inside the guest (`cat` exits 1 and prints nothing), not
-the host's `DiskBlockRefused`. Both KVM workflows passed it on 2026-12-29.
-`tools/firecracker/vm-sandboxes.sh`, which both KVM workflows call, runs it. By hand, the
+is a read error inside the guest (`cat` exits 1 and prints nothing), not the host's
+`DiskBlockRefused`. `tools/firecracker/vm-sandboxes.sh`, which both KVM workflows call,
+runs it; it passed in both, on x86_64 and arm64, at `main` commit `7c1b495` on
+2026-12-30 (UTC). By hand, the
 guest directory is `fixtures/image` from `tools/seed/linux-fixtures.sh`, with the
 `--image` kernel, as `kernel`, and `initramfs.cpio`:
 

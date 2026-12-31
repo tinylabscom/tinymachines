@@ -301,7 +301,7 @@ fn a_lent_vm_of_another_base_excuses_nothing() -> TestResult {
         panic!("expected a refusal");
     };
     let signer = tm_keys::Signer::load(&bed.machine.evidence_key)?;
-    let receipt = tm_audit::verify_receipt(receipt.as_bytes(), signer.public_key(), None)?;
+    let receipt = tm_audit::verify_receipt(&receipt.bytes()?, signer.public_key(), None)?;
     assert!(receipt.events().contains(&Event::BootBundleVerified));
     Ok(())
 }

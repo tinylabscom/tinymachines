@@ -18,15 +18,24 @@ mkdir -p "$2"
 home=$(cd "$2" && pwd -P)
 config=$home/owner-build.toml
 marker='# Written by `just builder`. It is replaced on the next run.'
-[[ ! -e $config ]] || [[ $(head -1 "$config") == "$marker" ]] || {
+# A withdrawn trust is not enrolled again behind a configuration that relies on it.
+[[ ! -e $config ]] || ! unedited_setup_config "$config" || setup_trust_kept "$config" || {
+    echo "$home/builder/boot.der or boot-trust.toml is gone, which withdraws that trust;" \
+        "move $config away to set up anew" >&2
+    exit 1
+}
+# `tinymachine` sets a machine up on its first image run; this may replace that.
+[[ ! -e $config ]] || [[ $(head -1 "$config") == "$marker" ]] ||
+    unedited_setup_config "$config" || {
     echo "$config was not written by this script; move it away first" >&2; exit 1; }
 
 mkdir -p "$home/builder"
 work=$(mktemp -d "$home/builder/new.XXXXXX")
 trap 'rm -rf "${work:?}"' EXIT
 cd "$home/builder"
-# KEY PUBLISHER: three separate signers, each made with its trust on first use.
-for pair in boot:boot-fixture app:fixture builder:builder-fixture; do
+# KEY PUBLISHER: two separate signers, each made with its trust on first use. The
+# CLI makes the third, which signs applications.
+for pair in boot:boot-fixture builder:builder-fixture; do
     name=${pair%:*}
     [[ -f $name.der ]] || openssl genpkey -algorithm ML-DSA-87 -outform DER -out "$name.der"
     # No expiry: deleting the file withdraws the trust.
@@ -57,7 +66,8 @@ boot_trust='snapshot = "builder/boot-trust.toml"
 publisher = "boot-fixture"
 minimum_generation = 1'
 {
-    printf '%s\nboot_signing_key = "builder/boot.der"\n' "$marker"
+    printf '%s\n# guest sources sha384:%s\nboot_signing_key = "builder/boot.der"\n' \
+        "$marker" "$(guest_sources_digest "$seed/../..")"
     owner_config nix builder/ "$base_pin"
     printf '\n[prepared_base_trust]\n%s\n' "$boot_trust"
     printf '\n[custom_bases.disk-packs]\narchive = "builder/disk-packs.boot"\npin = "%s"\n' "$disk_pin"

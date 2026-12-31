@@ -1,0 +1,113 @@
+name: Guest files
+
+# The files `tinymachine` downloads to set a machine up, built from this tree on
+# GitHub's own runners and left as a draft release for the owner to publish. Its
+# pin lines, printed at the end, go into tools/pins.txt by pull request.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guest-files
+
+jobs:
+  build:
+    name: Build for ${{ matrix.arch }}
+    # Only what was reviewed is attested.
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            packages: gcc-12 libelf-dev zlib1g-dev
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            packages: gcc libelf-dev zlib1g-dev
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install what the guest build needs
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install --no-install-recommends -y bc bison curl flex gpgv make xz-utils $PACKAGES
+      - name: Build the guests
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          work=$RUNNER_TEMP/guest
+          TM_GUESTS_ONLY=1 bash tools/seed/linux-fixtures.sh "$work"
+          mkdir out source
+          for guest in "mailbox:" "image:image-"; do
+            from=$work/fixtures/${guest%:*} as=${guest#*:}
+            cp "$from/kernel" "out/${as}kernel-$ARCH"
+            cp "$from/initramfs.cpio" "out/${as}initramfs.cpio-$ARCH"
+            cp "$from/boot.provenance" "out/${as}boot.provenance-$ARCH"
+          done
+          cp "$work/fixtures/firecracker" "out/firecracker-$ARCH"
+          # Committed with the pins, so CI sees when the pinned archive moves on.
+          {
+            awk -v name="firecracker/linux-$ARCH" '$1 == name { sub(/^sha256:/, "source_sha256=", $3); print $3 }' tools/pins.txt
+            (cd "$work/fixtures" && sha256sum firecracker)
+          } > "source/firecracker.provenance-$ARCH"
+          # What the GPL-2.0 kernels were built from.
+          cp "$work"/downloads/linux-*.tar.xz "$work"/downloads/linux-*.tar.sign source/
+          cp tools/boot-bundle/build-kernel.sh source/
+          grep '^linux ' tools/pins.txt > source/pins.txt
+          for kernel in "$work"/kernel-*; do cp "$kernel/kernel.config" "source/kernel.config-$ARCH"; done
+          for kernel in "$work"/image-kernel-*; do
+            cp "$kernel/kernel.config" "source/image-kernel.config-$ARCH"
+          done
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: guest-${{ matrix.arch }}
+          path: |
+            out
+            source
+
+  release:
+    name: Draft the release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: guest-*
+          merge-multiple: true
+      - name: Draft the release and print its pins
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=guest-$(cd out && sha256sum -- * | sha256sum | cut -c1-12)
+          gh release create "$tag" --draft --latest=false --target "$GITHUB_SHA" \
+            --title "Guest files ($tag)" \
+            --notes "What tinymachine downloads to set a machine up. The kernels are GPL-2.0 with the Linux syscall note, not Apache 2.0; their source, configuration and build script are attached. Publish with immutable releases on, and never delete it." \
+            out/* source/*
+          {
+            echo 'Add to tools/pins.txt:'
+            echo '```'
+            for file in out/*; do
+              printf 'guest/%s %s sha256:%s %s\n' "${file#out/}" "$tag" \
+                "$(sha256sum "$file" | cut -d' ' -f1)" "$(stat -c %s "$file")"
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

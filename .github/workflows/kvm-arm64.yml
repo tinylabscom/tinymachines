@@ -11,6 +11,8 @@ on:
       - crates/tm-vmm/src/host_page.rs
       - crates/tm-vmm/src/backends/firecracker**
       - crates/tm-vmm/tests/native_firecracker.rs
+      - crates/tm-oci/**
+      - tests/features/images.feature
       - tools/firecracker/startup-kill.py
       - tools/boot-bundle/**
       - tools/firecracker/vm-sandboxes.sh
@@ -64,3 +66,8 @@ jobs:
             cargo test --release --locked --test bdd -- --nocapture
       - name: Boot the README example with one command
         run: test "$(bash tools/seed/run.sh "$TM_COVERAGE_FIXTURES" examples/hello < /dev/null)" = hello
+      - name: Run public images
+        # What `just images` does; this machine has no just.
+        run: |
+          TM_BDD_IMAGES=$TM_COVERAGE_FIXTURES/run/owner-build.toml TM_BDD_ONLY='public image:' \
+            cargo test --release --locked --test bdd every_command -- --nocapture

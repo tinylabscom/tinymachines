@@ -11,11 +11,14 @@ seed=$(cd "$(dirname "$0")" && pwd -P)
 repo=$(cd "$seed/../.." && pwd -P)
 project=$(cd "$2" && pwd -P)
 cli=${CARGO_TARGET_DIR:-$repo/target}/release/tinymachine
+# shellcheck source=tools/seed/seal-lib.sh
+. "$seed/seal-lib.sh"
 build() { (cd "$repo" && cargo build --quiet --release --locked --bin tinymachine) >&2; }
 
 if [[ $(uname -sm) == "Darwin arm64" ]]; then
     home=${TINYMACHINES_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/tinymachines}
-    if [[ ! -e $home/owner-build.toml ]]; then
+    # What `tinymachine` set up by itself has no builder, which a project needs.
+    if needs_builder "$home/owner-build.toml"; then
         echo "Building the guest toolchain once. This takes about 25 minutes and several GiB." >&2
         bash "$seed/coverage-fixtures.sh" --builder "$home" "$1" < /dev/null >&2
     fi
@@ -61,7 +64,6 @@ kept=$(sed -n '/^\[pack_sources\./,$p' owner-build.toml 2>/dev/null || true)
 cat > owner-build.toml <<CONFIG
 workload_base = "mailbox.boot"
 workload_base_pin = "$base"
-app_signing_key = "state/keys/app.pkcs8"
 boot_signing_key = "base/state/keys/app.pkcs8"
 
 [workload_base_trust]
@@ -89,10 +91,5 @@ $vmm
 $kept
 CONFIG
 cc -static -Os -o app "$project/app.c"
-application=$("$cli" package seal --program app app.tinymachine | sed -n 's/^application: sha384://p')
-{
-    sed -e "s/<SHA-384 of the application.*>/$application/" -e 's|\.\./state/|state/|' \
-        -e 's|"app-trust.toml"|"state/keys/app.trust"|' "$repo/examples/config/run.toml"
-    printf '\n[firecracker]\n%s\n' "$vmm"
-} > run.toml
-exec "$cli" machine run app.tinymachine --config "$PWD/run.toml"
+"$cli" package seal --program app app.tinymachine >&2
+exec "$cli" machine run app.tinymachine

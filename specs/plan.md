@@ -1692,6 +1692,8 @@ the host lifecycle and do not reopen the signed-off Slice 5 mailbox scope.
   Define supported rootfs and boot-base formats with real fixtures rather than
   promising arbitrary filesystem images. A compatible, independently signed
   external base uses the same verifier without rebuild or re-signing.
+  Published bases are signed with a release key, which is not made yet
+  ([release keys](plans/release-keys.md)).
 - [ ] Treat user-built rootfs bytes as inputs, not boot authority. Bind exact
   source bytes and target, validate the entrypoint and required runtime and
   boot capabilities, and prepare verified boot through the same package path.
@@ -2352,31 +2354,40 @@ included, is never a required step.
 
 The guest startup change comes first, because the rest depends on it.
 
-- [ ] Let the guest start a declared application from a pack disk, with its
+- [x] Let the guest start a declared application from a pack disk, with its
   arguments and environment. Today it runs one program sent from the
   application package, with no arguments and an empty environment. This needs
-  new signed bases and a new builder image, which holds the recipe for
+  new bases and a new builder image, which holds the recipe for
   `tools/boot-bundle/guest-init.c`. Same-named packs from two publishers refuse
   until disk names and mount paths carry the publisher. Pull request #222 changes the same file and
   the kernel build, so land it first.
   Done in the guest, manifest and command line (design:
-  `specs/plans/pack-applications.md`); open until the bases are signed. The
+  `specs/plans/pack-applications.md`). Each owner builds and signs their own
+  bases; publishing bases signed with a release key belongs to the curated
+  bases item in slice 6 (owner, 2026-12-31). The published `python` 3.14.11-r3
+  ran `python -c` on HVF. The owner reviewed the guest init change. The
   `@linux` application scenario passed on Firecracker x86_64 and arm64. Launch
   timing on a Raspberry Pi 5, `main` against the change, two alternating rounds
   of 100: median ready 122/124 ms against 126/125 ms cold fresh, 66/63 against
   62/63 ms cold repeat, 24/28 against 28/27 ms warm. Both had occasional slow
   launches.
-- [ ] Change the signed pack manifest once, before outside publishers exist.
-  It declares named applications (command, whether it takes arguments, and the
-  environment names it accepts; none by default, official packs included), what
-  it needs from the base, and a list of components and licenses. Pack identity
-  is `publisher/pack`, and the pack carries its publisher's public key.
-- [ ] The same manifest declares what a pack needs at run time: environment
-  names; other packs, each by publisher, name and key ID; and named services
-  with their ports. Refuse a missing one before boot by name. A required pack
-  is added by the same command only from installed packs, files given to it and
-  the sources of publishers already trusted, sits side by side, and needs its own publisher's trust. A credential is never
-  a declared environment value: it belongs to a service.
+- [x] Require a signed pack version before outside publishers exist
+  ([design](plans/pack-version.md)). Pack identity is
+  `publisher/pack`, and the pack already carries its publisher's public key and
+  its named applications. No component and license list (owner, 2026-12-29):
+  nothing would read or check it, and a pack's disk carries its license texts.
+  Done with format, command and scenario tests on macOS. The Python pack is
+  sealed with a version as published (`python` 3.14.11-r3).
+- [ ] Add what a pack needs, each field together with the code that enforces it,
+  as optional manifest fields: what it needs from the base, with the base
+  contract; and at run time, with forwarding: other packs, each by publisher,
+  name and key ID, and named services with their ports. Refuse a missing one
+  before boot by name. A required pack is added by the same command only from
+  installed packs, files given to it and the sources of publishers already
+  trusted, sits side by side, and needs its own publisher's trust. A credential
+  is never a declared environment value: it belongs to a service. This replaces
+  the earlier plan to change the manifest once: a field nothing checks would
+  promise what is not true, and an optional one leaves existing packs valid.
 - [ ] Prerequisites for forwarding, in either direction:
   - several vsock streams at once, with flow control, on HVF and Firecracker;
     the HVF device refuses a second stream today. The host treats everything
@@ -2384,7 +2395,7 @@ The guest startup change comes first, because the rest depends on it.
   - the [vsock refusal for applications](#next-security-follow-up-deny-application-created-vsock-connections),
     so only the trusted guest program can open one.
   - a connection log without a fixed record count, tied to the signed receipt.
-    A receipt holds 32 records today. A connection is refused if its record
+    A receipt has no record limit. A connection is refused if its record
     cannot be written.
 - [ ] No credential enters the guest, not even a placeholder where the host can
   avoid it (owner, 2026-12-29). The host's credential proxy logs in to the
@@ -2417,7 +2428,10 @@ The guest startup change comes first, because the rest depends on it.
 - [ ] Let a machine with a pack disk set its memory with an option on the run
   command; 512 MiB, fixed today, becomes the default. Both backends, warm
   snapshots and the Firecracker sandbox rules expect exact sizes, so change and
-  witness each.
+  witness each. Done on Apple Silicon (2026-12-30): `--memory-mib` when
+  building, the size signed into the machine, and a warm run at 768 MiB. Open
+  until Firecracker passes and the warm cost of a larger machine is measured
+  there.
 - [ ] Add a pack in the same command that runs it: `--pack` takes a file or a
   name. It applies when building; a sealed `.tinymachine` refuses it. The
   official publisher name is reserved, and the prompt shows publisher, pack and
@@ -2452,8 +2466,8 @@ The guest startup change comes first, because the rest depends on it.
   `--pack python/3.14.11-r0` is the official publisher, from the releases of
   `tinylabscom/tinymachines-packs`; `publisher/pack/version` is anyone else;
   `./file.tinypack` is a local file. The guest architecture picks the variant.
-  - Sign the version into the pack manifest and refuse a download whose name or
-    version differs from the request. A published version never changes.
+  - Refuse a download whose name or signed version differs from the request.
+    A published version never changes.
   - With no version, take the newest the source lists and record the exact one.
     A source can withhold a newer version; only the signed revocation feed,
     still deferred, addresses a bad old one.
@@ -3110,13 +3124,13 @@ in `specs/` refer to it.
 - Workflow runs from every outside contributor need approval. An approved run
   executes that contributor's code on a self-hosted runner, and so does pushing
   a branch.
-- "Protect main" requires six checks and no approvals. Require at least one if
+- "Protect main" requires twelve checks and no approvals. Require at least one if
   other people will merge. Merges go through the merge queue.
 - Auto-merge is switched on for every pull request from a branch in this
   repository, unless it is a draft or a bot's (`auto-merge.yml`, owner). It needs
-  the `AUTOMERGE_TOKEN` secret: a fine-grained token for this repository with
-  Contents and Pull requests write. The built-in token would not start the
-  queue's checks.
+  the `AUTOMERGE_TOKEN` secret of the `automerge` environment, which admits only
+  `main`: a fine-grained token for this repository with Contents and Pull
+  requests write. The built-in token would not start the queue's checks.
 - `fixture-sources` holds `source-*.tar` for every GPL, LGPL and MPL Alpine
   package, and `publish-sources.sh` adds them for new pins. The demo kernel's
   source is in `kernel-source-1e0d5d967b1b`.

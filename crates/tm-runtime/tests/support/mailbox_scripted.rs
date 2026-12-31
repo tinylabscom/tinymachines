@@ -1774,7 +1774,7 @@ fn a_full_or_halted_owner_grants_no_new_peer_work() {
     let mut guest = Guest::new(late_proposer(release.clone()));
     let (served, _) = bed.serve(&mut guest, Some(&mut peer), None, bed.options(), || {
         std::thread::scope(|callers| {
-            let call = callers.spawn(|| call_local(&bed.endpoint(), b"go").unwrap());
+            let call = callers.spawn(|| call_local(&bed.endpoint(), b"go"));
             while fs::read_dir(&bed.root).unwrap().count() < 2 {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1783,10 +1783,10 @@ fn a_full_or_halted_owner_grants_no_new_peer_work() {
             release.store(true, Ordering::Release);
             // The halt may interrupt the Call before its proposal is answered;
             // either way the peer is never reached.
-            assert!(matches!(
-                call.join().unwrap().reply(),
-                None | Some("Denied")
-            ));
+            match call.join().unwrap() {
+                Ok(result) => assert!(matches!(result.reply(), None | Some("Denied"))),
+                Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof),
+            }
         });
     });
     assert_eq!(served, Err(ColdFailure::EvidenceUnavailable));

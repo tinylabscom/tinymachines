@@ -5,7 +5,11 @@
 //! on Linux, where `TM_FIRECRACKER` also names the VMM. `@builder` needs the
 //! Apple Silicon builder, `@macos` a Mac, `@linux` Linux, `@timing` a release build
 //! (`TM_BDD_TIMING`). `just bdd` sets all of these. Skipped scenarios are listed.
+//! `@images` pulls public images and boots them on the base `image` of the build
+//! configuration `TM_BDD_IMAGES` names; only `just images` sets it.
 //! `TM_BDD_ONLY=text` runs the scenarios whose name contains the text.
+//! `@slow` scenarios run the README's recipes and take hours; `TM_BDD_SLOW` runs them.
+//! A README command that no scenario runs fails the tests.
 //! `TM_BDD_LAUNCH_TRACE=1` prints CLI phase timings for the cold-launch scenario.
 //! Run it separately from `TM_BDD_TIMING` qualification.
 //! `TM_BDD_LAUNCH_BUDGET_MS` accepts only the approved test budgets 300 (default)
@@ -23,6 +27,10 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tm_package::PackageDigest;
+
+#[path = "support/readme.rs"]
+mod readme;
+use readme::Readme;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -107,6 +115,15 @@ fn firecracker_pin() -> Result<String> {
     ))
 }
 
+/// The same as a `--firecracker` value.
+fn firecracker_flag() -> Result<String> {
+    let Some(program) = firecracker() else {
+        return Ok(String::new());
+    };
+    let digest = PackageDigest::of(&fs::read(&program)?);
+    Ok(format!("{},{digest}", fs::canonicalize(program)?.display()))
+}
+
 /// The VMM that selects the Linux backend. Elsewhere HVF needs no selection.
 fn firecracker() -> Option<PathBuf> {
     std::env::var_os("TM_FIRECRACKER")
@@ -153,6 +170,12 @@ struct World {
     disk: bool,
     /// The program is a script, and that disk has its interpreter.
     script: bool,
+    /// What the README's placeholders stand for in this scenario.
+    means: Vec<(String, String)>,
+    /// The program is plain: the typed pack declares no input or reply.
+    plain: bool,
+    /// The size in MiB a machine with that disk is sealed with, if not 512.
+    memory: Option<u32>,
 }
 
 impl Drop for World {
@@ -184,6 +207,64 @@ impl World {
         command
     }
 
+    /// The README's text with this scenario's values for its placeholders.
+    fn filled(&self, text: &str) -> String {
+        self.means
+            .iter()
+            .fold(text.to_string(), |text, (from, to)| text.replace(from, to))
+    }
+
+    /// README text as a shell script, run as a reader would run it.
+    fn shell(&self, text: &str) -> Result<Command> {
+        let script = self.filled(text);
+        let path = std::env::join_paths(
+            std::iter::once(self.binary.parent().ok_or("no parent directory")?.into()).chain(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+            ),
+        )?;
+        let mut command = Command::new("/bin/sh");
+        // Recipes and Cargo run from the checkout; the rest in the scenario's folder.
+        let checkout = script
+            .split_whitespace()
+            .any(|word| word == "just" || word == "cargo");
+        command
+            .args(["-euc", &script])
+            .current_dir(if checkout { Path::new(ROOT) } else { &self.dir })
+            .env("PATH", path)
+            .env("TINYMACHINES_HOME", self.dir.join("home"))
+            .stdin(Stdio::null());
+        // What a command starts must not repeat this run.
+        for name in [
+            "TM_BDD_SLOW",
+            "TM_BDD_ONLY",
+            "TM_BDD_TIMING",
+            "TM_BDD_REQUIRE_VM",
+        ] {
+            command.env_remove(name);
+        }
+        if !script.contains("TM_BDD_") {
+            command.env_remove("TM_BDD_FIXTURES");
+        }
+        Ok(command)
+    }
+
+    fn readme_works(&mut self, scripts: &[String]) -> Result {
+        if scripts.is_empty() {
+            return Err("README.md has no such command".into());
+        }
+        for script in scripts {
+            let started = Instant::now();
+            let output = self.shell(script)?.output()?;
+            self.took = started.elapsed();
+            let ok = output.status.success();
+            self.last = Some(output);
+            if !ok {
+                return Err(format!("README command failed: {script}").into());
+            }
+        }
+        Ok(())
+    }
+
     fn expand(&self, text: &str) -> Result<String> {
         let mut text = text.to_string();
         for (name, value) in &self.vars {
@@ -205,7 +286,7 @@ impl World {
 
     fn run(&mut self, args: &[String]) -> Result {
         let mut command = self.command(args);
-        if self.trace_launch && args.first().is_some_and(|arg| arg == "run") {
+        if self.trace_launch && args.starts_with(&["machine".into(), "run".into()]) {
             command
                 .env("RUST_LOG", "off,tm_telemetry=debug")
                 .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT");
@@ -381,7 +462,8 @@ impl World {
     /// The example policy, with room for the larger machine a disk needs.
     fn sized(&self, config: &str) -> String {
         if self.disk {
-            config.replace("max_memory_mib = 128", "max_memory_mib = 512")
+            let ceiling = format!("max_memory_mib = {}", self.memory.unwrap_or(512));
+            config.replace("max_memory_mib = 128", &ceiling)
         } else {
             config.into()
         }
@@ -427,7 +509,7 @@ impl World {
     fn extra_pack(&mut self, arch: &str) -> Result {
         self.write("owner/extra.cpio", &newc("opt/tinymachine/extra"), 0o600)?;
         self.succeed(&format!(
-            "--json package seal-pack --name extra --publisher pack-fixture --arch {arch} \
+            "--json package seal-pack --pack-version 1 --name extra --publisher pack-fixture --arch {arch} \
              --rootfs owner/extra.cpio \
              --key owner/pack-signer/state/keys/app.pkcs8 owner/extra.tinypack"
         ))?;
@@ -464,7 +546,7 @@ impl World {
             "--rootfs owner/pack.cpio"
         };
         // Only a program written for calls has one.
-        let contract = if self.script {
+        let contract = if self.script || self.plain {
             ""
         } else {
             "--input utf8 --reply utf8 "
@@ -479,11 +561,57 @@ impl World {
             ""
         };
         self.succeed(&format!(
-            "--json package seal-pack --name typed --publisher pack-fixture --arch {arch} \
+            "--json package seal-pack --pack-version 1 --name typed --publisher pack-fixture --arch {arch} \
              {contents} {contract}{applications}\
              --key owner/pack-signer/state/keys/app.pkcs8 owner/typed.tinypack"
         ))?;
         self.save("archive_pin", "pin")
+    }
+
+    /// Build with this machine's own `owner-build.toml` and nothing else: it names no
+    /// application key, and no run configuration is written.
+    fn built_here(&mut self, pack: bool) -> Result {
+        self.developer_machine()?;
+        if pack {
+            self.typed_pack(std::env::consts::ARCH)?;
+            self.provision_pack()?;
+            let source = format!("{ROOT}/tests/features/projects/typed/app.c");
+            fs::copy(source, self.dir.join("hello/app.c"))?;
+        }
+        for entry in fs::read_dir(self.dir.join("owner"))? {
+            let path = entry?.path();
+            let name = path.file_name().ok_or("no file name")?;
+            if path.is_file() {
+                fs::copy(&path, self.dir.join("home").join(name))?;
+            }
+        }
+        let config: String = self
+            .read("owner/owner-build.toml")?
+            .replace("'boot-signer/", "'../owner/boot-signer/")
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("app_signing_key"))
+            .collect();
+        self.write("home/owner-build.toml", config.as_bytes(), 0o600)?;
+        // The scenario is about the first machine this signer signs.
+        fs::remove_file(self.dir.join("home/state/keys/app.trust"))?;
+        let pack = if pack { "--pack typed " } else { "" };
+        self.succeed(&if cfg!(target_os = "linux") {
+            self.compile("hello/app.c", "owner/app")?;
+            format!("--json package seal --program owner/app {pack}app.tinymachine")
+        } else {
+            // What the builder makes stays in the machine, so this stands in for it.
+            let fixtures = std::env::var_os("TM_BDD_FIXTURES").ok_or("TM_BDD_FIXTURES is unset")?;
+            let program = Path::new(&fixtures).join("boot/fixture-app");
+            fs::copy(program, self.dir.join("owner/app"))?;
+            format!("--json build hello {pack}-o app.tinymachine")
+        })?;
+        self.save("signer_enrolled", "enrolled")?;
+        for (pointer, name) in [("application", "app"), ("base", "base")] {
+            self.save(pointer, name)?;
+            let digest = self.vars[name].trim_start_matches("sha384:").to_string();
+            self.vars.insert(name.into(), digest);
+        }
+        Ok(())
     }
 
     /// Build a project and provision the two example run configurations for it.
@@ -510,11 +638,10 @@ impl World {
         };
         let out = "owner/app.tinymachine";
         // A machine with a software disk boots larger than the starter's request.
-        let config = if self.disk {
-            "--memory-mib 512 --config owner/owner-build.toml --json"
-        } else {
-            "--config owner/owner-build.toml --json"
-        };
+        let mut config = String::from("--config owner/owner-build.toml --json");
+        if self.disk {
+            config = format!("--memory-mib {} {config}", self.memory.unwrap_or(512));
+        }
         self.succeed(&if cfg!(target_os = "linux") {
             format!("{make} {with}{config} {out}")
         } else {
@@ -618,6 +745,20 @@ impl World {
         Ok(pid.to_owned())
     }
 
+    /// Wait until the newest background command has printed `text` `times` times.
+    fn wait_for_output(&mut self, text: &str, times: usize) -> Result {
+        let (child, log, _) = self.background.last_mut().ok_or("nothing is running")?;
+        // No time limit, as for a file that should appear.
+        while fs::read_to_string(&log)?.matches(text).count() < times {
+            if let Some(status) = child.try_wait()? {
+                let error = fs::read_to_string(log.with_extension("err"))?;
+                return Err(format!("command exited ({status}): {error}").into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
     fn step(&mut self, step: &str) -> Result {
         let (shape, values) = quoted(step);
         let expanded = values
@@ -626,6 +767,58 @@ impl World {
             .collect::<Result<Vec<_>>>()?;
         let value = |i: usize| -> Result<String> { Ok(expanded[i].clone()) };
         match shape.as_str() {
+            "the README's \"\" works" => {
+                let lines = readme()?.select(&values[0]);
+                self.readme_works(&lines)?;
+            }
+            "the README block with \"\" works" => {
+                let readme = readme()?;
+                let blocks: Vec<String> = readme
+                    .blocks_with(&values[0])
+                    .iter()
+                    .map(|block| block.text.clone())
+                    .collect();
+                self.readme_works(&blocks)?;
+            }
+            "the README's \"\" is started" => {
+                let lines = readme()?.select(&values[0]);
+                let [line] = lines.as_slice() else {
+                    return Err(format!("not one README command: {lines:?}").into());
+                };
+                let log = self
+                    .dir
+                    .join(format!("background-{}", self.background.len()));
+                // `exec`, so that stopping the shell stops the command.
+                let child = self
+                    .shell(&format!("exec {line}"))?
+                    .stdout(fs::File::create(&log)?)
+                    .stderr(fs::File::create(log.with_extension("err"))?)
+                    .spawn()?;
+                self.background.push((child, log, Instant::now()));
+            }
+            "in the README \"\" means \"\"" => {
+                let pair = (values[0].clone(), value(1)?);
+                self.means.push(pair);
+            }
+            "the README configuration with \"\" is saved as \"\"" => {
+                let readme = readme()?;
+                let block = readme
+                    .blocks
+                    .iter()
+                    .find(|block| block.language == "toml" && block.text.contains(&values[0]))
+                    .ok_or("README.md has no such configuration")?;
+                self.write(&value(1)?, self.filled(&block.text).as_bytes(), 0o600)?;
+            }
+            "the boot builder's outputs" => {
+                let from = PathBuf::from(
+                    std::env::var_os("TM_BDD_FIXTURES").ok_or("TM_BDD_FIXTURES is unset")?,
+                )
+                .join("mailbox");
+                for name in ["Image", "initramfs.cpio", "boot.provenance", "fixture-app"] {
+                    fs::copy(from.join(name), self.dir.join(name))?;
+                }
+            }
+            "the run configurations are written for what was built" => self.install(0)?,
             "a developer machine" => self.developer_machine()?,
             "a built machine" => {
                 self.developer_machine()?;
@@ -638,6 +831,8 @@ impl World {
                 fs::copy(format!("{source}/app.c"), self.dir.join("hello/app.c"))?;
                 self.built_machine("hello", false)?;
             }
+            "a machine built here" => self.built_here(false)?,
+            "a machine with a typed contract built here" => self.built_here(true)?,
             "an owner config for a \"\" base" => self.builderless_owner(&format!(
                 "base seal-fixture --arch {} --kernel kernel --initramfs base.cpio \
                  --provenance provenance",
@@ -657,6 +852,14 @@ impl World {
                 self.disk = true;
                 self.developer_machine()?;
                 let source = format!("{ROOT}/tests/features/projects/disk/app.c");
+                fs::copy(source, self.dir.join("hello/app.c"))?;
+                self.built_machine("hello", true)?;
+            }
+            "a built machine with a software disk from the \"\" project with \"\" MiB" => {
+                self.memory = Some(value(1)?.parse()?);
+                (self.disk, self.plain) = (true, true);
+                self.developer_machine()?;
+                let source = format!("{ROOT}/tests/features/projects/{}/app.c", value(0)?);
                 fs::copy(source, self.dir.join("hello/app.c"))?;
                 self.built_machine("hello", true)?;
             }
@@ -701,6 +904,14 @@ impl World {
                         self.dir.join(&into).join(name),
                     )?;
                 }
+            }
+            "the project \"\" asks for \"\" MiB" => {
+                let name = format!("{}/tinymachine.toml", value(0)?);
+                let asked = format!("memory_mib = {}", value(1)?);
+                let project = self.read(&name)?;
+                assert!(project.contains("memory_mib = 128"), "{project}");
+                let project = project.replace("memory_mib = 128", &asked);
+                self.write(&name, project.as_bytes(), 0o600)?;
             }
             "a file \"\" containing \"\"" => {
                 self.write(&value(0)?, value(1)?.as_bytes(), 0o600)?;
@@ -761,6 +972,12 @@ impl World {
                 command.env("TINYMACHINES_SENDER", value(1)?);
                 self.last = Some(command.stdin(Stdio::null()).output()?);
             }
+            "I run \"\" with \"\" set to \"\"" => {
+                let args = self.args(&values[0])?;
+                let mut command = self.command(&args);
+                command.env(value(1)?, value(2)?);
+                self.last = Some(command.stdin(Stdio::null()).output()?);
+            }
             "I let others read \"\"" => {
                 use std::os::unix::fs::PermissionsExt as _;
                 let path = self.dir.join(value(0)?);
@@ -805,23 +1022,17 @@ impl World {
                 let child = command.spawn()?;
                 self.background.push((child, log, started));
             }
+            "it prints \"\" \"\" times" => {
+                self.wait_for_output(&value(0)?, value(1)?.parse()?)?;
+            }
             "the background command is refused" => {
                 if self.join_background()? {
                     return Err("expected the background command to be refused".into());
                 }
             }
             "it reports \"\" \"\" times" => {
-                let (status, times) = (format!("\"status\":\"{}\"", value(0)?), value(1)?);
-                let times: usize = times.parse()?;
-                let (child, log, _) = self.background.last_mut().ok_or("nothing is running")?;
-                // No time limit, as for a file that should appear.
-                while fs::read_to_string(&log)?.matches(&status).count() < times {
-                    if let Some(status) = child.try_wait()? {
-                        let error = fs::read_to_string(log.with_extension("err"))?;
-                        return Err(format!("command exited ({status}): {error}").into());
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                let status = format!("\"status\":\"{}\"", value(0)?);
+                self.wait_for_output(&status, value(1)?.parse()?)?;
             }
             "I kill it" => {
                 let (child, _, _) = self.background.last_mut().ok_or("nothing is running")?;
@@ -953,6 +1164,12 @@ impl World {
         }
         Ok(())
     }
+}
+
+fn readme() -> Result<Readme> {
+    Ok(Readme::parse(&fs::read_to_string(format!(
+        "{ROOT}/README.md"
+    ))?))
 }
 
 fn kill(pids: &[String]) -> Result {
@@ -1124,6 +1341,20 @@ fn run_all(base: &Path) -> Result {
     let covered = covered(&scenarios, &commands_found);
     let readme = fs::read_to_string(format!("{ROOT}/README.md"))?;
     let mut problems = Vec::new();
+    let (mut lines, mut blocks) = (Vec::new(), Vec::new());
+    for step in scenarios.iter().flat_map(|scenario| &scenario.steps) {
+        let (shape, mut values) = quoted(step);
+        match shape.as_str() {
+            "the README's \"\" works" | "the README's \"\" is started" => {
+                lines.append(&mut values);
+            }
+            "the README block with \"\" works" => blocks.append(&mut values),
+            _ => {}
+        }
+    }
+    for command in Readme::parse(&readme).unrun(&lines, &blocks) {
+        problems.push(format!("no scenario runs README.md's `{command}`"));
+    }
     for (command, options) in &commands_found {
         for (success, kind) in [(true, "succeeding"), (false, "refused")] {
             if !covered.contains(&(command.clone(), success)) {
@@ -1151,14 +1382,19 @@ fn run_all(base: &Path) -> Result {
     if vm && cfg!(target_os = "linux") {
         println!("Linux: machines are sealed by this harness; `build` is not exercised");
     }
+    let image_config = std::env::var("TM_BDD_IMAGES").ok();
     let only = std::env::var("TM_BDD_ONLY").unwrap_or_default();
     let (mut passed, mut skipped) = (0, 0);
     for (number, scenario) in scenarios.iter().enumerate() {
         let tagged = |tag: &str| scenario.tags.iter().any(|t| t == tag);
         let reason = if !scenario.name.contains(&only) {
             Some("filtered by TM_BDD_ONLY")
+        } else if tagged("@slow") && std::env::var_os("TM_BDD_SLOW").is_none() {
+            Some("takes hours; TM_BDD_SLOW is unset")
         } else if tagged("@vm") && !vm {
             Some("boots a VM; no fixtures for this host")
+        } else if tagged("@images") && image_config.is_none() {
+            Some("pulls public images; run `just images`")
         } else if tagged("@builder") && !cfg!(target_os = "macos") {
             Some("needs the Apple Silicon builder")
         } else if tagged("@macos") && !cfg!(target_os = "macos") {
@@ -1178,11 +1414,31 @@ fn run_all(base: &Path) -> Result {
         let dir = base.join(number.to_string());
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let mut world = World {
-            dir,
+            means: Vec::new(),
+            dir: dir.clone(),
             binary: binary.clone(),
             vars: BTreeMap::from([
                 ("launch_budget_ms".into(), launch_budget_ms.to_string()),
                 ("arch".into(), std::env::consts::ARCH.into()),
+                ("firecracker".into(), firecracker_flag()?),
+                // Nothing where HVF needs no selection.
+                (
+                    "vmm".into(),
+                    match firecracker_flag()?.as_str() {
+                        "" => String::new(),
+                        pin => format!("--firecracker {pin}"),
+                    },
+                ),
+                (
+                    "image_config".into(),
+                    image_config.clone().unwrap_or_default(),
+                ),
+                ("root".into(), ROOT.into()),
+                ("dir".into(), dir.display().to_string()),
+                (
+                    "fixtures".into(),
+                    std::env::var("TM_BDD_FIXTURES").unwrap_or_default(),
+                ),
             ]),
             last: None,
             took: Duration::ZERO,
@@ -1190,13 +1446,15 @@ fn run_all(base: &Path) -> Result {
             background: Vec::new(),
             disk: false,
             script: false,
+            plain: false,
+            memory: None,
         };
         // Linux seals the machine itself, so say which scenarios never ran `build`.
         let sealed = cfg!(target_os = "linux")
             && scenario
                 .steps
                 .iter()
-                .any(|step| step.contains("a built machine"));
+                .any(|step| step.contains("a built machine") || step.contains("built here"));
         let note = if sealed { " (without `build`)" } else { "" };
         println!("  {}{note}", scenario.name);
         for step in &scenario.steps {
@@ -1244,6 +1502,9 @@ mod harness_tests {
             background: Vec::new(),
             disk: false,
             script: false,
+            means: Vec::new(),
+            plain: false,
+            memory: None,
         })
     }
 

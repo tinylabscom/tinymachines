@@ -386,3 +386,36 @@ fn a_signed_header_has_one_encoding() {
     let zero = SignedHeader { epoch: 0, ..header };
     assert_eq!(SignedHeader::decode(&zero.encode()), None);
 }
+
+#[test]
+fn a_run_names_its_own_nonzero_epoch() {
+    let mut run = [0; 16];
+    assert_eq!(tm_contract::mailbox::run_epoch(run), NonZeroU64::MIN);
+    run[..8].copy_from_slice(&0x0102_0304_0506_0708_u64.to_be_bytes());
+    assert_eq!(
+        tm_contract::mailbox::run_epoch(run).get(),
+        0x0102_0304_0506_0708
+    );
+}
+
+#[test]
+fn bodies_admit_their_limit_and_never_print_their_bytes() {
+    use tm_contract::mailbox::{Body, MAX_BODY_LEN};
+    assert!(Body::try_from(vec![0; MAX_BODY_LEN]).is_ok());
+    assert!(Body::try_from(vec![0; MAX_BODY_LEN + 1]).is_err());
+    let secret = Body::from_slice(b"secret").unwrap();
+    assert_eq!(format!("{secret:?}"), "Body { .. }");
+}
+
+#[test]
+fn output_of_exactly_the_largest_chunk_is_accepted() -> Result<(), Error> {
+    let envelope = Envelope {
+        correlation: CORRELATION,
+        message: Message::Output {
+            source: Source::Stdout,
+            sequence: 0,
+            body: Body::from_slice(&vec![0; MAX_OUTPUT_LEN])?,
+        },
+    };
+    envelope.encode().map(drop)
+}

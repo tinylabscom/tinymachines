@@ -302,7 +302,7 @@ fn native_sealed_software_fixture(
         for (name, disk, _, software) in &disks {
             let public_key = hex(&public);
             let manifest = format!(
-                "version = 1\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = '{name}'\n\
+                "version = 1\npack_version = '1'\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = '{name}'\n\
                  contribution_kind = 'software_disk'\ncontribution_len = {}\n\
                  contribution_digest = '{}'\npublic_key = '{public_key}'\n[publisher]\nname = '{publisher}'\nkey_id = '{}'\n\
                  [target]\narch = 'aarch64'\nabi = '{}'\n\
@@ -1045,7 +1045,7 @@ fn native_installed_run_uses_only_the_embedded_pinned_base()
         fixture.join("run.example.toml"),
         scratch.0.join("installed.toml"),
     )?;
-    refused("./hello.tinymachine", "operator profile is unavailable")?;
+    refused("./hello.tinymachine", "signed no application")?;
     assert!(!state.exists());
     fs::create_dir_all(&profile)?;
     for trust in ["app-trust.toml", "boot-trust.toml"] {
@@ -1404,7 +1404,7 @@ fn native_pack_contribution_returns_one_mailbox_reply() -> Result<(), Box<dyn st
     let contribution = pack_contribution("opt/tinymachine/pack-witness.txt");
     let public_key: String = pack_id.iter().map(|byte| format!("{byte:02x}")).collect();
     let manifest = format!(
-        "version = 1\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = 'tools'\n\
+        "version = 1\npack_version = '1'\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = 'tools'\n\
          contribution_len = {}\ncontribution_digest = '{}'\n\
          public_key = '{public_key}'\n[publisher]\nname = 'tools-fixture'\nkey_id = '{}'\n\
          [target]\narch = 'aarch64'\nabi = 'linux-mailbox-v1'\n\
@@ -1754,6 +1754,15 @@ fn native_pack_contribution_returns_one_mailbox_reply() -> Result<(), Box<dyn st
     let installed_public = fs::read(home.join("state/keys/evidence.public"))?;
     let verified = verify_receipt(&fs::read(receipt)?, &installed_public, None)?;
     assert_eq!(verified.outcome(), Outcome::ConfirmedStop);
+    // Without a profile, the packs' publishers are the build configuration's.
+    fs::copy(&build_config, scratch.0.join("owner-build.toml"))?;
+    let inspected = tinymachine(&cli)
+        .env("TINYMACHINES_HOME", &scratch.0)
+        .env("TINYMACHINES_APP_TRUST", "app.toml,fixture,1")
+        .current_dir(&scratch.0)
+        .args(["package", "inspect", "packed.tinymachine", "--json"])
+        .output()?;
+    assert!(inspected.status.success(), "{inspected:?}");
     let before = fs::read_dir(scratch.0.join("evidence"))?.count();
     let trust_file = |file: &str| scratch.0.join(file);
     let (app_trust, base_trust, first_trust, second_trust) = (
@@ -1838,7 +1847,7 @@ fn native_pack_contribution_returns_one_mailbox_reply() -> Result<(), Box<dyn st
         return Err(format!("expected a stopped launch: {unsigned:?}").into());
     };
     assert_eq!(
-        verify_receipt(receipt.as_bytes(), &evidence_public, None)?.attempt_id(),
+        verify_receipt(&receipt.bytes()?, &evidence_public, None)?.attempt_id(),
         attempt_id
     );
     let refused_receipt = local
@@ -1913,7 +1922,7 @@ fn native_pack_contribution_returns_one_mailbox_reply() -> Result<(), Box<dyn st
     );
     assert!(wrong_reply.reply().is_none());
     assert_eq!(
-        verify_receipt(wrong_stop.receipt.as_bytes(), &evidence_public, None)?.outcome(),
+        verify_receipt(&wrong_stop.receipt.bytes()?, &evidence_public, None)?.outcome(),
         Outcome::ConfirmedStop
     );
     if let Some(handoff) = std::env::var_os("TM_PACK_HANDOFF_DIR") {
@@ -2491,7 +2500,28 @@ fn native_dev_loop_shows_an_edited_reply() -> Result<(), Box<dyn std::error::Err
     eprintln!("edit to reply: {:?}", start.elapsed());
     assert_eq!(said["stdout"], "goodbye\n", "{said}");
     assert_eq!(said["status"], "confirmed_stop", "{said}");
-    let archives = fs::read_dir(home.join("state/dev"))?.count();
+    let mut archives = 0;
+    for entry in fs::read_dir(home.join("state/dev"))? {
+        archives += usize::from(entry?.path().extension() == Some("tinymachine".as_ref()));
+    }
     assert_eq!(archives, 1, "only the newest build is kept");
+
+    // What `build` writes runs on the same trust, with nothing else named.
+    let owner = fs::read_to_string(&config)?
+        .replace("'parent.boot'", "'../parent.boot'")
+        .replace("'base.toml'", "'../base.toml'");
+    fs::write(home.join("owner-build.toml"), owner)?;
+    let app = scratch.0.join("hello.tinymachine");
+    let built = tinymachine(&cli)
+        .env("TINYMACHINES_HOME", &home)
+        .arg("build")
+        .arg(&project)
+        .arg("--output")
+        .arg(&app)
+        .output()?;
+    assert!(built.status.success(), "{built:?}");
+    let (ok, said) = run(&[app.to_str().ok_or("path")?])?;
+    assert!(ok, "{said}");
+    assert_eq!(said["stdout"], "goodbye\n", "{said}");
     Ok(())
 }

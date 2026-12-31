@@ -24,8 +24,8 @@ fn a_receipt_verifies_against_the_generating_key_alone() -> Result<(), Box<dyn s
     let receipt = journal.finish();
     fs::remove_dir_all(&directory)?;
     let receipt = receipt?;
-    verify_receipt(receipt.as_bytes(), &public, None)?;
+    verify_receipt(&receipt.bytes()?, &public, None)?;
     let other = *tm_keys::Signer::load(&tm_keys::generate()?)?.public_key();
-    assert!(verify_receipt(receipt.as_bytes(), &other, None).is_err());
+    assert!(verify_receipt(&receipt.bytes()?, &other, None).is_err());
     Ok(())
 }

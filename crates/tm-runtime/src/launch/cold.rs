@@ -13,7 +13,7 @@ use super::{
 };
 
 /// Operator-selected Firecracker confinement. Failed preflight never changes providers.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FirecrackerSandbox {
     /// Our own namespace sandbox, which needs no program on the host but the
@@ -1093,7 +1093,13 @@ pub(super) mod local {
         for (slot, (name, disk)) in software_disks.iter_mut().zip(&artifacts.software_disks) {
             *slot = Some(disk.vmm(name));
         }
-        let inputs = assemble_boot_inputs(bundle, app.bytes, app.digest, software_disks);
+        let inputs = assemble_boot_inputs(
+            bundle,
+            app.bytes,
+            app.digest,
+            software_disks,
+            profile.memory_mib,
+        );
         Ok((inputs, profile))
     }
 
@@ -1103,6 +1109,7 @@ pub(super) mod local {
         application: &'a [u8],
         application_digest: &'a [u8; DISK_HASH_BYTES],
         software_disks: SoftwareDisks<'a>,
+        memory_mib: u32,
     ) -> BootInputs<'a> {
         BootInputs {
             protocol: BootProtocol::Mailbox,
@@ -1111,6 +1118,7 @@ pub(super) mod local {
             application,
             application_digest,
             software_disks,
+            memory_mib,
         }
     }
 
@@ -1121,15 +1129,20 @@ pub(super) mod local {
         policy: &LocalPolicy,
     ) -> Result<(App<'a>, BackendProfile), ColdFailure> {
         let application = &artifacts.application;
+        let manifest = application.manifest();
         let profile = if !artifacts.software_disks.is_empty() {
-            selected
+            let mut profile = selected
                 .backend
                 .software_profile()
-                .ok_or(ColdFailure::UnsupportedRequirements)?
+                .ok_or(ColdFailure::UnsupportedRequirements)?;
+            // A machine with a software disk boots with the size it was signed with.
+            profile.memory_mib = manifest
+                .memory_mib
+                .map_or(profile.memory_mib, std::num::NonZeroU32::get);
+            profile
         } else {
             selected.backend.profile()
         };
-        let manifest = application.manifest();
         // Publisher evidence is already authenticated by verify_inputs and
         // never becomes a guest artifact. Other dependencies remain unsupported.
         let mut guest_members = manifest

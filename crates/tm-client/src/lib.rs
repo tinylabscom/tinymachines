@@ -3,8 +3,8 @@
 use std::path::Path;
 
 pub use tm_audit::{
-    ExecutionReceipt, MAX_RECEIPT_BYTES, Recovery as AttemptEvidence, VerifiedCheckpoint,
-    VerifiedReceipt, valid_attempt_id,
+    ExecutionReceipt, Recovery as AttemptEvidence, VerifiedCheckpoint, VerifiedReceipt,
+    valid_attempt_id,
 };
 pub use tm_audit::{MailboxOutcome, MailboxReason};
 pub use tm_audit::{
@@ -14,12 +14,14 @@ pub use tm_audit::{
 pub use tm_build::rootfs::{MAX_ROOTFS_BYTES, PreparedRootfs};
 pub use tm_build::{
     BuildEvidenceError, BuildOverrides, BuilderSeal, BuiltApplication, BuiltBase, BuiltInit,
-    OperatorTrust, PackContents, PackSeal, Program, ProgramSelection, SealedBuilder, SealedMachine,
-    SealedPack, choose_word,
+    ImageRoot, OperatorTrust, PackContents, PackSeal, Program, ProgramSelection, SealedBuilder,
+    SealedMachine, SealedPack, choose_word, launch_trust,
 };
 pub use tm_keys::{
     Error as KeyError, MAX_KEY_BYTES, PUBLIC_KEY_LEN, Signer, generate as generate_key,
 };
+#[cfg(unix)]
+mod image;
 #[cfg(unix)]
 mod ipc;
 pub mod local;
@@ -31,6 +33,8 @@ mod names;
 mod packs;
 #[cfg(unix)]
 mod senders;
+#[cfg(unix)]
+mod setup;
 mod transient;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod warm;
@@ -43,6 +47,8 @@ pub use packs::{
 };
 #[cfg(unix)]
 pub use senders::SenderList;
+#[cfg(unix)]
+pub use setup::ensure_set_up;
 pub use tm_package::pack::{Application, MailboxBodyType, MailboxContract, PackResources};
 pub use tm_package::{
     Encoding, GuestArch, GuestTarget, MAX_MEMBER_BYTES, PackageDigest, Role, VerifiedPackage,
@@ -52,11 +58,11 @@ pub use tm_runtime::boot::{
 };
 pub use tm_runtime::config::{LoadError, LoadedWorkload};
 #[doc(hidden)]
-pub use tm_runtime::input::read_bounded;
+pub use tm_runtime::input::{open_regular, read_bounded};
 pub use tm_runtime::launch::{
     BackendProfile, ColdRun, ColdRunError, ExecutionPlan, FirecrackerSandbox, LaunchRequest,
     LaunchTrust, LocalBackend, LocalPolicy, LocalRun, ReadAhead, Readiness, ReadinessRefusal,
-    RunMessage, RunMessages, TrustSource, VerifyLaunchError, WarmStart,
+    RunMessage, RunMessages, SOFTWARE_MEMORY_MIB, TrustSource, VerifyLaunchError, WarmStart,
 };
 pub use tm_runtime::launch::{WARM_JANITOR_ARG, enroll_key, reset_clock, run_warm_janitor};
 pub use tm_runtime::mailbox::{
@@ -81,6 +87,25 @@ pub use warm::{WarmError, WarmReady};
 
 mod error;
 pub use error::Error;
+
+/// A signed machine kept on disk, and what launching it needs to know.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MachineFile {
+    /// The `.tinymachine` file.
+    pub archive: std::path::PathBuf,
+    /// Its application archive digest.
+    pub application: PackageDigest,
+    /// Its signed workload base digest.
+    pub base: PackageDigest,
+    /// The parent base selected before any pack contribution.
+    pub input_base: PackageDigest,
+    /// Memory to launch it with.
+    pub memory_mib: u32,
+    /// The operator trust that verifies its base.
+    pub base_trust: OperatorTrust,
+    /// The operator trust that verifies each pack, in composition order.
+    pub pack_trust: Vec<OperatorTrust>,
+}
 
 /// Product entry point; delegates each operation to its authority.
 #[derive(Debug, Default)]
@@ -243,7 +268,10 @@ impl Client {
         owner_config: &Path,
         selection: ProgramSelection<'_>,
     ) -> Result<SealedMachine, BuildEvidenceError> {
-        let sealed = tm_build::seal_program(program, owner_config, selection)?;
+        self.sealed(tm_build::seal_program(program, owner_config, selection)?)
+    }
+
+    fn sealed(&self, sealed: SealedMachine) -> Result<SealedMachine, BuildEvidenceError> {
         self.record(Operation::MachineBuilt {
             application: sealed.application.to_string(),
             base: sealed.base.to_string(),
@@ -441,10 +469,30 @@ impl Client {
         )?)
     }
 
+    /// Verify an application for whichever supported architecture its publisher signed.
+    /// Neither its packs nor its base are checked.
+    ///
+    /// # Errors
+    /// Refuses the same inputs as [`Client::verify_application`].
+    pub fn verify_publisher(
+        &self,
+        archive: &Path,
+        trust: TrustSource<'_>,
+    ) -> Result<(GuestTarget, VerifiedPackage), Error> {
+        // Every target the publisher could have signed; only the exact one verifies.
+        let mut targets = GuestArch::ALL.into_iter().map(GuestTarget::fixture);
+        loop {
+            let target = targets.next().ok_or(tm_package::Error::Target)?;
+            match self.verify_application(archive, copy(&trust), &target) {
+                Err(Error::Package(tm_package::Error::Target)) => {}
+                verified => break Ok((target, verified?)),
+            }
+        }
+    }
+
     /// Verify an application and its composed packs for display, not admission.
     ///
-    /// The guest architecture is whichever supported one the publisher signed. Returns the
-    /// packs' merged Call contract. The pinned base is not opened.
+    /// Returns the packs' merged Call contract. The pinned base is not opened.
     ///
     /// # Errors
     /// Refuses the same application inputs as [`Client::verify_application`], and
@@ -455,15 +503,7 @@ impl Client {
         trust: TrustSource<'_>,
         packs: &[TrustSource<'_>],
     ) -> Result<(VerifiedPackage, Option<MailboxContract>), Error> {
-        // Every target the publisher could have signed; only the exact one verifies.
-        let mut targets = GuestArch::ALL.into_iter().map(GuestTarget::fixture);
-        let (target, verified) = loop {
-            let target = targets.next().ok_or(tm_package::Error::Target)?;
-            match self.verify_application(archive, copy(&trust), &target) {
-                Err(Error::Package(tm_package::Error::Target)) => {}
-                verified => break (target, verified?),
-            }
-        };
+        let (target, verified) = self.verify_publisher(archive, trust)?;
         // Inspection grants nothing, so it records no trust position.
         let (mailbox, _) =
             launch::verify_packs(&verified, packs, &target, trust_time()?, |_, _| Ok(()))?;
@@ -615,31 +655,31 @@ impl Client {
     /// A Cast acceptance does not create a terminal receipt until it closes.
     ///
     /// # Errors
-    /// Refuses missing, oversized, non-mailbox, or unauthenticated receipts.
+    /// Refuses missing, non-mailbox, or unauthenticated receipts.
     pub fn read_mailbox_receipt(
         &self,
         path: &Path,
         trusted_key: &[u8],
     ) -> Result<VerifiedReceipt, tm_audit::Error> {
-        let bytes = read_bounded(path, MAX_RECEIPT_BYTES)?;
-        let verified = self.verify_execution_receipt(&bytes, trusted_key, None)?;
+        let (file, _) = open_regular(path, u64::MAX)?;
+        let verified = self.verify_execution_receipt(file, trusted_key, None)?;
         if verified.mailbox_request().is_none() {
             return Err(tm_audit::Error::Format);
         }
         Ok(verified)
     }
 
-    /// Verify a complete receipt without consulting runtime state or telemetry.
+    /// Verify a complete receipt of any size, as it is read, without consulting runtime state or telemetry.
     ///
     /// # Errors
     /// Refuses missing, tampered, or untrusted evidence and incompatible checkpoints.
     pub fn verify_execution_receipt(
         &self,
-        bytes: &[u8],
+        receipt: impl std::io::Read,
         trusted_key: &[u8],
         known_prefix: Option<&VerifiedCheckpoint>,
     ) -> Result<VerifiedReceipt, tm_audit::Error> {
-        tm_audit::verify_receipt(bytes, trusted_key, known_prefix)
+        tm_audit::verify_receipt_from(receipt, trusted_key, known_prefix)
     }
 
     /// Authenticate a separately acquired audit checkpoint for use as a trusted prefix.

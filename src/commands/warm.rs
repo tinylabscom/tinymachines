@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::{error::Error, output::Output};
+use crate::{error::Error, local::run_config::Settings, output::Output};
 
 #[derive(clap::Args)]
 pub(super) struct Args {
@@ -11,12 +11,14 @@ pub(super) struct Args {
     /// The run configuration to use instead of the one installed on this machine.
     #[arg(long)]
     config: Option<PathBuf>,
+    #[command(flatten)]
+    settings: Settings,
 }
 
 impl Args {
     #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
     pub(super) fn run(self, _output: Output) -> Result<(), Error> {
-        let _ = (self.machine, self.config);
+        let _ = (self.machine, self.config, self.settings);
         Err("keeping a machine warm requires Linux or Apple Silicon macOS".into())
     }
 
@@ -31,8 +33,8 @@ impl Args {
         warm_root()?;
         let name = warm_name(&self.machine)
             .ok_or_else(|| format!("no machine at {}", self.machine.display()))?;
-        let (config, cold) = (self.config.as_deref(), Default::default());
-        super::run::with_launch_config(&self.machine, config, cold, |request, owner| {
+        let from = (self.config.as_deref(), self.settings);
+        super::run::with_launch_config(&self.machine, from, Default::default(), |request, owner| {
             let ended = Client::local().keep_warm(&request, &owner, &name, |ready| {
                 let millis = ready.prepared.as_millis();
                 // Losing the terminal is no reason to stop serving launches.

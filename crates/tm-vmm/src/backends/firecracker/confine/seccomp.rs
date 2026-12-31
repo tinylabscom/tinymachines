@@ -32,8 +32,6 @@ use std::os::fd::{FromRawFd, OwnedFd};
 
 use libc as l;
 
-use super::super::{MEMORY_MIB, SOFTWARE_MEMORY_MIB};
-
 #[cfg(not(all(
     target_os = "linux",
     target_pointer_width = "64",
@@ -388,7 +386,7 @@ impl Filter {
     }
 
     /// Also permit what saving a guest needs. That guest never gets an app.
-    pub(super) fn and_save(self) -> Self {
+    pub(super) fn and_save(self, memory_mib: u32) -> Self {
         self.and(KVM_SAVE, |f| {
             f.allow_api();
             let create = l::O_CREAT | l::O_TRUNC | l::O_WRONLY | l::O_RDWR | l::O_CLOEXEC;
@@ -396,9 +394,11 @@ impl Filter {
             f.allow(l::SYS_openat, &[(2, flags, 0)]);
             #[cfg(target_arch = "x86_64")]
             f.allow(l::SYS_open, &[(1, flags, 0)]);
-            for memory_mib in [MEMORY_MIB, SOFTWARE_MEMORY_MIB] {
-                f.allow(l::SYS_ftruncate, &[eq(1, memory_mib * 1024 * 1024)]);
-            }
+            // This guest's memory file and no other size; 4096 MiB overflows `eq`.
+            f.allow(
+                l::SYS_ftruncate,
+                &[(1, u64::MAX, u64::from(memory_mib) << 20)],
+            );
             f.allow(l::SYS_fsync, &[]);
         })
     }
@@ -621,7 +621,7 @@ mod tests {
     fn saving_and_restoring_each_add_only_what_they_need() {
         let cold = Filter::for_page(SignalPolicy::PrivatePidNamespace, 4096);
         let restore = Filter::for_page(SignalPolicy::PrivatePidNamespace, 4096).and_restore();
-        let save = Filter::for_page(SignalPolicy::PrivatePidNamespace, 4096).and_save();
+        let save = Filter::for_page(SignalPolicy::PrivatePidNamespace, 4096).and_save(128);
         // Every added rule follows the unchanged cold-boot ones.
         let common = cold.0.len() - 1;
         for filter in [&restore, &save] {
@@ -644,6 +644,11 @@ mod tests {
             assert!(allowed(&save, call), "{call:x?}");
             assert!(!allowed(&cold, call), "{call:x?}");
         }
+        // Past 32 bits, and still only this guest's size.
+        let larger = Filter::for_page(SignalPolicy::PrivatePidNamespace, 4096).and_save(4096);
+        let resize = |mib: u64| (l::SYS_ftruncate, [3, mib << 20, 0, 0, 0, 0]);
+        assert!(allowed(&larger, resize(4096)));
+        assert!(!allowed(&larger, resize(128)) && !allowed(&save, resize(4096)));
         for call in KVM_RESTORE.iter().map(ioctl) {
             assert!(allowed(&restore, call), "{call:x?}");
             assert!(!allowed(&cold, call), "{call:x?}");

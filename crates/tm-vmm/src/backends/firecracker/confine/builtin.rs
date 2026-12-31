@@ -73,7 +73,7 @@ fn start_with_probe(
     };
     // There is no private mount here: the VMM reopens its inherited descriptor.
     let drive_path = drive.map(|drive| format!("/proc/self/fd/{}", drive.file.as_raw_fd()));
-    let config = disk::config(drive.zip(drive_path.as_deref()));
+    let config = disk::config(drive.zip(drive_path.as_deref()), stage.memory_mib);
     let fds: Vec<_> = drive.iter().map(|drive| drive.file.as_raw_fd()).collect();
     let policy = Policy::prepare(&stage.path, &stage.staged)?;
     if let Some(drive) = drive {

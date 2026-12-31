@@ -400,6 +400,11 @@ fn only_a_built_machine_is_kept_warm() -> TestResult {
         &["machine", "run", "project", "--require-warm"],
         "takes a built file",
     )?;
+    // Nor do a folder's settings come from flags.
+    scratch.refused(
+        &["machine", "run", ".", "--max-vcpus", "1"],
+        "take a built .tinymachine file",
+    )?;
     scratch.refused(&["machine", "warm", "missing.tinymachine"], "no machine at")
 }
 
@@ -407,11 +412,11 @@ fn only_a_built_machine_is_kept_warm() -> TestResult {
 fn installed_profile_refuses_shared_or_escaping_inputs() -> TestResult {
     let scratch = Scratch::new("profile")?;
     let inspect = ["package", "inspect", "app.tinymachine"];
-    scratch.refused(&inspect, "operator profile is unavailable")?;
+    scratch.refused(&inspect, "signed no application")?;
     let config = scratch.dir("home", 0o777)?;
     scratch.refused(&inspect, "not a symlink, and not writable by group/others")?;
     fs::set_permissions(&config, Permissions::from_mode(0o700))?;
-    scratch.refused(&inspect, "operator profile is unavailable")?;
+    scratch.refused(&inspect, "signed no application")?;
 
     let publisher =
         |trust: &str| format!("trust = \"{trust}\"\npublisher = \"p\"\nminimum_generation = 1\n");
@@ -444,9 +449,32 @@ fn installed_profile_refuses_shared_or_escaping_inputs() -> TestResult {
     // `run` takes only an archive path when it uses this profile.
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         scratch.refused(
-            &["machine", "run", "app.bin"],
+            &["machine", "run", "./app.bin"],
             "takes a .tinymachine archive path",
         )?;
+    }
+    // With no profile, this machine's own trust is held to the same rule.
+    fs::remove_file(config.join("installed.toml"))?;
+    assert!(scratch.json(&["trust", "enroll"])?.0);
+    scratch.refused(&inspect, "No such file")?;
+    for shared in ["home", "home/state/keys"] {
+        let path = scratch.0.join(shared);
+        fs::set_permissions(&path, Permissions::from_mode(0o777))?;
+        for args in [
+            &inspect[..],
+            &["machine", "run", "app.tinymachine", "--config", "own.toml"],
+        ] {
+            fs::write(scratch.0.join("own.toml"), "")?;
+            let (ok, report) = scratch.json(args)?;
+            assert!(!ok, "{report}");
+            assert!(
+                report["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("must be a")),
+                "{report}"
+            );
+        }
+        fs::set_permissions(&path, Permissions::from_mode(0o700))?;
     }
     let relative = scratch
         .command(&inspect)

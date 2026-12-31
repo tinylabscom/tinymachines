@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 use tm_client::{
     Client, ColdRun, LaunchRequest, LocalRun, MailboxOutcome, MailboxReason, OutputSource,
-    TransientMailboxError, WarmStart,
+    ReadAhead, TransientMailboxError, WarmStart,
 };
 
 use super::{
@@ -16,17 +16,19 @@ use super::{
 };
 use crate::{
     error::{Error, MailboxRunFailure, ProgramExit, RunFailure, WithFields},
-    local::run_config::with_run_config,
+    local::run_config::{Config, Settings},
     output::Output,
 };
 
 #[derive(clap::Args)]
 pub(super) struct Args {
-    /// A project folder (or its `tinymachine.toml`) to build and run, or a
-    /// signed `.tinymachine` file to verify and run.
+    /// A project folder (or its `tinymachine.toml`) to build and run, a signed
+    /// `.tinymachine` file to verify and run, or, if neither has that name, a
+    /// public container image, such as `alpine:3.21`, whose own command to run.
     target: Option<PathBuf>,
-    /// For a folder or a script, the builder's `owner-build.toml`; for a file, the run
-    /// configuration. Each replaces the one installed on this machine.
+    /// For a folder, a script or an image, the builder's `owner-build.toml`; for a file,
+    /// a run configuration naming any of the launch settings below. Each replaces the
+    /// one installed on this machine.
     #[arg(long)]
     config: Option<PathBuf>,
     /// A pack for a script or a folder: a `.tinypack` file, or an installed
@@ -46,6 +48,10 @@ pub(super) struct Args {
     /// read it, so never a credential.
     #[arg(long = "env", value_name = "NAME=VALUE", requires = "words")]
     env: Vec<String>,
+    /// How much memory a machine with a pack's software disk gets, when
+    /// building one; 512 unless the project or a pack says otherwise.
+    #[arg(long)]
+    memory_mib: Option<std::num::NonZeroU32>,
     /// Give the program this file, or `-`, as its standard input. Data piped
     /// to this command is used without it.
     #[arg(long)]
@@ -59,12 +65,24 @@ pub(super) struct Args {
     /// Refuse to run unless `tinymachine machine warm` has a VM waiting.
     #[arg(long, conflicts_with = "detach")]
     require_warm: bool,
+    /// Ask the registry what the image's name leads to now, instead of running
+    /// the image that was pulled under it before.
+    #[arg(long)]
+    pull: bool,
+    #[command(flatten)]
+    settings: Settings,
 }
 
 impl Args {
     pub(super) fn run(self, output: Output) -> Result<(), Error> {
         if !self.words.is_empty() && self.target.is_some() {
-            return Err("what follows -- names no other target".into());
+            return Err(if self.target.as_deref().and_then(image_name).is_some() {
+                "an image runs its own command: it takes no arguments after --, \
+                 and what follows -- names no other target"
+            } else {
+                "what follows -- names no other target"
+            }
+            .into());
         }
         let target = self.target.unwrap_or_else(|| ".".into());
         // A `.tinymachine` name always means a signed file: a directory wearing
@@ -75,6 +93,36 @@ impl Args {
             _ => target.is_dir(),
         };
         let builds = folder || !self.words.is_empty();
+        let image = image_name(&target).filter(|_| !builds);
+        if self.pull && image.is_none() {
+            return Err("--pull takes the name of a public image".into());
+        }
+        if let Some(image) = image
+            && (self.detach || self.require_warm)
+        {
+            let option = if self.detach {
+                "--detach"
+            } else {
+                "--require-warm"
+            };
+            return Err(format!(
+                "{option} takes a built .tinymachine file, and there is no file {image}; \
+                 an image runs only without it"
+            )
+            .into());
+        }
+        if (builds || image.is_some()) && self.settings != Settings::default() {
+            return Err(
+                "the launch settings take a built .tinymachine file; a folder, a script or an \
+                 image takes them from owner-build.toml"
+                    .into(),
+            );
+        }
+        if !builds && self.memory_mib.is_some() {
+            return Err("a built machine already holds its memory size: \
+                 --memory-mib applies when building from a folder or a script"
+                .into());
+        }
         if builds && self.detach {
             return Err(
                 "--detach takes a built file: run `tinymachine build`, then run that".into(),
@@ -95,10 +143,12 @@ impl Args {
                 };
                 let input = self.input.as_deref();
                 return if self.words.is_empty() {
-                    super::project::run(&target, self.config, &packs, input, output)
+                    let memory = self.memory_mib;
+                    super::project::run(&target, self.config, &packs, memory, input, output)
                 } else {
-                    let (words, env) = (&self.words, &self.env);
-                    super::project::run_words(words, env, self.config, &packs, input, output)
+                    let program = (self.words.as_slice(), self.env.as_slice());
+                    let memory = self.memory_mib;
+                    super::project::run_words(program, self.config, &packs, memory, input, output)
                 };
             }
             #[cfg(not(unix))]
@@ -114,11 +164,24 @@ impl Args {
             }
             .into());
         }
+        if let Some(image) = image {
+            #[cfg(unix)]
+            return super::project::run_image(
+                image,
+                self.pull,
+                self.config,
+                self.input.as_deref(),
+                output,
+            );
+            #[cfg(not(unix))]
+            return Err(format!("there is no file {image}, and images need macOS or Linux").into());
+        }
         if self.detach {
             return machine::start(
                 machine::Launch {
                     application: target,
                     config: self.config,
+                    settings: self.settings,
                     name: self.name,
                 },
                 output,
@@ -144,8 +207,23 @@ impl Args {
         if self.require_warm {
             warm = warm.require();
         }
-        with_launch_config(&target, self.config.as_deref(), warm, run)
+        with_launch_config(&target, (self.config.as_deref(), self.settings), warm, run)
     }
+}
+
+/// `target` as the name of an image: no file has that name, and it is not
+/// written as a path or as a file `run` takes.
+fn image_name(target: &Path) -> Option<&str> {
+    let name = target.to_str()?;
+    let file = matches!(
+        target.extension().and_then(|name| name.to_str()),
+        Some("tinymachine" | "toml")
+    );
+    let path = name.starts_with(['.', '/', '~']) || name.ends_with('/');
+    let missing = target
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+    (!file && !path && missing).then_some(name)
 }
 
 /// The VM waiting for this machine, if any. Any other launch boots one.
@@ -165,7 +243,7 @@ fn a_waiting_vm_does_not_replace_the_callers_configuration() {
     for warm in [WarmStart::default(), WarmStart::default().require()] {
         let error = with_launch_config(
             Path::new("test.tinymachine"),
-            Some(&missing),
+            (Some(&missing), Settings::default()),
             warm,
             |_, _| -> Result<(), Error> { panic!("launched without the caller's configuration") },
         )
@@ -182,22 +260,38 @@ fn source(run: &ColdRun) -> &'static str {
     }
 }
 
-/// Run with `warm` and the launch trust: `--config` when given, else the installed profile.
+/// Run with `warm` and the settings these flags, then `--config` or else the installed
+/// profile, then the environment name, and this machine's own for the rest.
 pub(super) fn with_launch_config<T>(
     application: &Path,
-    config: Option<&Path>,
+    (config, flags): (Option<&Path>, Settings),
     warm: WarmStart,
     run: impl FnOnce(LaunchRequest<'_>, LocalRun<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     if let Some(config) = config {
-        return with_run_config(application, config, |request, owner| {
-            run(request, LocalRun { warm, ..owner })
-        });
+        let settings = flags.resolve(application, Some(Config::load(config)?))?;
+        return settings.launch(application, warm, Default::default(), run);
     }
+    if !cfg!(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )) {
+        return Err("installed launch requires a supported native VM backend".into());
+    }
+    if application.extension() != Some("tinymachine".as_ref()) {
+        return Err("installed run takes a .tinymachine archive path".into());
+    }
+    // Loading the evidence key is slow, so the machine is read meanwhile.
+    let ahead = ReadAhead::start(application, &warm);
     #[cfg(unix)]
-    return crate::local::installed::with_installed_config(application, warm, run);
+    let installed = crate::local::installed::load()?;
     #[cfg(not(unix))]
-    Err("installed launch requires a supported native VM backend".into())
+    let installed = None;
+    let settings = flags.resolve(application, installed)?;
+    settings.launch(application, warm, ahead, run)
 }
 
 /// What was piped or redirected to this command; from a terminal, nothing.
@@ -360,6 +454,69 @@ fn write_output<W: io::Write + io::IsTerminal>(mut stream: W, text: &str) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_existing_file_or_folder_is_never_an_image() {
+        // Tests run in the package's directory.
+        for name in ["src", "Cargo.toml", "LICENSE", "src/main.rs"] {
+            assert_eq!(image_name(Path::new(name)), None, "{name}");
+        }
+        for name in [
+            "alpine",
+            "alpine:3.21",
+            "python:3.12-slim",
+            "ghcr.io/a/b:v1",
+        ] {
+            assert_eq!(image_name(Path::new(name)), Some(name));
+        }
+    }
+
+    #[test]
+    fn dot_and_slash_paths_are_never_images() {
+        for name in [
+            ".",
+            "..",
+            "./alpine",
+            "../alpine",
+            "/alpine",
+            "~/alpine",
+            "alpine/",
+            "alpine.tinymachine",
+            "alpine.toml",
+            "LICENSE/alpine",
+        ] {
+            assert_eq!(image_name(Path::new(name)), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn detach_warm_and_pack_refuse_an_image() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let refused = |line: &str| {
+            let cli = <Cli as clap::Parser>::try_parse_from(line.split(' ')).unwrap();
+            cli.args.run(Output::Json).unwrap_err().to_string()
+        };
+        for option in ["--detach", "--require-warm", "--pack tools.tinypack"] {
+            let error = refused(&format!("run {option} no-such-image"));
+            let option = option.split(' ').next().unwrap();
+            assert!(error.starts_with(&format!("{option} takes a ")), "{error}");
+        }
+        for line in [
+            "run alpine -- echo",
+            "run --pack tools.tinypack alpine -- echo",
+        ] {
+            let error = refused(line);
+            assert!(error.contains("takes no arguments after --"), "{error}");
+        }
+        for target in ["absent.tinymachine", "src", "LICENSE", "-- LICENSE"] {
+            let error = refused(&format!("run --pull {target}"));
+            assert!(error.starts_with("--pull takes"), "{error}");
+        }
+    }
 
     #[test]
     fn a_failed_json_run_still_reports_what_was_delivered() {

@@ -176,3 +176,4 @@ alpine-x86_64/readline 8.3.3-r1 sha256:066658219a8e18f88abefff0dd71d44fabf30b65a
 alpine-x86_64/sqlite-libs 3.54.1-r1 sha256:043c7afb6f3397f4d21f11cb5ddcd00de36a9b2d82477c73dee37b46b9bad236 python
 alpine-x86_64/xz-libs 5.8.5-r0 sha256:b83186e63e847012ac95f2edd34e61ccf8a6e117079902d576df775846884d5b python
 alpine-x86_64/zlib 1.4-r0 sha256:c81f2e580754a6bebb9b3a17034082d35cfa275723d5a27c47e8bfdfab18aca7 python
+cargo-mutants/linux-x86_64 27.1.0 sha256:dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e

@@ -77,7 +77,7 @@ printf 'file /init init 0755 0 0\n' > initramfs.list
         printf 'guest_libc=%s\n' "$("$cc_target" -dumpmachine) $("$cc_target" -dumpfullversion)"
     fi
     printf 'guest_mode=mailbox\nguest_zlib=%s\n' "$zlib"
-    (cd -- "$inputs"; sha256sum "${sources[@]}")
+    (cd -- "$inputs"; sha256sum "${sources[@]}" build-kernel.sh build-initramfs.sh)
     sha256sum initramfs.cpio fixture-app
 } > boot.provenance
 printf 'Built PID 1 initramfs and separate %s application: %s\n' "$arch" "$output"

@@ -462,6 +462,12 @@ impl SealedMachine {
         }
     }
 
+    /// Whether a pack's software disk is part of this machine.
+    #[must_use]
+    pub fn has_software_disk(&self) -> bool {
+        !self.boot.software_disks().is_empty()
+    }
+
     /// Stream the exact sealed machine and return the digest of the written bytes.
     ///
     /// # Errors
@@ -556,7 +562,7 @@ pub fn build_project(
         overrides.app_signing_key,
     )?;
     let memory_mib = resolve_memory(&definition, provisioned.resources())?;
-    provisioned.check_disk_memory(memory_mib)?;
+    provisioned.approve(memory_mib, overrides.memory_mib)?;
     let candidate = builder.build(lane, worker, &source, OutputKind::Entrypoint)?;
     let entrypoint = candidate
         .entrypoint()
@@ -578,15 +584,48 @@ pub struct ProgramSelection<'a> {
     pub base: Option<&'a str>,
     /// Owner-provisioned pack names, in composition order.
     pub packs: &'a [String],
+    /// The one pack of an image launch record, in place of `packs`.
+    pub image_root: Option<ImageRoot<'a>>,
     /// As [`BuildOverrides::app_signing_key`].
     pub app_signing_key: Option<&'a [u8]>,
+}
+
+/// A disk pack signed as `root` that the operator's configuration does not name.
+/// It is verified as those it names are.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageRoot<'a> {
+    /// The `.tinypack` file.
+    pub archive: &'a Path,
+    /// Digest of that whole file.
+    pub pin: PackageDigest,
+    /// The trust snapshot that verifies it.
+    pub trust: &'a Path,
+    /// The publisher that snapshot speaks for.
+    pub publisher: &'a str,
+}
+
+impl ImageRoot<'_> {
+    fn pack(&self) -> io::Result<PackConfig> {
+        // Paths of the configuration are relative to it; these are not.
+        Ok(PackConfig {
+            archive: std::path::absolute(self.archive)?,
+            archive_pin: self.pin,
+            trust: Trust {
+                snapshot: std::path::absolute(self.trust)?,
+                publisher: self.publisher.into(),
+                minimum_generation: 1,
+            },
+        })
+    }
 }
 
 /// What a machine sealed from a compiled program or a pack runs.
 #[derive(Clone, Copy, Debug)]
 pub enum Program<'a> {
-    /// A compiled program or a `#!` script.
+    /// A compiled program, a `#!` script or an image launch record.
     File(&'a Path),
+    /// The same, already read.
+    Bytes(&'a [u8]),
     /// The words after `--`: a pack's application (`NAME` or `PACK:NAME`) and
     /// its arguments, or a script's path.
     Words {
@@ -605,11 +644,11 @@ pub enum Program<'a> {
 /// as for [`build_project`].
 ///
 /// # Errors
-/// Refuses a `--program` that is not an ELF for the base's architecture, a `#!`
+/// Refuses a program that is not an ELF for the base's architecture, a `#!`
 /// script or an image launch record; a word that names neither an application nor
 /// a script; what an application does not declare; a record without the base
-/// `image` or a disk pack signed as `root`; and invalid trust or pins,
-/// incompatible packs and
+/// `image` or a disk pack signed as `root`; an image root with other packs or
+/// another program; and invalid trust or pins, incompatible packs and
 /// overlapping signers.
 pub fn seal_program(
     program: Program<'_>,
@@ -620,25 +659,34 @@ pub fn seal_program(
         Program::File(path) => {
             read_bounded(path, tm_package::MAX_MEMBER_BYTES).map_err(BuildEvidenceError::Io)?
         }
+        Program::Bytes(bytes) => bytes.to_vec(),
         Program::Words { .. } => Vec::new(),
     };
     let root = owner_config.parent().ok_or(BuildEvidenceError::Manifest)?;
     let owner: OwnerConfig = read_toml(owner_config)?;
     // What an image launch record needs from the machine, only that base has.
     let image = bytes.starts_with(b"TMIMAGE1");
+    if selection.image_root.is_some() && !(image && selection.packs.is_empty()) {
+        return Err(BuildEvidenceError::ImageRoot);
+    }
     let base = if image {
         if selection.base.unwrap_or(IMAGE_BASE) != IMAGE_BASE
             || !owner.custom_bases.contains_key(IMAGE_BASE)
         {
             return Err(BuildEvidenceError::ImageBase);
         }
-        if selection.packs.is_empty() {
+        if selection.packs.is_empty() && selection.image_root.is_none() {
             return Err(BuildEvidenceError::ImageRoot);
         }
         Some(IMAGE_BASE)
     } else {
         selection.base
     };
+    let image_root = selection
+        .image_root
+        .map(|root| root.pack())
+        .transpose()
+        .map_err(BuildEvidenceError::Io)?;
     let provisioned = select(
         root,
         owner,
@@ -646,6 +694,7 @@ pub fn seal_program(
         SignerRole::App,
         base,
         selection.packs,
+        image_root.as_ref(),
         selection.app_signing_key,
         None,
         unix_now()?,
@@ -664,12 +713,12 @@ pub fn seal_program(
             };
         }
         // The guest finds the disk by its signed name, not by the operator's name for it.
-        Program::File(_) if image => {
+        Program::File(_) | Program::Bytes(_) if image => {
             if !provisioned.has_disk("root") {
                 return Err(BuildEvidenceError::ImageRoot);
             }
         }
-        Program::File(_) => {
+        Program::File(_) | Program::Bytes(_) => {
             if !runs_on(&bytes, provisioned.arch) {
                 return Err(BuildEvidenceError::Program);
             }
@@ -683,7 +732,7 @@ pub fn seal_program(
         // Else the least they run with: a script has nowhere else to ask.
         .or_else(|| resources.iter().filter_map(|r| r.minimum_memory_mib).max());
     check_memory(provisioned.resources(), memory_mib)?;
-    provisioned.check_disk_memory(memory_mib)?;
+    provisioned.approve(memory_mib, selection.memory_mib)?;
     let digest = PackageDigest::of(&program);
     provisioned.seal(&program, digest, memory_mib)
 }
@@ -935,22 +984,35 @@ impl Provisioned {
             .map_or(&[][..], |pack| pack.resources.as_slice())
     }
 
+    /// A project or a pack cannot take host memory on its own say: past the
+    /// default, a machine with a software disk is signed only at a size the
+    /// user asked for.
+    fn approve(
+        &self,
+        memory: Option<NonZeroU32>,
+        asked: Option<NonZeroU32>,
+    ) -> Result<(), BuildEvidenceError> {
+        let disk = self
+            .pack
+            .as_ref()
+            .is_some_and(|pack| !pack.base.software_disks().is_empty());
+        match memory {
+            Some(memory)
+                if disk
+                    && asked.is_none()
+                    && memory.get() > tm_runtime::launch::SOFTWARE_MEMORY_MIB =>
+            {
+                Err(BuildEvidenceError::MemoryApproval(memory))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Whether a composed pack holds a disk signed under this name.
     fn has_disk(&self, name: &str) -> bool {
         self.pack
             .as_ref()
             .is_some_and(|pack| pack.base.software_disks().iter().any(|d| d.name == name))
-    }
-
-    /// A launch refuses any other request, so say so before anything is built.
-    fn check_disk_memory(&self, memory: Option<NonZeroU32>) -> Result<(), BuildEvidenceError> {
-        let base = self.pack.as_ref().map_or(&self.workload_base, |p| &p.base);
-        if !base.software_disks().is_empty()
-            && memory.is_some_and(|memory| memory.get() != tm_runtime::launch::SOFTWARE_MEMORY_MIB)
-        {
-            return Err(BuildEvidenceError::DiskMemory);
-        }
-        Ok(())
     }
 
     /// Sign `program` against the base, composed with any packs.
@@ -1041,7 +1103,7 @@ fn provision(
 ) -> Result<(Builder, Provisioned), BuildEvidenceError> {
     let root = owner_config.parent().ok_or(BuildEvidenceError::Manifest)?;
     let mut owner: OwnerConfig = read_toml(owner_config)?;
-    let config = owner.builder.take().ok_or(BuildEvidenceError::Manifest)?;
+    let config = owner.builder.take().ok_or(BuildEvidenceError::NoBuilder)?;
     let (manifest, now) = verified_manifest(root, &config, lane)?;
     let provisioned = select(
         root,
@@ -1050,6 +1112,7 @@ fn provision(
         role,
         selection,
         pack_names,
+        None,
         signing_override,
         Some(manifest.publisher.key_id),
         now,
@@ -1062,57 +1125,14 @@ const DISK_BASE: &str = "disk-packs";
 /// The base it provisions for programs that run on a container image's filesystem.
 const IMAGE_BASE: &str = "image";
 
-/// Verify the operator's selected base, signing key and packs.
-#[allow(clippy::too_many_arguments)]
-fn select(
+/// The base at `archive`, verified for the first of `arches` it is built for.
+fn verified_base(
     root: &Path,
-    owner: OwnerConfig,
+    archive: &Path,
+    trust: &Trust,
     arches: &[GuestArch],
-    role: SignerRole,
-    selection: Option<&str>,
-    pack_names: &[String],
-    signing_override: Option<&[u8]>,
-    builder_signer: Option<PackageDigest>,
     now: u64,
-) -> Result<Provisioned, BuildEvidenceError> {
-    if pack_names.len() > tm_package::pack::MAX_PACKS {
-        return Err(BuildEvidenceError::Manifest);
-    }
-    let packs = pack_names
-        .iter()
-        .map(|name| {
-            owner
-                .pack_sources
-                .get(name)
-                .filter(|_| valid_artifact_selector(name))
-                .ok_or(BuildEvidenceError::PackUnavailable)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    // Only a base that mounts disks can take a disk pack, so with none named
-    // prefer the operator's `disk-packs`. A pack that cannot be read is left for
-    // its verification to report.
-    let disk_pack = selection.is_none()
-        && packs.iter().any(|pack| {
-            tm_runtime::input::pack_manifest(&root.join(&pack.archive))
-                .is_ok_and(|claims| claims.software_disk)
-        });
-    let selection = selection
-        .or((disk_pack && owner.custom_bases.contains_key(DISK_BASE)).then_some(DISK_BASE));
-    let (archive, pin, trust) = match selection {
-        None | Some("default") => (
-            &owner.workload_base,
-            owner.workload_base_pin,
-            &owner.workload_base_trust,
-        ),
-        Some(name) if valid_artifact_selector(name) => {
-            let base = owner
-                .custom_bases
-                .get(name)
-                .ok_or(BuildEvidenceError::BaseUnavailable)?;
-            (&base.archive, base.pin, &base.trust)
-        }
-        Some(_) => return Err(BuildEvidenceError::BaseUnavailable),
-    };
+) -> Result<(boot::VerifiedBootBundle, GuestArch), BuildEvidenceError> {
     let bytes = read_bounded(&root.join(archive), boot::MAX_BOOT_BUNDLE_BYTES)
         .map_err(BuildEvidenceError::Io)?;
     let evidence = load_trust(root, trust)?;
@@ -1132,8 +1152,87 @@ fn select(
             break;
         }
     }
-    let workload_base = verified.map_err(BuildEvidenceError::ArtifactTrust)?;
+    let base = verified.map_err(BuildEvidenceError::ArtifactTrust)?;
     let arch = found.ok_or(BuildEvidenceError::ArtifactTrust(tm_package::Error::Target))?;
+    Ok((base, arch))
+}
+
+/// Refuse the base `image` of `owner_config` if it is no longer trusted now. A
+/// machine kept from an earlier build needs this: expiry changes no file.
+///
+/// # Errors
+/// Refuses a missing base, and one that does not verify.
+pub fn check_image_base(owner_config: &Path) -> Result<(), BuildEvidenceError> {
+    let root = owner_config.parent().ok_or(BuildEvidenceError::Manifest)?;
+    let owner: OwnerConfig = read_toml(owner_config)?;
+    let base = owner
+        .custom_bases
+        .get(IMAGE_BASE)
+        .ok_or(BuildEvidenceError::BaseUnavailable)?;
+    verified_base(
+        root,
+        &base.archive,
+        &base.trust,
+        &GuestArch::ALL,
+        unix_now()?,
+    )
+    .map(drop)
+}
+
+/// Verify the operator's selected base, signing key and packs.
+#[allow(clippy::too_many_arguments)]
+fn select(
+    root: &Path,
+    owner: OwnerConfig,
+    arches: &[GuestArch],
+    role: SignerRole,
+    selection: Option<&str>,
+    pack_names: &[String],
+    image_root: Option<&PackConfig>,
+    signing_override: Option<&[u8]>,
+    builder_signer: Option<PackageDigest>,
+    now: u64,
+) -> Result<Provisioned, BuildEvidenceError> {
+    if pack_names.len() > tm_package::pack::MAX_PACKS {
+        return Err(BuildEvidenceError::Manifest);
+    }
+    let packs = pack_names
+        .iter()
+        .map(|name| {
+            owner
+                .pack_sources
+                .get(name)
+                .filter(|_| valid_artifact_selector(name))
+                .ok_or(BuildEvidenceError::PackUnavailable)
+        })
+        .chain(image_root.map(Ok))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Only a base that mounts disks can take a disk pack, so with none named
+    // prefer the operator's `disk-packs`. A pack that cannot be read is left for
+    // its verification to report.
+    let disk_pack = selection.is_none()
+        && packs.iter().any(|pack| {
+            tm_runtime::input::pack_manifest(&root.join(&pack.archive))
+                .is_ok_and(|claims| claims.software_disk.is_some())
+        });
+    let selection = selection
+        .or((disk_pack && owner.custom_bases.contains_key(DISK_BASE)).then_some(DISK_BASE));
+    let (archive, pin, trust) = match selection {
+        None | Some("default") => (
+            &owner.workload_base,
+            owner.workload_base_pin,
+            &owner.workload_base_trust,
+        ),
+        Some(name) if valid_artifact_selector(name) => {
+            let base = owner
+                .custom_bases
+                .get(name)
+                .ok_or(BuildEvidenceError::BaseUnavailable)?;
+            (&base.archive, base.pin, &base.trust)
+        }
+        Some(_) => return Err(BuildEvidenceError::BaseUnavailable),
+    };
+    let (workload_base, arch) = verified_base(root, archive, trust, arches, now)?;
     if workload_base.digest() != pin {
         return Err(BuildEvidenceError::Digest);
     }
@@ -1173,6 +1272,26 @@ fn select(
         if prepared.base.signer() == output_signer || builder_signer == Some(prepared.base.signer())
         {
             return Err(BuildEvidenceError::SignerOverlap);
+        }
+        // Whoever signs a pulled disk must not also be able to sign what runs it.
+        if image_root.is_some() {
+            for input in &prepared.inputs {
+                let signer = input
+                    .evidence()
+                    .claims()
+                    .map_err(BuildEvidenceError::ArtifactTrust)?
+                    .publisher
+                    .key_id;
+                if [
+                    output_signer,
+                    prepared.base.signer(),
+                    workload_base.signer(),
+                ]
+                .contains(&signer)
+                {
+                    return Err(BuildEvidenceError::SignerOverlap);
+                }
+            }
         }
         Some(prepared)
     } else {
@@ -1297,6 +1416,44 @@ fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, BuildEvid
     parse_toml(&read_named(path, MAX_MANIFEST)?)
 }
 
+/// The trust `owner_config` names for the base and for each pack that `application`
+/// was sealed with. A pack whose publisher it does not name is left out, so a launch
+/// refuses for want of it.
+///
+/// # Errors
+/// Refuses a configuration no build would accept.
+pub fn launch_trust(
+    owner_config: &Path,
+    application: Option<&tm_package::VerifiedPackage>,
+) -> Result<(OperatorTrust, Vec<OperatorTrust>), BuildEvidenceError> {
+    let root = owner_config.parent().ok_or(BuildEvidenceError::Manifest)?;
+    let owner: OwnerConfig = read_toml(owner_config)?;
+    let packs: Vec<_> = application
+        .into_iter()
+        .flat_map(tm_package::VerifiedPackage::pack_evidence)
+        .collect();
+    let base = if packs.is_empty() {
+        application.and_then(|application| {
+            let pin = application.manifest().base_digest;
+            let mut bases = owner.custom_bases.values();
+            bases.find(|base| base.pin == pin).map(|base| &base.trust)
+        })
+    } else {
+        // Sealing with packs signs a new base.
+        owner.prepared_base_trust.as_ref()
+    };
+    let packs = packs.iter().filter_map(|pack| {
+        let publisher = pack.claims().ok()?.publisher.name;
+        let mut sources = owner.pack_sources.values();
+        let source = sources.find(|source| source.trust.publisher == publisher)?;
+        Some(source.trust.resolved(root))
+    });
+    Ok((
+        base.unwrap_or(&owner.workload_base_trust).resolved(root),
+        packs.collect(),
+    ))
+}
+
 /// The archive `owner_config` holds for the pack `name`, as written there.
 ///
 /// # Errors
@@ -1383,6 +1540,24 @@ fn verify_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_configuration_without_a_builder_names_the_command_that_adds_one() {
+        let dir = std::env::temp_dir().join(format!("tm-no-builder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("owner-build.toml");
+        let text = format!(
+            "workload_base = 'b'\nworkload_base_pin = '{}'\n[workload_base_trust]\n\
+             snapshot = 't'\npublisher = 'p'\nminimum_generation = 1\n",
+            "0".repeat(96)
+        );
+        std::fs::write(&config, text).unwrap();
+        let Err(error) = provision(&config, &LANES[0], SignerRole::App, None, &[], None) else {
+            panic!("built without a builder");
+        };
+        assert!(error.to_string().contains("just builder"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
 
     fn verify_nix_manifest(

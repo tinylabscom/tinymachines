@@ -563,3 +563,28 @@ fn trust_expires_at_its_end_and_only_once() {
     assert!(!trust.expires_between(100, 101));
     assert!(!trust.expires_between(98, 99));
 }
+
+#[test]
+fn the_largest_application_and_archive_are_not_over_their_limits() {
+    let f = Fixture::new();
+    let app = vec![0; MAX_MEMBER_BYTES];
+    seal_fixture(&app, PackageDigest::of(b"base"), &f.pkcs8).unwrap();
+    // Read at the limit, then refused for what it holds rather than its size.
+    let largest = vec![0; MAX_ARCHIVE_BYTES];
+    assert_eq!(f.verify(&largest).unwrap_err(), Error::Format);
+}
+
+#[test]
+fn a_removed_guest_abi_and_printed_values_say_what_they_are() {
+    let f = Fixture::new();
+    let current = GuestTarget::fixture(GuestArch::Aarch64);
+    let cold = GuestTarget {
+        arch: "aarch64".into(),
+        abi: "linux-vsock-v1".into(),
+    };
+    assert_eq!(cold.expect(&current), Err(Error::ColdModeRemoved));
+    assert_eq!(GuestArch::X86_64.to_string(), "x86_64");
+    let verified = f.verify(&f.archive).unwrap();
+    let printed = format!("{verified:?}");
+    assert!(printed.starts_with("VerifiedPackage { digest"), "{printed}");
+}

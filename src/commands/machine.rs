@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{inspect, run, warm};
-use crate::{error::Error, output::Output};
+use crate::{error::Error, local::run_config::Settings, output::Output};
 
 #[derive(clap::Args)]
 pub(super) struct Args {
@@ -74,6 +74,8 @@ pub(super) struct Launch {
     /// Use explicit operator TOML instead of the installed configuration.
     #[arg(long)]
     pub(super) config: Option<PathBuf>,
+    #[command(flatten)]
+    pub(super) settings: Settings,
     /// Call the machine this instead of a generated name.
     #[arg(long)]
     pub(super) name: Option<String>,
@@ -171,7 +173,7 @@ mod unix {
         let runs = local::runs_root()?;
         let open = |machine: &str| client.open_run(&runs, machine);
         match command {
-            Command::Supervise => supervise(&serde_json::from_reader(std::io::stdin())?, &runs),
+            Command::Supervise => supervise(serde_json::from_reader(std::io::stdin())?, &runs),
             Command::Ps { all } => list(client.list_runs(&runs)?, all, output),
             Command::Call(args) => call(&open(&args.machine)?, args, output),
             Command::Send(args) => cast(&open(&args.machine)?, args, output),
@@ -263,7 +265,7 @@ mod unix {
         }
     }
 
-    fn supervise(launch: &Launch, runs: &Path) -> Result<(), Error> {
+    fn supervise(launch: Launch, runs: &Path) -> Result<(), Error> {
         let serve = |request: LaunchRequest<'_>, owner: LocalRun<'_>| -> Result<(), Error> {
             let signer = local::launch_signer(owner.evidence_root, owner.evidence_key)?;
             let started = |run_id: &str, name: &str| {
@@ -294,7 +296,7 @@ mod unix {
         };
         crate::commands::run::with_launch_config(
             &launch.application,
-            launch.config.as_deref(),
+            (launch.config.as_deref(), launch.settings),
             Default::default(),
             serve,
         )

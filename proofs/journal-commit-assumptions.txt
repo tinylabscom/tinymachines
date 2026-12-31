@@ -18,5 +18,6 @@ tm_audit.error.Error.Insts.CoreConvertFromError.from
 tm_audit.journal.LOG
 tm_audit.journal.join_links
 tm_audit.journal.open_end
+tm_audit.wire.Chain
 tm_audit.wire.Record
 tm_keys.Signer
