@@ -33,6 +33,8 @@ mod names;
 mod packs;
 #[cfg(unix)]
 mod senders;
+#[cfg(unix)]
+mod setup;
 mod transient;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod warm;
