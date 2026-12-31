@@ -170,7 +170,7 @@ impl Evidence {
         Self::open_in(chosen_home().as_deref())
     }
 
-    fn open_in(home: Option<&Path>) -> io::Result<Self> {
+    pub(crate) fn open_in(home: Option<&Path>) -> io::Result<Self> {
         let state = root_in(home, LocalTree::State)?;
         private_root_in(&state, home.is_some())?;
         let keys = state.join("keys");
@@ -526,7 +526,7 @@ fn private_root(path: &Path) -> io::Result<()> {
     private_root_in(path, chosen_home().is_some())
 }
 
-fn private_root_in(path: &Path, chosen: bool) -> io::Result<()> {
+pub(crate) fn private_root_in(path: &Path, chosen: bool) -> io::Result<()> {
     let root = path
         .parent()
         .ok_or_else(|| io::Error::other("missing local root directory"))?;

@@ -2,12 +2,19 @@
 
 mod pins;
 
-use std::fs;
-use std::io;
-use std::path::Path;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
+use aws_lc_rs::digest::{SHA256, digest};
 use pins::GuestPins;
 use tm_package::PackageDigest;
+use tm_runtime::boot;
+
+use crate::Operation;
+use crate::local::{self, record_in};
+use crate::packs::locked_config;
 
 /// Starts the first line of a file setup wrote.
 const SETUP_MARKER: &str = "# Written by tinymachine setup from sha384:";
@@ -86,6 +93,265 @@ fn state(config: &Path, pins: &GuestPins, sources: PackageDigest) -> io::Result<
     })
 }
 
+/// Writes the file at a URL, of at most that many bytes.
+type Download<'a> = &'a dyn Fn(&str, u64, &mut dyn Write) -> io::Result<()>;
+
+/// Set up the host whose configuration is `config` from `pins`: download the
+/// guest files, sign three bases over them with this host's own key and write
+/// the configuration last. Does nothing when that configuration is current or
+/// someone else's. Records under `home`, or under the environment's root.
+///
+/// # Errors
+/// Refuses a file that is not the pinned one, a failed download, signing or
+/// write, and a setup that cannot be recorded. The configuration is then left
+/// as it was.
+fn set_up(
+    home: Option<&Path>,
+    config: &Path,
+    pins: &GuestPins,
+    download: Download,
+    announce: &mut dyn FnMut(&str, u64),
+) -> io::Result<()> {
+    let result = replace(home, config, pins, download, announce);
+    if let Err(error) = &result {
+        // The setup's own error matters more than a log that cannot take this.
+        let _ = record_in(
+            home,
+            Operation::HostSetUp {
+                pins: pins.digest.to_string(),
+                config: None,
+                refused: Some(error.to_string()),
+            },
+        );
+    }
+    result
+}
+
+fn replace(
+    home: Option<&Path>,
+    config: &Path,
+    pins: &GuestPins,
+    download: Download,
+    announce: &mut dyn FnMut(&str, u64),
+) -> io::Result<()> {
+    let root = config.parent().ok_or_else(|| io::Error::other("no home"))?;
+    let builder = root.join("builder");
+    local::private_root_in(&builder, home.is_some())?;
+    // One setup at a time, and no `package install` beside it.
+    let turn = File::create(builder.join("setup.lock"))?;
+    turn.lock()?;
+    let _held = match locked_config(config) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        held => Some(held?),
+    };
+    if state(config, pins, guest_sources())? != State::Needed {
+        return Ok(());
+    }
+    let old = match fs::read_to_string(config) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        old => old?,
+    };
+    let files = fetch(pins, download, announce)?;
+    let key = boot_key(home, &builder)?;
+
+    let name = pins.digest.to_string();
+    let new = builder.join(format!(".new-{name}"));
+    remove_dir(&new)?;
+    local::private_dir(&new)?;
+    let body = body(home, &new, &name, &key, &files)?;
+    // No configuration names this folder, or setup would not be needed.
+    remove_dir(&builder.join(&name))?;
+    fs::rename(&new, builder.join(&name))?;
+    crate::sync_directory(&builder)?;
+
+    let mut text = format!("{}\n{body}", marker(pins.digest, &body));
+    let packs = &old[packs_at(&old)..];
+    if !packs.is_empty() {
+        text = format!("{text}\n{packs}");
+    }
+    let pending = root.join(".owner-build.toml.new");
+    match fs::remove_file(&pending) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    local::publish(&pending, text.as_bytes())?;
+    // Fails closed: a key that does not match the kept trust stops here.
+    tm_build::check_image_base(&pending).map_err(io::Error::other)?;
+    record_in(
+        home,
+        Operation::HostSetUp {
+            pins: name.clone(),
+            config: Some(PackageDigest::of(text.as_bytes()).to_string()),
+            refused: None,
+        },
+    )?;
+    fs::rename(&pending, config)?;
+    crate::sync_directory(root)?;
+    remove_older(&builder, &name, &old)
+}
+
+/// Every pinned file, in memory, each checked before anything reads it.
+fn fetch(
+    pins: &GuestPins,
+    download: Download,
+    announce: &mut dyn FnMut(&str, u64),
+) -> io::Result<Vec<(&'static str, Vec<u8>)>> {
+    for pin in &pins.files {
+        announce(&pin.url, pin.len);
+    }
+    pins.files
+        .iter()
+        .map(|pin| {
+            let mut bytes = Vec::new();
+            download(&pin.url, pin.len, &mut bytes)
+                .and_then(|()| {
+                    let same = bytes.len() as u64 == pin.len
+                        && digest(&SHA256, &bytes).as_ref() == pin.sha256;
+                    same.then_some(())
+                        .ok_or_else(|| io::Error::other("it is not the pinned file"))
+                })
+                .map_err(|error| {
+                    io::Error::other(format!(
+                        "cannot download {}: {error}; `just builder` in a checkout sets up \
+                         without it",
+                        pin.url
+                    ))
+                })?;
+            Ok((pin.file, bytes))
+        })
+        .collect()
+}
+
+/// The boot signing key `just builder` would use, and its trust, each made
+/// once. A new key at an accepted trust generation is refused, so both are kept.
+fn boot_key(home: Option<&Path>, builder: &Path) -> io::Result<Vec<u8>> {
+    let path = builder.join("boot.der");
+    let key = match local::private_file(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let key = crate::generate_key().map_err(io::Error::other)?;
+            let signer = crate::Signer::load(&key).map_err(io::Error::other)?;
+            record_in(
+                home,
+                Operation::KeyCreated {
+                    public_key: PackageDigest::of(signer.public_key()).to_string(),
+                    storage: signer.storage().into(),
+                },
+            )?;
+            local::publish(&path, &key)?;
+            key
+        }
+        key => key?,
+    };
+    let signer = crate::Signer::load(&key).map_err(io::Error::other)?;
+    local::enroll_own(
+        home,
+        &builder.join("boot-trust.toml"),
+        "boot-fixture",
+        &signer,
+    )?;
+    Ok(key)
+}
+
+/// Sign the bases into `folder`, which will be `builder/<name>`, and give the
+/// configuration that selects them: what `just builder` writes, without the
+/// builder.
+fn body(
+    home: Option<&Path>,
+    folder: &Path,
+    name: &str,
+    key: &[u8],
+    files: &[(&str, Vec<u8>)],
+) -> io::Result<String> {
+    let file = |wanted: &str| {
+        files
+            .iter()
+            .find(|(file, _)| *file == wanted)
+            .map(|(_, bytes)| bytes.as_slice())
+            .ok_or_else(|| io::Error::other(format!("{wanted} is not pinned")))
+    };
+    let trust = "snapshot = \"builder/boot-trust.toml\"\npublisher = \"boot-fixture\"\n\
+                 minimum_generation = 1\n";
+    // A base that mounts disk packs takes no program without a pack, so it is
+    // not the default. `image` is for programs that run on a container image.
+    let mut pinned = Vec::new();
+    for (base, guest, mounts) in [
+        ("fixture", "", false),
+        ("disk-packs", "", true),
+        ("image", "image-", true),
+    ] {
+        let seal = if mounts {
+            boot::seal_fixture_with_software_mount
+        } else {
+            boot::seal_fixture_for
+        };
+        let archive = seal(
+            boot::LOCAL_GUEST_ARCH,
+            file(&format!("{guest}kernel"))?,
+            file(&format!("{guest}initramfs.cpio"))?,
+            PackageDigest::of(file(&format!("{guest}boot.provenance"))?),
+            key,
+        )
+        .map_err(io::Error::other)?;
+        let pin = boot::digest(&archive).map_err(io::Error::other)?;
+        record_in(
+            home,
+            Operation::BootSealed {
+                boot: pin.to_string(),
+            },
+        )?;
+        local::publish(&folder.join(format!("{base}.boot")), &archive)?;
+        pinned.push(pin);
+    }
+    let dir = format!("builder/{name}");
+    let mut body = format!(
+        "boot_signing_key = \"builder/boot.der\"\nworkload_base = \"{dir}/fixture.boot\"\n\
+         workload_base_pin = \"{}\"\n\n[workload_base_trust]\n{trust}\n\
+         [prepared_base_trust]\n{trust}",
+        pinned[0]
+    );
+    for (base, pin) in ["disk-packs", "image"].into_iter().zip(&pinned[1..]) {
+        let _ = write!(
+            body,
+            "\n[custom_bases.{base}]\narchive = \"{dir}/{base}.boot\"\npin = \"{pin}\"\n\n\
+             [custom_bases.{base}.trust]\n{trust}"
+        );
+    }
+    if let Ok(vmm) = file("firecracker") {
+        let path = folder.join("firecracker");
+        local::publish(&path, vmm)?;
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        let _ = write!(
+            body,
+            "\n[firecracker]\nprogram = \"{dir}/firecracker\"\nsha384 = \"{}\"\n",
+            PackageDigest::of(vmm)
+        );
+    }
+    Ok(body)
+}
+
+fn remove_dir(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Remove setup's folders that neither the new configuration nor the one it
+/// replaced names; a run in progress may still use the latter's.
+fn remove_older(builder: &Path, new: &str, old: &str) -> io::Result<()> {
+    for entry in fs::read_dir(builder)? {
+        let path: PathBuf = entry?.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let digest = name.strip_prefix(".new-").unwrap_or(name);
+        if digest.parse::<PackageDigest>().is_ok() && name != new && !old.contains(name) {
+            remove_dir(&path)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +412,268 @@ mod tests {
             }
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    use aws_lc_rs::digest::{SHA256, digest};
+    use pins::Pin;
+
+    use crate::Operation;
+    use crate::local::Evidence;
+
+    const LINUX: [&str; 7] = [
+        "kernel",
+        "initramfs.cpio",
+        "boot.provenance",
+        "image-kernel",
+        "image-initramfs.cpio",
+        "image-boot.provenance",
+        "firecracker",
+    ];
+
+    /// Pins whose files hold their own name, then `version`.
+    fn release(version: &str) -> GuestPins {
+        let files = LINUX
+            .iter()
+            .map(|&file| {
+                let body = format!("{file} {version}");
+                let url = format!("https://releases.test/{version}/{file}");
+                Pin {
+                    file,
+                    url,
+                    sha256: digest(&SHA256, body.as_bytes())
+                        .as_ref()
+                        .try_into()
+                        .unwrap(),
+                    len: body.len() as u64,
+                }
+            })
+            .collect();
+        GuestPins {
+            files,
+            digest: PackageDigest::of(version.as_bytes()),
+        }
+    }
+
+    fn serve(url: &str, _: u64, out: &mut dyn Write) -> io::Result<()> {
+        let mut words = url.rsplit('/');
+        let (file, version) = (words.next().unwrap(), words.next().unwrap());
+        write!(out, "{file} {version}")
+    }
+
+    struct Home(PathBuf);
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Home {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("tm-setup-{}-{label}", std::process::id()));
+            crate::local::private_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn config(&self) -> PathBuf {
+            self.0.join("owner-build.toml")
+        }
+
+        fn run(&self, pins: &GuestPins, download: Download) -> io::Result<()> {
+            set_up(
+                Some(&self.0),
+                &self.config(),
+                pins,
+                download,
+                &mut |_, _| {},
+            )
+        }
+
+        fn text(&self) -> String {
+            fs::read_to_string(self.config()).unwrap()
+        }
+
+        fn read(&self, file: &str) -> Vec<u8> {
+            fs::read(self.0.join("builder").join(file)).unwrap()
+        }
+
+        fn folder(&self, pins: &GuestPins) -> PathBuf {
+            self.0.join("builder").join(pins.digest.to_string())
+        }
+
+        fn operations(&self) -> Vec<Operation> {
+            let evidence = Evidence::open_in(Some(&self.0)).unwrap();
+            let signer = crate::Signer::load(&evidence.key).unwrap();
+            crate::read_operations(&evidence.root, signer.public_key())
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|(_, operation)| operation)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_fresh_home_is_set_up_and_recorded() {
+        let (home, pins) = (Home::new("fresh"), release("1"));
+        let mut announced = Vec::new();
+        set_up(
+            Some(&home.0),
+            &home.config(),
+            &pins,
+            &serve,
+            &mut |url, len| {
+                announced.push((url.to_owned(), len));
+            },
+        )
+        .unwrap();
+        assert_eq!(announced.len(), 7);
+        assert_eq!(announced[0], ("https://releases.test/1/kernel".into(), 8));
+        tm_build::check_image_base(&home.config()).unwrap();
+        for base in ["fixture", "disk-packs", "image"] {
+            assert!(home.folder(&pins).join(format!("{base}.boot")).is_file());
+        }
+        assert_eq!(
+            home.read(&format!("{}/firecracker", pins.digest)),
+            b"firecracker 1"
+        );
+        assert!(home.text().contains("[firecracker]"));
+        assert_eq!(
+            state(&home.config(), &pins, guest_sources()).unwrap(),
+            State::Current
+        );
+        let operations = home.operations();
+        assert_eq!(
+            operations.last().unwrap(),
+            &Operation::HostSetUp {
+                pins: pins.digest.to_string(),
+                config: Some(PackageDigest::of(home.text().as_bytes()).to_string()),
+                refused: None,
+            }
+        );
+        let sealed = operations
+            .iter()
+            .filter(|op| matches!(op, Operation::BootSealed { .. }));
+        assert_eq!(sealed.count(), 3);
+        assert!(
+            operations
+                .iter()
+                .any(|op| matches!(op, Operation::KeyCreated { .. }))
+        );
+    }
+
+    #[test]
+    fn a_failed_setup_is_recorded_changes_nothing_and_can_be_rerun() {
+        let (home, old, new) = (Home::new("failed"), release("1"), release("2"));
+        home.run(&old, &serve).unwrap();
+        let before = home.text();
+        let other =
+            |url: &str, len: u64, out: &mut dyn Write| serve(&url.replace("/2/", "/3/"), len, out);
+        let short = |_: &str, _: u64, out: &mut dyn Write| out.write_all(b"k");
+        let long = |url: &str, len: u64, out: &mut dyn Write| {
+            serve(url, len, out)?;
+            out.write_all(b"more")
+        };
+        let proxy = |_: &str, _: u64, _: &mut dyn Write| Err(io::Error::other("unreachable"));
+        for download in [&other as Download, &short, &long, &proxy] {
+            let error = home.run(&new, download).unwrap_err().to_string();
+            assert!(error.contains("https://releases.test/2/kernel"), "{error}");
+            assert!(error.ends_with("`just builder` in a checkout sets up without it"));
+            assert_eq!(home.text(), before);
+            assert!(matches!(
+                home.operations().last().unwrap(),
+                Operation::HostSetUp {
+                    config: None,
+                    refused: Some(_),
+                    ..
+                }
+            ));
+        }
+        // What a full disk does: a file of the new folder cannot be written.
+        fs::write(home.folder(&new), "in the way").unwrap();
+        home.run(&new, &serve).unwrap_err();
+        assert_eq!(home.text(), before);
+        fs::remove_file(home.folder(&new)).unwrap();
+        home.run(&new, &serve).unwrap();
+        tm_build::check_image_base(&home.config()).unwrap();
+    }
+
+    #[test]
+    fn new_pins_keep_keys_packs_and_one_older_folder() {
+        let home = Home::new("upgrade");
+        let [one, two, three] = ["1", "2", "3"].map(release);
+        home.run(&one, &serve).unwrap();
+        let key = home.read("boot.der");
+        let pin = "0".repeat(96);
+        let packs = format!(
+            "\n[pack_sources.python]\narchive = 'packs/p.tinypack'\narchive_pin = '{pin}'\n\n\
+             [pack_sources.python.trust]\nsnapshot = 'packs/p-trust.toml'\npublisher = 'p'\n\
+             minimum_generation = 1\n"
+        );
+        fs::write(home.config(), home.text() + &packs).unwrap();
+        home.run(&two, &serve).unwrap();
+        assert!(home.text().ends_with(packs.trim_start()), "{}", home.text());
+        assert!(home.folder(&one).is_dir(), "a run may still be using it");
+        home.run(&three, &serve).unwrap();
+        assert!(!home.folder(&one).exists());
+        assert!(home.folder(&two).is_dir());
+        // Back again, as when two versions of the program take turns.
+        home.run(&two, &serve).unwrap();
+        assert!(home.folder(&three).is_dir());
+        assert_eq!(home.read("boot.der"), key);
+        tm_build::check_image_base(&home.config()).unwrap();
+    }
+
+    #[test]
+    fn a_key_left_without_its_trust_is_kept() {
+        let (home, pins) = (Home::new("key"), release("1"));
+        home.run(&pins, &serve).unwrap();
+        let key = home.read("boot.der");
+        fs::remove_file(home.0.join("builder/boot-trust.toml")).unwrap();
+        fs::remove_file(home.config()).unwrap();
+        home.run(&pins, &serve).unwrap();
+        assert_eq!(home.read("boot.der"), key);
+        tm_build::check_image_base(&home.config()).unwrap();
+    }
+
+    #[test]
+    fn a_configuration_of_the_owners_is_left_alone() {
+        let home = Home::new("theirs");
+        fs::write(home.config(), "workload_base = 'mine'\n").unwrap();
+        home.run(&release("1"), &|_, _, _| panic!("downloaded"))
+            .unwrap();
+        assert_eq!(home.text(), "workload_base = 'mine'\n");
+    }
+
+    #[test]
+    fn nothing_is_written_when_the_setup_cannot_be_recorded() {
+        let (home, pins) = (Home::new("unrecorded"), release("1"));
+        let log = home.0.join("state/evidence/operations.log");
+        Evidence::open_in(Some(&home.0)).unwrap();
+        fs::remove_file(&log).unwrap();
+        fs::create_dir(&log).unwrap();
+        home.run(&pins, &serve).unwrap_err();
+        assert!(!home.config().exists());
+    }
+
+    #[test]
+    fn two_runs_at_once_set_up_once() {
+        let (home, pins) = (Home::new("together"), release("1"));
+        let downloads = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let run = || {
+                home.run(&pins, &|url, len, out| {
+                    downloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    serve(url, len, out)
+                })
+                .unwrap();
+            };
+            scope.spawn(run);
+            scope.spawn(run);
+        });
+        assert_eq!(downloads.into_inner(), 7);
     }
 }
