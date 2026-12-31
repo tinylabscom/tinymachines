@@ -168,9 +168,15 @@ fn launch_and_setup_failures_are_distinct_and_leave_no_run() -> TestResult {
     let load = || tm_client::Signer::load(&key_blob).map_err(std::io::Error::other);
     let signer = load()?;
 
+    // On a Mac a new key waits until the launch has opened its attempt.
+    let beside = || {
+        let opened = fs::read_dir(&evidence)?.count() > 0;
+        assert!(opened || !cfg!(target_os = "macos"), "ahead of the launch");
+        load()
+    };
     let once = |input: &[u8]| {
         client
-            .run(&request, &owner, load, input, &mut |_, _| Ok(()))
+            .run(&request, &owner, beside, input, &mut |_, _| Ok(()))
             .expect_err("nothing to launch")
     };
     let oversized = once(&vec![0; MAX_BODY_LEN + 1]);

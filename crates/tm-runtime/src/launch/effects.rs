@@ -43,6 +43,8 @@ pub(super) fn application_bytes(
     request: &LaunchRequest<'_>,
     ahead: &ReadAhead,
 ) -> Result<Inputs, Refusal> {
+    // The attempt and the operation log are open by now.
+    ahead.certified();
     if request.boot_bundle.is_none() {
         let machine = ahead.finish(request.application)?;
         return Ok((Some(machine.file), machine.application, Some(machine.base)));
