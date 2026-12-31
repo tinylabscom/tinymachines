@@ -19,7 +19,7 @@ to the program's exit (launch and receipt left out). Zeros are 1 GiB, random is 
 | | zeros | 58 | 109 | 110 | |
 | Firecracker arm64, Raspberry Pi 4 | random | 14 | 26 | 26 | 2.4 |
 | | zeros | 42 | 65 | 66 | |
-| HVF, Apple M4 Max (**heavily loaded**) | random | 6 | 5 | 7 | 3.5 |
+| HVF, Apple M4 Max (**heavily loaded**, superseded by the M1 below) | random | 6 | 5 | 7 | 3.5 |
 | | zeros | 191 | 95 | 248 | |
 
 The line time is the median of nine runs' medians (three per window, 200 lines each, 20 ms apart,
@@ -33,6 +33,45 @@ Spread of the three throughput runs:
 - AMD random: window 4 71 to 158, window 16 60 to 159. Its 135 against 74 is not a real difference.
 - Intel random: window 1 19 to 31, window 16 67 to 87.
 - Mac zeros: window 4 39 to 263, window 16 29 to 255. These say nothing about the window.
+
+## HVF on an idle M1
+
+This replaces the M4 Max row above. Same prototype, method and sizes; every run exited cleanly and
+both byte sources were counted in full.
+
+| Backend | Input | Window 1 | Window 4 | Window 16 | One line there and back, ms |
+| --- | --- | --- | --- | --- | --- |
+| HVF, Apple M1 Max | random | 6.3 | 6.3 | 6.4 | 3.6 |
+| | zeros | 348 | 379 | 370 | |
+
+Random runs spread under 2%, zeros under 5%. The line run medians ranged 2.89 to 4.37 ms, worst p90
+7.4 ms.
+
+- M1 Max, 10 cores, 64 GB, macOS 27.0.1. A CI runner: runs happened only with no `Runner.Worker`
+  process, and a 2 s watchdog killed the job when one appeared. Interrupted passes were resumed, so
+  the figures come from two passes; only completed runs were kept.
+- 1-minute load average at the start of each run: 0.95 to 2.46. The last pass read 2.16 before and
+  1.02 after.
+- Timed inside an Interactive launchd job. CLI and program artifacts were built on the M4 Max and
+  copied over. Every launch was cold.
+
+### Mailbox slice: one experiment
+
+A second CLI differed in one constant, `MAILBOX_QUANTUM` in
+`crates/tm-vmm/src/backends/hvf/linux_probe.rs`, 1 ms in place of 5 ms. Runs alternated with the ones
+above.
+
+| Slice | Input | Window 1 | Window 4 | Window 16 | One line there and back, ms |
+| --- | --- | --- | --- | --- | --- |
+| 1 ms | random | 15.6 | 15.8 | 15.8 | 1.4 |
+| | zeros | 351 | 368 | 368 | |
+
+- Tested: the slice limits random input. A full frame took about 10.4 ms at 5 ms and 4.2 ms at 1 ms.
+  Zeros did not change.
+- A fifth of the slice gave 2.5 times the rate, not 5, so something else also costs time per frame.
+  What it is was not measured.
+- Not tested: queueing several frames per host loop turn, other slice lengths, and the CPU cost of a
+  shorter slice.
 
 ## Conditions
 
@@ -52,7 +91,7 @@ Spread of the three throughput runs:
   better than 4" may be this loop and not vsock. A host that queues several frames per turn was not
   measured.
 - HVF random being 30 times slower than zeros fits that loop (a full frame about every 10 ms, two
-  slices), but the cause was not tested, and load was high.
+  slices), but the cause was not tested on that Mac, and load was high. The M1 experiment above tests the slice.
 - The host sends at most 4 KiB per call to its VM worker process, so a full frame takes 16 calls.
 - Zeros compress to almost nothing, so they time the per-chunk cost and flatter the bytes. Use the
   random rows for sizing. Real text should fall between, not measured.
@@ -70,7 +109,6 @@ paths are included.
 
 ## Not measured
 
-- A quiet Mac.
 - A warm start. Every run booted cold, which the timing leaves out.
 - Image (container) machines and their kernel.
 - Windows other than 1, 4 and 16, and chunk sizes other than the largest.
