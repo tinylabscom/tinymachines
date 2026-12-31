@@ -27,8 +27,8 @@ pub use mailbox::{
     MailboxRequest, Sender, SignedBy,
 };
 pub use operations::{
-    Operation, OperationLog, Operations, read_operations, record_operation, record_senders,
-    recorded_senders,
+    Operation, OperationLog, Operations, order_key_creation, order_operation, read_operations,
+    record_operation, record_senders, recorded_senders,
 };
 pub use receipt::{
     ExecutionReceipt, StreamTotal, VerifiedCheckpoint, VerifiedReceipt, verify_checkpoint,

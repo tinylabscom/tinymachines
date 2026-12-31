@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -157,12 +158,74 @@ pub fn record_operation(dir: &Path, key: &[u8], operation: Operation) -> Result<
     Ok(())
 }
 
+/// Append `operation` as [`OperationLog::stage`] does, with the certificate that a log
+/// open here or [`order_key_creation`] holds, leaving it for the next to open one.
+///
+/// # Errors
+/// As [`record_operation`].
+pub fn order_operation(dir: &Path, key: &[u8], operation: Operation) -> Result<(), Error> {
+    let signer = held().signer(key)?;
+    OperationLog { dir, signer }.stage(operation)
+}
+
+/// [`order_operation`] for the entry that records `key` itself. Its certificate is kept
+/// until the next [`OperationLog::open`] here, so that a first launch, which opens the
+/// log just after, waits for a hardware key once and not twice.
+///
+/// # Errors
+/// As [`record_operation`].
+pub fn order_key_creation(dir: &Path, key: &[u8], operation: Operation) -> Result<(), Error> {
+    let signer = held().signer(key)?;
+    let log = OperationLog { dir, signer };
+    log.stage(operation)?;
+    held().kept = Some(log.signer);
+    Ok(())
+}
+
+/// The signer that this process's open logs share, for one certificate between them.
+struct Held {
+    /// Digest of the stored key it was loaded from.
+    key: Option<Hash>,
+    signer: Weak<Signer>,
+    /// Keeps it between recording a new key and the next [`OperationLog::open`].
+    kept: Option<Arc<Signer>>,
+}
+
+static HELD: Mutex<Held> = Mutex::new(Held {
+    key: None,
+    signer: Weak::new(),
+    kept: None,
+});
+
+fn held() -> MutexGuard<'static, Held> {
+    // It is only ever replaced whole, so a panic elsewhere leaves it usable.
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Held {
+    fn signer(&mut self, key: &[u8]) -> Result<Arc<Signer>, Error> {
+        let id = wire::sha384(key);
+        if self.key == Some(id)
+            && let Some(signer) = self.signer.upgrade()
+        {
+            return Ok(signer);
+        }
+        let signer = Arc::new(Signer::load(key, SCOPE)?);
+        *self = Self {
+            key: Some(id),
+            signer: Arc::downgrade(&signer),
+            kept: None,
+        };
+        Ok(signer)
+    }
+}
+
 /// The log in one directory with its signer loaded, so that several entries
 /// need only one certificate from a hardware key, which is slow to sign.
 /// Drop it after those entries: that certificate vouches for the whole log.
 pub struct OperationLog<'a> {
     dir: &'a Path,
-    signer: Signer,
+    signer: Arc<Signer>,
 }
 
 impl<'a> OperationLog<'a> {
@@ -171,7 +234,9 @@ impl<'a> OperationLog<'a> {
     /// # Errors
     /// Refuses an unusable key.
     pub fn open(dir: &'a Path, key: &[u8]) -> Result<Self, Error> {
-        let signer = Signer::load(key, SCOPE)?;
+        let mut held = held();
+        let signer = held.signer(key)?;
+        held.kept = None;
         Ok(Self { dir, signer })
     }
 
@@ -401,6 +466,51 @@ mod tests {
             let end = 2 + SCOPE.len() + tm_keys::SIGNATURE_LEN + tm_keys::PUBLIC_KEY_LEN;
             assert_eq!(first[..end], second[..end]);
         }
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// The digest of the certificate on each entry; `None` for a key in a file.
+    fn certificates(dir: &Path) -> Vec<Option<Hash>> {
+        let bytes = fs::read(dir.join(LOG)).expect("bytes");
+        let (mut rest, mut found) = (&bytes[..], Vec::new());
+        while !rest.is_empty() {
+            let entry = wire::take_field(&mut rest).expect("entry");
+            let end = 2 + SCOPE.len() + tm_keys::SIGNATURE_LEN + tm_keys::PUBLIC_KEY_LEN;
+            found.push((entry[0] == 1).then(|| wire::sha384(&entry[..end])));
+        }
+        found
+    }
+
+    #[test]
+    fn a_first_launch_certifies_its_log_once_and_then_lets_go() {
+        let dir = std::env::temp_dir().join(format!("tm-held-{}", std::process::id()));
+        fs::create_dir(&dir).expect("scratch");
+        let key = tm_keys::generate().expect("key");
+        let entry = || Operation::BootSealed { boot: "01".into() };
+        // Other tests here use other keys, which may take the one shared place. That
+        // costs a certificate and nothing else, so try until none came between.
+        let shared = (0..100).any(|_| {
+            let _ = fs::remove_file(dir.join(LOG));
+            order_key_creation(&dir, &key, entry()).expect("created");
+            order_operation(&dir, &key, entry()).expect("beside the launch");
+            let log = OperationLog::open(&dir, &key).expect("log");
+            log.stage(entry()).expect("staged");
+            let weak = Arc::downgrade(&log.signer);
+            drop(log);
+            assert!(weak.upgrade().is_none(), "the certificate outlived its log");
+            record_operation(&dir, &key, entry()).expect("later");
+            let made = certificates(&dir);
+            assert_eq!(made.len(), 4);
+            made[0] == made[1] && made[1] == made[2] && (made[0].is_none() || made[2] != made[3])
+        });
+        assert!(shared, "each entry was certified again");
+        let public = tm_keys::Signer::load(&key).expect("signer");
+        let kept = read_operations(&dir, public.public_key()).expect("verified");
+        assert_eq!(kept.entries.len(), 4);
+        // Another key never gets the signer that is held.
+        let other = tm_keys::generate().expect("key");
+        order_key_creation(&dir, &key, entry()).expect("held");
+        assert!(order_operation(&dir, &other, entry()).is_err());
         fs::remove_dir_all(dir).expect("cleanup");
     }
 
