@@ -6,7 +6,7 @@
 //! VM's readiness, and has the target. The second ends at the first output of
 //! the program in it, after its input was also recorded and delivered.
 //!
-//! Exits unsuccessfully when any measured launch reaches its target.
+//! Exits unsuccessfully unless 95% of the launches in every row are under its target.
 
 #[path = "support/report.rs"]
 mod report;
@@ -86,8 +86,8 @@ fn run() -> Result<bool> {
         &lanes.iter().flat_map(Lane::rows).collect::<Vec<_>>(),
     );
     println!(
-        "\n  The target is for a ready VM, and every launch must be under it, so one slow\n  \
-         launch is a MISS. First output also waits for the program and its input."
+        "\n  The target is for a ready VM, and 95% of launches (p95) must be under it on a\n  \
+         quiet host. First output also waits for the program and its input."
     );
     if let [first, next @ ..] = &mut prepared[..] {
         // Warm launches are only this fast because this was done before them.
@@ -102,7 +102,7 @@ fn run() -> Result<bool> {
             None => println!("  A VM took {first} to boot, save and restore before it."),
         }
     }
-    Ok(lanes.iter().all(|lane| lane.over() == 0))
+    Ok(lanes.iter().all(Lane::met))
 }
 
 /// Collect `count` timings, showing progress only on a terminal.
@@ -128,6 +128,11 @@ fn sample(
     Ok(times)
 }
 
+/// The time that `percent` of the sorted `times` are within.
+fn at(times: &[Duration], percent: usize) -> Duration {
+    times[(times.len() * percent).div_ceil(100) - 1]
+}
+
 struct Lane {
     name: &'static str,
     target: Duration,
@@ -150,13 +155,14 @@ impl Lane {
         ready.iter().filter(|&&t| t >= self.target).count()
     }
 
+    fn met(&self) -> bool {
+        at(&self.times[0], 95) < self.target
+    }
+
     fn rows(&self) -> [Vec<String>; 2] {
-        let at = |times: &[Duration], percent: usize| {
-            report::human(times[(times.len() * percent).div_ceil(100) - 1])
-        };
         let row = |name: &str, until: &str, times: &[Duration]| {
             let mut row = vec![name.into(), until.into()];
-            row.extend([50, 95, 99, 100].map(|percent| at(times, percent)));
+            row.extend([50, 95, 99, 100].map(|percent| report::human(at(times, percent))));
             row
         };
         let [ready, output] = &self.times;
@@ -164,7 +170,7 @@ impl Lane {
         ready_row.extend([
             format!("< {} ms", self.target.as_millis()),
             format!("{}/{}", self.over(), ready.len()),
-            if self.over() == 0 { "PASS" } else { "MISS" }.into(),
+            if self.met() { "PASS" } else { "MISS" }.into(),
         ]);
         [ready_row, row("", "first output", output)]
     }

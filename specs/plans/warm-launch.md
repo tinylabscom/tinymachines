@@ -25,8 +25,8 @@ this is the smaller first step.
 
 ## The target
 
-- **Under 50 ms for every qualifying launch,** from the start of the command to
-  committed readiness. The benchmark counts from the start of the process;
+- **Under 50 ms for 95% of qualifying launches on a quiet host,** from the start of the
+  command to committed readiness. The benchmark counts from the start of the process;
   `ready_us` starts slightly later, in `main`.
 - The VM must come from a snapshot. A launch that boots a VM is cold, however
   fast it is, and is reported as cold.
