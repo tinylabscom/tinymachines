@@ -406,3 +406,16 @@ fn bodies_admit_their_limit_and_never_print_their_bytes() {
     let secret = Body::from_slice(b"secret").unwrap();
     assert_eq!(format!("{secret:?}"), "Body { .. }");
 }
+
+#[test]
+fn output_of_exactly_the_largest_chunk_is_accepted() -> Result<(), Error> {
+    let envelope = Envelope {
+        correlation: CORRELATION,
+        message: Message::Output {
+            source: Source::Stdout,
+            sequence: 0,
+            body: Body::from_slice(&vec![0; MAX_OUTPUT_LEN])?,
+        },
+    };
+    envelope.encode().map(drop)
+}
