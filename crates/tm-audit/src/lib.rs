@@ -1,5 +1,6 @@
 //! Per-attempt durable audit and offline-verifiable execution receipts.
 
+mod chunk;
 mod diagnosis;
 mod error;
 mod event;
@@ -10,6 +11,7 @@ mod operations;
 mod receipt;
 mod wire;
 
+pub use chunk::{Chunk, Direction};
 pub use diagnosis::{Diagnosis, Stage};
 pub use error::Error;
 pub use event::{
