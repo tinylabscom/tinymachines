@@ -562,6 +562,7 @@ pub fn build_project(
         overrides.app_signing_key,
     )?;
     let memory_mib = resolve_memory(&definition, provisioned.resources())?;
+    provisioned.approve(memory_mib, overrides.memory_mib)?;
     let candidate = builder.build(lane, worker, &source, OutputKind::Entrypoint)?;
     let entrypoint = candidate
         .entrypoint()
@@ -731,6 +732,7 @@ pub fn seal_program(
         // Else the least they run with: a script has nowhere else to ask.
         .or_else(|| resources.iter().filter_map(|r| r.minimum_memory_mib).max());
     check_memory(provisioned.resources(), memory_mib)?;
+    provisioned.approve(memory_mib, selection.memory_mib)?;
     let digest = PackageDigest::of(&program);
     provisioned.seal(&program, digest, memory_mib)
 }
@@ -980,6 +982,30 @@ impl Provisioned {
         self.pack
             .as_ref()
             .map_or(&[][..], |pack| pack.resources.as_slice())
+    }
+
+    /// A project or a pack cannot take host memory on its own say: past the
+    /// default, a machine with a software disk is signed only at a size the
+    /// user asked for.
+    fn approve(
+        &self,
+        memory: Option<NonZeroU32>,
+        asked: Option<NonZeroU32>,
+    ) -> Result<(), BuildEvidenceError> {
+        let disk = self
+            .pack
+            .as_ref()
+            .is_some_and(|pack| !pack.base.software_disks().is_empty());
+        match memory {
+            Some(memory)
+                if disk
+                    && asked.is_none()
+                    && memory.get() > tm_runtime::launch::SOFTWARE_MEMORY_MIB =>
+            {
+                Err(BuildEvidenceError::MemoryApproval(memory))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether a composed pack holds a disk signed under this name.

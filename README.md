@@ -381,9 +381,10 @@ software-mount support. It streams the exact disk into the sealed file
 instead of expanding it into the initramfs. Such a machine gets 512 MiB, or the
 size the project, a pack or `--memory-mib` asks for, on either backend. The size
 is signed into the built machine, and the destination's `max_memory_mib` must
-allow it. `machine run` gives a fresh build more than 512 MiB only when you pass
-`--memory-mib` yourself, whatever the project or a pack asks for. A warm start on Linux reads all of that memory, so a larger machine
-starts warm more slowly.
+allow it. A machine with a software disk is signed with more than 512 MiB only
+when you pass `--memory-mib` yourself, to `machine run`, `build` or `package seal`,
+whatever the project or a pack asks for. A warm start on Linux reads all of that
+memory, so a larger machine starts warm more slowly.
 The pack contributes software only: it does not select an entrypoint,
 grant network access, or carry credentials. See the
 [Claude Code fixture](tools/boot-bundle/REFERENCE.md#development-only-claude-code-startup-witness)

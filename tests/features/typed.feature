@@ -111,6 +111,17 @@ Scenario: run takes the memory size when it builds with a software disk
   And the output contains "run again with --memory-mib 768"
 
 @macos
+Scenario: build does not sign a project's larger size on its own
+  Given a built machine with a software disk from the "memory" project with "768" MiB
+  And the project "hello" asks for "768" MiB
+  When I run "build hello --config owner/owner-build.toml --base default --pack typed --output owner/asked.tinymachine"
+  Then it is refused
+  And the output contains "run again with --memory-mib 768"
+  When I run "--json build hello --config owner/owner-build.toml --base default --pack typed --memory-mib 768 --output owner/asked.tinymachine"
+  Then it succeeds
+  And the field "memory_mib" is "768"
+
+@macos
 Scenario: run refuses a memory size for a build without a software disk
   Given a built machine
   When I run "machine run --config owner/owner-build.toml --memory-mib 768 hello"
