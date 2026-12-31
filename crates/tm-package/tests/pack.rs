@@ -550,20 +550,6 @@ fn a_key_that_is_not_the_signers_is_refused() {
     );
 }
 
-#[test]
-fn a_pack_without_a_key_says_to_seal_it_again() {
-    let publisher = Publisher::new();
-    let manifest = publisher
-        .manifest(&head(3), "linux-mailbox-v1", "")
-        .replace(&format!("public_key = '{}'\n", publisher.public_hex()), "");
-    let error = evidence_of(&manifest, &SIGNATURE).claims().unwrap_err();
-    assert_eq!(error, Error::OlderPack);
-    assert_eq!(
-        error.to_string(),
-        "this pack was sealed by an older tinymachine; seal it again"
-    );
-}
-
 /// Its claims are printed before anything is verified.
 #[test]
 fn a_target_that_could_drive_a_terminal_is_refused() {
@@ -799,20 +785,25 @@ fn unusable_versions_are_refused() {
 }
 
 #[test]
-fn a_pack_without_a_version_asks_to_be_sealed_again() {
+fn a_pack_must_state_its_key_and_version() {
     let publisher = Publisher::new();
-    let manifest = publisher
-        .manifest(&head(3), "linux-mailbox-v1", "")
-        .replace("pack_version = '1'\n", "");
+    let manifest = publisher.manifest(&head(3), "linux-mailbox-v1", "");
     let target = GuestTarget::fixture(GuestArch::Aarch64);
-    assert_eq!(
-        publisher.verify(manifest.as_bytes(), &target).err(),
-        Some(Error::OlderPack)
-    );
-    assert_eq!(
-        evidence_of(&manifest, &SIGNATURE).claims().err(),
-        Some(Error::OlderPack)
-    );
+    for line in [
+        format!("public_key = '{}'\n", publisher.public_hex()),
+        "pack_version = '1'\n".into(),
+    ] {
+        let without = manifest.replace(&line, "");
+        assert_ne!(without, manifest);
+        assert_eq!(
+            publisher.verify(without.as_bytes(), &target).err(),
+            Some(Error::Manifest)
+        );
+        assert_eq!(
+            evidence_of(&without, &SIGNATURE).claims().err(),
+            Some(Error::Manifest)
+        );
+    }
 }
 
 #[test]
