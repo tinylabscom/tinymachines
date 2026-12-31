@@ -1073,10 +1073,10 @@ allow direct pushes. Verify these rules in the destination organization after
 transferring the repository. The Linux check does not exercise Apple Silicon
 HVF.
 
-Linux coverage runs the real Landlock payload fixture. Local runs and GitHub-hosted
-runners select `landlock`: they need enabled Landlock, not KVM. The self-hosted
-Linux coverage runner selects `builtin`, adding built-in readiness and sealed-surface
-checks. To run that suite locally, use `TM_LINUX_COVERAGE=builtin just coverage-check`
+Linux coverage runs the real Landlock payload fixture. Local runs select
+`landlock` by default: it needs enabled Landlock, not KVM. CI selects `builtin`,
+adding built-in readiness and sealed-surface checks. To run that suite locally, use
+`TM_LINUX_COVERAGE=builtin just coverage-check`
 as an ordinary user with read/write access to `/dev/kvm`, seccomp user notification
 and permission to use `pidfd_getfd` on a child. No guest or Firecracker binary is
 needed. Missing prerequisites fail the selected suite; they do not downgrade it.
@@ -1085,10 +1085,11 @@ that terminate with `_exit`.
 
 **Workspace checks** run on GitHub's runners for pull requests, and on
 self-hosted Linux x86-64 runners for the merge queue and `main`, so that the queue
-does not wait behind pull requests. **Linux coverage** always uses ours, except for
-fork and Dependabot pull requests, which use GitHub's for both. Each of ours needs a C and
+does not wait behind pull requests. **Linux coverage** always uses GitHub's, with
+access to `/dev/kvm` and unprivileged user namespaces switched on for the job.
+Each of our runners needs a C and
 C++ compiler, CMake, curl and git, and a service that runs as an ordinary user:
-the checks refuse root. The workflow keeps its own Rust, Go and crate downloads
+the jobs on them refuse root. The workflows keep their own Rust, Go and crate downloads
 in the runner's tool cache. If the runners are down, set the repository Actions
 variable `TM_LINUX_RUNNER` to `"ubuntu-24.04"`, quotes included, to use GitHub's
 instead. The warning below about unreviewed branch code applies to these machines
