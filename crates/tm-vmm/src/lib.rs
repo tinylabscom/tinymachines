@@ -136,6 +136,8 @@ pub struct BootInputs<'a> {
     /// Retained read-only software images, verified block by block, not host
     /// paths. The guest sees them as block devices in this order.
     pub software_disks: SoftwareDisks<'a>,
+    /// Guest RAM in MiB. A saved guest is restored with the size it was saved at.
+    pub memory_mib: u32,
 }
 
 /// A guest saved by [`VmBackend::snapshot`]. It holds no application.
@@ -149,7 +151,7 @@ pub struct Snapshot<'a> {
     pub hash: DiskHash,
 }
 
-/// What a machine with a software disk boots with, on every backend.
+/// What a machine with a software disk boots with unless it asks otherwise.
 pub const SOFTWARE_MEMORY_MIB: u32 = 512;
 
 /// Resources and capabilities provided by the selected backend profile.

@@ -8,6 +8,7 @@ use std::io::{self, IsTerminal as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
+use std::num::NonZeroU32;
 use tm_client::{
     BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalPolicy, LocalRun, MAX_KEY_BYTES,
     MachineFile, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
@@ -155,6 +156,7 @@ pub(super) fn run(
     project: &Path,
     config: Option<PathBuf>,
     packs: &Packs,
+    memory_mib: Option<NonZeroU32>,
     input: Option<&Path>,
     output: Output,
 ) -> Result<(), Error> {
@@ -174,9 +176,11 @@ pub(super) fn run(
         BuildOverrides {
             app_signing_key: Some(&key),
             packs: (!names.is_empty()).then_some(names.as_slice()),
+            memory_mib,
             ..BuildOverrides::default()
         },
     )?;
+    refuse_unused_memory(memory_mib, &built.machine)?;
     launch_built(
         |dir| kept(built.machine, dir),
         built.model_credential,
@@ -188,10 +192,10 @@ pub(super) fn run(
 
 /// Seal a pack's application or a `#!` script, building nothing, and run it.
 pub(super) fn run_words(
-    words: &[OsString],
-    env: &[String],
+    (words, env): (&[OsString], &[String]),
     config: Option<PathBuf>,
     packs: &Packs,
+    memory_mib: Option<NonZeroU32>,
     input: Option<&Path>,
     output: Output,
 ) -> Result<(), Error> {
@@ -213,10 +217,20 @@ pub(super) fn run_words(
         ProgramSelection {
             packs: &names,
             app_signing_key: Some(&key),
+            memory_mib,
             ..ProgramSelection::default()
         },
     )?;
+    refuse_unused_memory(memory_mib, &built)?;
     launch_built(|dir| kept(built, dir), None, &config, input, output)
+}
+
+/// A machine without a software disk boots one size only.
+fn refuse_unused_memory(memory: Option<NonZeroU32>, built: &SealedMachine) -> Result<(), Error> {
+    if memory.is_some() && !built.has_software_disk() {
+        return Err("only a machine with a software disk takes --memory-mib".into());
+    }
+    Ok(())
 }
 
 /// Refuse a mistyped command before any pack is installed or publisher trusted.

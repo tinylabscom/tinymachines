@@ -261,6 +261,27 @@ Scenario: a pack's default memory is used, and its minimum is enforced
   Then it is refused
   And the output contains "does not meet a signed pack minimum"
 
+Scenario: package seal does not sign a pack's larger size on its own
+  Given an owner config for a "aarch64" base
+  And a "aarch64" typed pack in that config
+  And a file "script" containing "#!/bin/sh"
+  And a software disk
+  When I run "--json package seal-pack --pack-version 1 --name typed --publisher pack-fixture --disk owner/disk.ext4 --default-memory-mib 768 --key owner/pack-signer/state/keys/app.pkcs8 owner/large.tinypack"
+  Then it succeeds
+  When I save "archive_pin" as "large"
+  And I replace "typed.tinypack" with "large.tinypack" in "owner/owner-build.toml"
+  And I replace "${pin}" with "${large}" in "owner/owner-build.toml"
+  And I run "base seal-fixture --software-mount --kernel kernel --initramfs base.cpio --provenance provenance --key owner/boot-signer/state/keys/app.pkcs8 owner/mounting.boot"
+  And I save the base digest of "owner/mounting.boot" as "mounting"
+  And I add "[custom_bases]" to "owner/owner-build.toml"
+  And I add "disk-packs = { archive = 'mounting.boot', pin = '${mounting}', trust = { snapshot = 'boot-trust.toml', publisher = 'boot-fixture', minimum_generation = 1 } }" to "owner/owner-build.toml"
+  And I run "package seal --program script --pack typed --config owner/owner-build.toml asked.tinymachine"
+  Then it is refused
+  And the output contains "run again with --memory-mib 768"
+  When I run "--json package seal --program script --pack typed --memory-mib 768 --config owner/owner-build.toml asked.tinymachine"
+  Then it succeeds
+  And the field "memory_mib" is "768"
+
 Scenario: a software disk is signed only in whole blocks
   Given a software disk
   When I run "--json package seal-pack --pack-version 1 --name tools --publisher tools --disk owner/disk.ext4 --key home/state/keys/app.pkcs8 disk.tinypack"

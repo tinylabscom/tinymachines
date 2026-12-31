@@ -36,7 +36,8 @@ fn software_file<'a>(inputs: &BootInputs<'a>) -> Option<Disk<'a>> {
 fn write_guest(wire: &mut impl Write, inputs: &BootInputs<'_>) -> io::Result<()> {
     let protocol = protocol_byte(inputs.protocol)?;
     let disks = inputs.software_disks.iter().flatten().count();
-    wire.write_all(&[protocol, disks as u8])
+    wire.write_all(&[protocol, disks as u8])?;
+    wire.write_all(&inputs.memory_mib.to_be_bytes())
 }
 
 fn write_images(wire: &mut impl Write, inputs: &BootInputs<'_>) -> io::Result<()> {
@@ -281,6 +282,9 @@ fn run_session(
     if count > tm_vmm::MAX_SOFTWARE_DISKS {
         return Err(invalid());
     }
+    let mut memory_mib = [0; 4];
+    input.read_exact(&mut memory_mib)?;
+    let memory_mib = u32::from_be_bytes(memory_mib);
     if kind == RESTORE {
         let digest = read_digest(&mut input)?;
         let app_digest = read_digest(&mut input)?;
@@ -291,7 +295,8 @@ fn run_session(
             digest: &digest,
             hash: crate::disk::hash,
         };
-        let saved = CheckedSnapshot::open(&snapshot, count).map_err(io::Error::other)?;
+        let saved =
+            CheckedSnapshot::open(&snapshot, count, memory_mib).map_err(io::Error::other)?;
         output.write_all(&[0])?;
         let app = read_admitted_app(&mut input, &app_digest)?;
         let prepared = saved.prepare(protocol, &app, &app_digest, software(&disks));
@@ -318,6 +323,7 @@ fn run_session(
         &app,
         &digest,
         software(&disks),
+        memory_mib,
     );
     if saving {
         let digest = Hvf
@@ -339,6 +345,7 @@ fn boot_inputs<'a>(
     application: &'a [u8],
     application_digest: &'a [u8; 48],
     software_disks: tm_vmm::SoftwareDisks<'a>,
+    memory_mib: u32,
 ) -> BootInputs<'a> {
     BootInputs {
         protocol,
@@ -347,6 +354,7 @@ fn boot_inputs<'a>(
         application,
         application_digest,
         software_disks,
+        memory_mib,
     }
 }
 
@@ -425,6 +433,7 @@ fn normal_boot_inputs_keep_both_worker_checked_images() -> io::Result<()> {
         b"application",
         &digest,
         Default::default(),
+        128,
     );
     assert!(std::ptr::eq(inputs.kernel, &kernel));
     assert!(std::ptr::eq(inputs.initramfs, &initramfs));

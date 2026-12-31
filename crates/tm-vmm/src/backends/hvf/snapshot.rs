@@ -89,16 +89,21 @@ pub struct CheckedSnapshot {
 
 impl CheckedSnapshot {
     /// Map a saved guest copy-on-write, compare it with its digest, and create
-    /// its VM. `disks` says how many software disks the guest was saved with.
+    /// its VM. `disks` and `memory_mib` say how many software disks and how much
+    /// memory the guest was saved with.
     ///
     /// The slow work is here, so that a warm launch does not wait for it: macOS
     /// takes 2 to 7 ms to read the interrupt controller's state.
     ///
     /// # Errors
     /// Refuses a snapshot that is short, changed, or of another kind of machine.
-    pub fn open(snapshot: &crate::Snapshot<'_>, disks: usize) -> Result<Self, ProbeError> {
+    pub fn open(
+        snapshot: &crate::Snapshot<'_>,
+        disks: usize,
+        memory_mib: u32,
+    ) -> Result<Self, ProbeError> {
         let unreadable = |_| failure("could not read the snapshot");
-        let ram_bytes = ram_bytes(disks);
+        let ram_bytes = ram_bytes(memory_mib);
         let words_len = 8 * (WORDS + disks * builder_block::SAVED_WORDS);
         let len = snapshot.file.metadata().map_err(unreadable)?.len();
         let state_len = usize::try_from(len)

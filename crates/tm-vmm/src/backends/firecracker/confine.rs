@@ -267,7 +267,7 @@ pub(super) fn launch(program: &Path, state: &StateDir, payload: Payload) -> io::
     let (report, child_report) = UnixStream::pair()?;
     let (reader, config) = pipe()?;
     let bpf = (!matches!(payload, Payload::Readiness))
-        .then(|| payload_filter(payload))
+        .then(|| payload_filter(payload, state.memory_mib))
         .transpose()?;
     let mut fds = vec![child_report.as_raw_fd()];
     if let Some(file) = &bpf {
@@ -301,7 +301,8 @@ pub(super) fn launch(program: &Path, state: &StateDir, payload: Payload) -> io::
         supervisor: None,
     };
     drop(child_report);
-    let data = disk::config(state.drive.as_ref().map(|drive| (drive, "disk")));
+    let drive = state.drive.as_ref().map(|drive| (drive, "disk"));
+    let data = disk::config(drive, state.memory_mib);
     finish_launch(
         process,
         report,
@@ -318,7 +319,7 @@ pub(super) fn launch(program: &Path, state: &StateDir, payload: Payload) -> io::
     unsafe_code,
     reason = "Linux memfd_create, F_ADD_SEALS and owned descriptor adoption"
 )]
-fn payload_filter(payload: Payload) -> io::Result<fs::File> {
+fn payload_filter(payload: Payload, memory_mib: u32) -> io::Result<fs::File> {
     use std::io::Seek;
     // SAFETY: static NUL-terminated name; successful syscall returns our fd.
     let raw = unsafe {
@@ -334,7 +335,7 @@ fn payload_filter(payload: Payload) -> io::Result<fs::File> {
     let mut file = unsafe { fs::File::from_raw_fd(raw) };
     let filter = seccomp::Filter::build(seccomp::SignalPolicy::PrivatePidNamespace)?;
     match payload {
-        Payload::Save => filter.and_save(),
+        Payload::Save => filter.and_save(memory_mib),
         Payload::Restore => filter.and_restore(),
         _ => filter,
     }

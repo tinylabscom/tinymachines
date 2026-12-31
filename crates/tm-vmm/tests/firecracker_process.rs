@@ -32,6 +32,7 @@ fn preflight_probes_confinement_without_executing_operator_code() {
             application: b"app",
             application_digest: &[0; 48],
             software_disks: [None; 4],
+            memory_mib: 128,
         });
         assert!(
             preflight.is_err(),

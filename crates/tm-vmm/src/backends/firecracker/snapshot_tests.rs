@@ -28,7 +28,7 @@ fn an_unusable_snapshot_or_sandbox_never_starts_a_vmm() -> std::io::Result<()> {
         };
         Firecracker::new(Vec::new(), root.path.clone())
             .with_sandbox(sandbox)
-            .wait_from(BootProtocol::Mailbox, None, &snapshot)
+            .wait_from(BootProtocol::Mailbox, None, 128, &snapshot)
             .err()
             .expect("refusal")
             .to_string()
@@ -50,6 +50,7 @@ fn an_unusable_snapshot_or_sandbox_never_starts_a_vmm() -> std::io::Result<()> {
         application: b"app",
         application_digest: &HASHED,
         software_disks: [None; 4],
+        memory_mib: 128,
     };
     let file = File::create(&path)?;
     let builtin =
@@ -151,6 +152,7 @@ fn a_program_that_is_no_vmm_neither_saves_nor_restores_a_guest() -> std::io::Res
         application: b"app",
         application_digest: &HASHED,
         software_disks: [None; 4],
+        memory_mib: 128,
     };
     let vmm = Firecracker::new(b"not a program".to_vec(), root.path.clone()).with_setup_program(
         crate::backends::firecracker::confine::namespace_tests::setup_program(),
@@ -163,14 +165,14 @@ fn a_program_that_is_no_vmm_neither_saves_nor_restores_a_guest() -> std::io::Res
     assert!(vmm.save(inputs, &file, hash).is_err());
     assert_eq!(file.metadata()?.len(), 0, "something was saved");
     // All of a small guest's memory, and one byte of device state.
-    file.set_len(u64::from(MEMORY_MIB) * 1024 * 1024 + 1)?;
+    file.set_len(128 * 1024 * 1024 + 1)?;
     let snapshot = Snapshot {
         file: &file,
         digest: &HASHED,
         hash,
     };
     assert!(
-        vmm.wait_from(BootProtocol::Mailbox, None, &snapshot)
+        vmm.wait_from(BootProtocol::Mailbox, None, 128, &snapshot)
             .is_err()
     );
     // Neither attempt left its private files behind.

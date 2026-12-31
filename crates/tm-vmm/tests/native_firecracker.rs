@@ -80,6 +80,7 @@ impl Guest {
             application: &self.app,
             application_digest: digest,
             software_disks: [None; 4],
+            memory_mib: 128,
         })?;
         let mut vm = self.backend.start(prepared)?;
         let ready = vm.wait_ready();
@@ -114,6 +115,7 @@ fn native_mailbox_confirms_only_acknowledged_idle_stop() -> Result<(), Box<dyn E
             application: &guest.app,
             application_digest: &guest.digest,
             software_disks: [None; 4],
+            memory_mib: 128,
         })?;
         let mut vm = guest.backend.start(prepared)?;
         vm.wait_ready()?;
@@ -135,6 +137,7 @@ fn native_guest_is_saved_once_and_each_restore_runs_the_app() -> Result<(), Box<
         application: &guest.app,
         application_digest: &guest.digest,
         software_disks: [None; 4],
+        memory_mib: 128,
     };
     let path = guest.root.join("saved");
     let hash = |bytes: &[u8]| digest(&SHA384, bytes).as_ref().try_into().expect("SHA384");
@@ -156,7 +159,7 @@ fn native_guest_is_saved_once_and_each_restore_runs_the_app() -> Result<(), Box<
         let preparing = Instant::now();
         let waiting = guest
             .backend
-            .wait_from(BootProtocol::Mailbox, None, &snapshot)?;
+            .wait_from(BootProtocol::Mailbox, None, 128, &snapshot)?;
         let prepared = preparing.elapsed();
         let started = Instant::now();
         let mut vm = waiting.start(&guest.app, &guest.digest)?;
@@ -185,6 +188,7 @@ fn native_guest_runs_the_app_and_shuts_down() -> Result<(), Box<dyn Error>> {
             application: &guest.app,
             application_digest: &guest.digest,
             software_disks: [None; 4],
+            memory_mib: 128,
         })?)?;
         vm.wait_ready()?;
         assert!(run_app(&mut vm)?, "the app failed");

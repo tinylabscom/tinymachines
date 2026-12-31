@@ -1,6 +1,7 @@
 //! Builder custody errors.
 
 use std::fmt::Write as _;
+use std::num::NonZeroU32;
 use std::{fmt, io};
 
 /// A builder response or a staged input was unacceptable.
@@ -14,8 +15,8 @@ pub enum BuildEvidenceError {
     Template,
     /// A resolved memory setting does not meet a signed pack requirement.
     PackMemoryRequirement,
-    /// The resolved memory is not what a machine with a software disk boots with.
-    DiskMemory,
+    /// A machine with a software disk asks for more than the default, unapproved.
+    MemoryApproval(NonZeroU32),
     /// A software disk is not ext4 with 4096-byte blocks.
     DiskFilesystem,
     /// The selected base does not have an operator-provisioned entry.
@@ -89,8 +90,12 @@ impl fmt::Display for BuildEvidenceError {
             Self::Project => "expected a managed project with app.c, entrypoint /bin/app, and no added build inputs or policy effects",
             Self::Template => "expected a bounded template with safe flat file names and literal content",
             Self::PackMemoryRequirement => "resolved memory does not meet a signed pack minimum",
-            Self::DiskMemory => {
-                "a machine with a software disk runs with 512 MiB: set memory_mib to 512 or leave it unset"
+            Self::MemoryApproval(memory) => {
+                return write!(
+                    f,
+                    "this machine asks for {memory} MiB; to give it that much, \
+                     run again with --memory-mib {memory}"
+                );
             }
             Self::DiskFilesystem => {
                 "a software disk must be ext4 with 4096-byte blocks (mke2fs -t ext4 -b 4096)"

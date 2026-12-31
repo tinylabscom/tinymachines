@@ -21,7 +21,6 @@ use super::{INTID, MMIO_BASE, MMIO_LEN};
 
 const MIB: usize = 1024 * 1024;
 const RAM_BYTES: usize = 128 * MIB;
-const SOFTWARE_RAM_BYTES: usize = crate::SOFTWARE_MEMORY_MIB as usize * MIB;
 const BUILDER_RAM_BYTES: usize = 512 * MIB;
 const INITRD_OFFSET: usize = 8 * MIB;
 const DTB_OFFSET: usize = 32 * MIB;
@@ -86,6 +85,7 @@ pub(super) enum Origin<'a> {
         initramfs: &'a [u8],
         dtb: Vec<u8>,
         layout: Layout,
+        ram_bytes: usize,
     },
     Saved(CheckedSnapshot),
 }
@@ -203,7 +203,7 @@ impl VmBackend for Hvf {
 
     fn software_profile(&self) -> Option<BackendProfile> {
         Some(BackendProfile {
-            memory_mib: (SOFTWARE_RAM_BYTES / MIB) as u32,
+            memory_mib: crate::SOFTWARE_MEMORY_MIB,
             ..self.profile()
         })
     }
@@ -225,7 +225,7 @@ impl VmBackend for Hvf {
             inputs.application_digest,
             inputs.software_disks,
         )?;
-        let ram_bytes = ram_bytes(blocks.len());
+        let ram_bytes = ram_bytes(inputs.memory_mib);
         let layout =
             Layout::plan(inputs.kernel, inputs.initramfs.len(), ram_bytes).map_err(failure)?;
         // Without one, the first program to ask for random bytes waits for seconds.
@@ -244,6 +244,7 @@ impl VmBackend for Hvf {
             device,
             blocks,
             origin: Origin::Boot {
+                ram_bytes,
                 kernel: inputs.kernel,
                 initramfs: inputs.initramfs,
                 dtb,
@@ -264,8 +265,8 @@ impl VmBackend for Hvf {
                 initramfs,
                 dtb,
                 layout,
+                ram_bytes,
             } => {
-                let ram_bytes = ram_bytes(blocks.len());
                 let mut cpu = create_cpu(kernel, initramfs, &dtb, layout, true, ram_bytes)?;
                 check_block_interrupts(&cpu, blocks.len())?;
                 initialize_cpu(&mut cpu, layout)?;
@@ -314,7 +315,7 @@ impl VmBackend for Hvf {
         snapshot: crate::Snapshot<'_>,
     ) -> Result<Self::Prepared<'a>, ProbeError> {
         let disks = inputs.software_disks.iter().flatten().count();
-        CheckedSnapshot::open(&snapshot, disks)?.prepare(
+        CheckedSnapshot::open(&snapshot, disks, inputs.memory_mib)?.prepare(
             inputs.protocol,
             inputs.application,
             inputs.application_digest,
@@ -340,12 +341,8 @@ pub(super) fn devices<'a>(
     Ok((device, blocks))
 }
 
-pub(super) fn ram_bytes(software_disks: usize) -> usize {
-    if software_disks == 0 {
-        RAM_BYTES
-    } else {
-        SOFTWARE_RAM_BYTES
-    }
+pub(super) fn ram_bytes(memory_mib: u32) -> usize {
+    memory_mib as usize * MIB
 }
 
 pub(crate) fn readiness() -> Result<(), super::super::ReadinessRefusal> {
@@ -1136,6 +1133,7 @@ mod tests {
                 application: b"app",
                 application_digest: &[0; 48],
                 software_disks: Default::default(),
+                memory_mib: 128,
             };
             match Hvf.preflight(inputs).expect("prepared guest").origin {
                 Origin::Boot { dtb, .. } => dtb,

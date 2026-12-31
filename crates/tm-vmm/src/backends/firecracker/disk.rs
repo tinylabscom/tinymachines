@@ -7,7 +7,6 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 
-use super::{MEMORY_MIB, SOFTWARE_MEMORY_MIB};
 use crate::{DISK_BLOCK_BYTES, ProbeError, SoftwareDisks, software_names};
 
 const BOOT_ARGS: &str = "reboot=k panic=1 nomodule 8250.nr_uarts=0 i8042.noaux i8042.nomux i8042.dumbkbd TM_HOST_CONNECTS=1";
@@ -83,15 +82,14 @@ pub(super) fn prepare(disks: &SoftwareDisks<'_>) -> Result<Option<Drive>, ProbeE
 /// Paths are relative to the private directory Firecracker runs in, or name a
 /// descriptor it inherited, so the configuration contains no caller-supplied
 /// text: names are checked and everything else is a number or a hash.
-pub(super) fn config(drive: Option<(&Drive, &str)>) -> String {
-    let (arguments, drives, memory) = match drive {
-        None => ("", String::new(), MEMORY_MIB),
+pub(super) fn config(drive: Option<(&Drive, &str)>, memory: u32) -> String {
+    let (arguments, drives) = match drive {
+        None => ("", String::new()),
         Some((drive, path)) => (
             drive.arguments.as_str(),
             format!(
                 r#"{{"drive_id":"machine","path_on_host":"{path}","is_root_device":false,"is_read_only":true}}"#
             ),
-            SOFTWARE_MEMORY_MIB,
         ),
     };
     format!(
@@ -140,7 +138,7 @@ mod tests {
             disk("two", &file, 16384, 4096),
         ))?
         .ok_or("no drive")?;
-        let config = config(Some((&drive, "disk")));
+        let config = config(Some((&drive, "disk")), 768);
         let root = "ab".repeat(48);
         for expected in [
             " TM_SOFTWARE=one,two TM_VERITY=1 dm-mod.create=\\\"".to_owned(),
@@ -151,7 +149,7 @@ mod tests {
             "linear1,,2,ro,0 16 linear /dev/vda 32;".to_owned(),
             format!("verity1,,3,ro,0 8 verity 1 /dev/dm-2 /dev/dm-2 4096 4096 1 1 sha384 {root} -"),
             r#""path_on_host":"disk","is_root_device":false,"is_read_only":true"#.to_owned(),
-            r#""mem_size_mib": 512"#.to_owned(),
+            r#""mem_size_mib": 768"#.to_owned(),
         ] {
             assert!(config.contains(&expected), "{expected} not in {config}");
         }
@@ -180,8 +178,8 @@ mod tests {
             assert!(prepare(&bad).is_err());
         }
         assert!(prepare(&[None; 4])?.is_none());
-        assert!(super::config(None).contains(r#""drives": []"#));
-        assert!(super::config(None).contains(r#""mem_size_mib": 128"#));
+        assert!(super::config(None, 128).contains(r#""drives": []"#));
+        assert!(super::config(None, 128).contains(r#""mem_size_mib": 128"#));
         Ok(())
     }
 }

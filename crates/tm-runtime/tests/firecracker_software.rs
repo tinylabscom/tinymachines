@@ -170,6 +170,7 @@ fn native_guest_checks_its_software_disks() -> Result<(), Box<dyn Error>> {
             application: app,
             application_digest: app_digest,
             software_disks,
+            memory_mib: 512,
         };
         let mut vm = if save {
             let digest = match pin {
@@ -181,7 +182,7 @@ fn native_guest_checks_its_software_disks() -> Result<(), Box<dyn Error>> {
                 digest: &digest,
                 hash,
             };
-            let waiting = backend.wait_from(BootProtocol::Mailbox, Some(file), &snapshot)?;
+            let waiting = backend.wait_from(BootProtocol::Mailbox, Some(file), 512, &snapshot)?;
             // The saved guest had already mounted its disks.
             mounted()?;
             waiting.start(app, app_digest)?
@@ -317,6 +318,7 @@ fn native_guest_runs_python_from_a_software_disk() -> Result<(), Box<dyn Error>>
         application: &app,
         application_digest: &app_digest,
         software_disks,
+        memory_mib: 512,
     })?)?;
     vm.wait_ready()?;
     assert!(run_app(&mut vm)?, "Python did not compute what it should");

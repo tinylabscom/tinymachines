@@ -771,17 +771,10 @@ fn software_disks_need_a_parent_that_mounts_them() {
     );
     owner.mounting_parent();
     let config = owner.config(&packs);
-    // The project asks for 128 MiB, which no launch with a disk would give it.
-    let refused = owner.refusal_with(&config, &["disk-a"]);
-    assert!(
-        refused.to_string().contains("runs with 512 MiB"),
-        "{refused}"
-    );
-    assert_refused!(refused, Error::DiskMemory);
     let launchable = |packs: &[&str]| {
         let packs: Vec<String> = packs.iter().map(|name| (*name).into()).collect();
         let overrides = BuildOverrides {
-            memory_mib: 512.try_into().ok(),
+            memory_mib: 2048.try_into().ok(),
             packs: Some(&packs),
             ..BuildOverrides::default()
         };

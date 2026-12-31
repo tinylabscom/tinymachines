@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use super::confine::Payload;
 use super::{
     App, ApplicationGate, BOOT_TIMEOUT, DeadlineIo, Firecracker, FirecrackerSandbox, FirecrackerVm,
-    MEMORY_MIB, Phase, Process, SOFTWARE_MEMORY_MIB, StateDir, connect_unix, dial, disk, validate,
+    Phase, Process, StateDir, connect_unix, dial, disk, validate,
 };
 use crate::{BootInputs, BootProtocol, DISK_HASH_BYTES, DiskHash, ProbeError, Snapshot};
 
@@ -59,6 +59,7 @@ impl Firecracker {
         )
         .map_err(failed)?;
         state.drive = drive;
+        state.memory_mib = inputs.memory_mib;
         let mut process = self
             .sandbox
             .confined(&state, &self.setup, Payload::Save)
@@ -100,11 +101,11 @@ impl Firecracker {
         &self,
         protocol: BootProtocol,
         disk: Option<File>,
+        memory_mib: u32,
         snapshot: &Snapshot<'_>,
     ) -> Result<WaitingFirecracker, ProbeError> {
         self.require_snapshots()?;
         let failed = |_| ProbeError::new("Firecracker could not restore the guest");
-        let memory_mib = disk.as_ref().map_or(MEMORY_MIB, |_| SOFTWARE_MEMORY_MIB);
         let memory_bytes = memory_mib as usize * 1024 * 1024;
         let length = snapshot.file.metadata().map_err(failed)?.len();
         let mut saved = vec![0; length.min(memory_bytes as u64 + MAX_STATE_BYTES) as usize];
@@ -121,6 +122,7 @@ impl Firecracker {
             .map_err(failed)?;
         drop(saved);
         state.drive = disk.map(disk::Drive::attach);
+        state.memory_mib = memory_mib;
         let mut process = self
             .sandbox
             .confined(&state, &self.setup, Payload::Restore)

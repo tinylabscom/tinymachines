@@ -173,6 +173,7 @@ fn run(scenario: &str, stop: Stop) -> (Result<(), ProbeError>, Result<Stopped, P
             application: scenario.as_bytes(),
             application_digest: &DIGEST,
             software_disks: [None; 4],
+            memory_mib: 128,
         })
         .expect("accept stand-in inputs");
     root.assert_empty(); // Preflight must have no launch effects.
@@ -249,6 +250,7 @@ fn an_early_exit_reports_the_last_line_that_firecracker_wrote() {
                 application: b"app",
                 application_digest: &DIGEST,
                 software_disks: [None; 4],
+                memory_mib: 128,
             })
             .expect("accept stand-in inputs");
         let mut vm = backend.start(prepared).expect("start stand-in");
@@ -276,6 +278,7 @@ fn dropping_a_running_vm_kills_it_and_removes_its_files() {
                     application: b"hang",
                     application_digest: &DIGEST,
                     software_disks: [None; 4],
+                    memory_mib: 128,
                 })
                 .expect("preflight"),
         )
@@ -313,6 +316,7 @@ fn doomed_host() {
             application: b"hang",
             application_digest: &DIGEST,
             software_disks: [None; 4],
+            memory_mib: 128,
         })
         .expect("preflight");
     let mut vm = backend.start(prepared).expect("start");
@@ -420,6 +424,7 @@ fn the_backend_requires_its_selected_sandbox_and_a_real_executable() {
         application: b"app",
         application_digest: &DIGEST,
         software_disks: [None; 4],
+        memory_mib: 128,
     };
     let setup = super::confine::namespace_tests::setup_program();
     for sandbox in [FirecrackerSandbox::Namespaces, FirecrackerSandbox::Builtin] {
@@ -466,6 +471,7 @@ fn preflight_refuses_unsupported_inputs() {
         application: b"app",
         application_digest: &DIGEST,
         software_disks: [None; 4],
+        memory_mib: 128,
     };
     let disk = fs::File::open("/dev/null").expect("open an empty disk");
     let software = SoftwareDisk {
