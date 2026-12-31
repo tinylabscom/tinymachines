@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
 use tm_audit::{
-    Actor, AuditJournal, Backend, Error, Event, InvocationKind, MAX_RECEIPT_BYTES, Machine,
-    MailboxControlDecision, MailboxEvent, MailboxOutcome, MailboxOutput, MailboxPhase,
-    MailboxReason, MailboxRequest, Outcome, Reason, Recovery, Scope, Sender, SignedBy, Stage,
-    audit, inspect_journal, inspect_open_mailbox, verify_checkpoint, verify_receipt,
+    Actor, AuditJournal, Backend, Chunk, Direction, Error, Event, InvocationKind,
+    MAX_RECEIPT_BYTES, Machine, MailboxControlDecision, MailboxEvent, MailboxOutcome,
+    MailboxOutput, MailboxPhase, MailboxReason, MailboxRequest, Outcome, Reason, Recovery, Scope,
+    Sender, SignedBy, Stage, audit, inspect_journal, inspect_open_mailbox, verify_checkpoint,
+    verify_receipt,
 };
 use tm_contract::mailbox::{SignedHeader, SignedOperation};
 use tm_keys::SIGNATURE_LEN;
@@ -2191,9 +2192,6 @@ fn damage_that_an_interrupted_write_cannot_explain_is_refused() {
     // A commit whose contents are not a list of records.
     let malformed = [&logs[1][..], &commit(b"x")].concat();
     assert!(matches!(inspect(&malformed), Err(Error::Format)));
-    // More than an attempt can hold.
-    let many = [&logs[1][..], &commit(&framed(b"x").repeat(31))].concat();
-    assert!(matches!(inspect(&many), Err(Error::Format)));
 
     // Beside a receipt, which is written last, a short log is not an interruption.
     inspect(whole).unwrap();
@@ -2585,4 +2583,341 @@ fn failed_decision_write_poisons_writer_and_cannot_seal_a_receipt() {
     assert!(matches!(writer.finish(), Err(Error::Incomplete)));
     assert!(!fixture.audit("execution.receipt").exists());
     assert!(written(&log).is_empty());
+}
+
+/// A chunk entry's tag, direction, sender, number, length, digest and predecessor.
+const CHUNK_LEN: usize = 1 + 1 + 4 + 8 + 4 + 48 + 48;
+
+/// An open plain run whose dispatch fence is durable, and its folder.
+fn fenced(fixture: &Fixture) -> (PathBuf, AuditJournal) {
+    let dir = fixture.directory.join(ID);
+    fs::create_dir(&dir).unwrap();
+    let mut writer = AuditJournal::create(&dir, ID, &fixture.key).unwrap();
+    writer
+        .commit_mailbox(mailbox_request(InvocationKind::Run), None, MAILBOX_SCOPE)
+        .unwrap();
+    append_mailbox(&mut writer, &[MailboxEvent::DispatchFenced]).unwrap();
+    (dir, writer)
+}
+
+fn chunk(number: u64) -> Chunk {
+    Chunk {
+        direction: Direction::Input,
+        sender: 1,
+        number,
+        length: 5,
+        digest: PackageDigest::of(&number.to_be_bytes()),
+    }
+}
+
+fn phase(dir: &Path, fixture: &Fixture) -> Result<Option<MailboxPhase>, Error> {
+    Ok(inspect_open_mailbox(dir, &fixture.public)?.map(|open| open.phase))
+}
+
+#[test]
+fn chunks_far_past_thirty_two_records_recover() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    for number in 0..10_000 {
+        writer.chunk(chunk(number)).unwrap();
+        if number % 100 == 99 {
+            writer.sync().unwrap();
+        }
+    }
+    writer.sign_chain().unwrap();
+    assert_eq!(
+        phase(&dir, &fixture).unwrap(),
+        Some(MailboxPhase::DispatchFenced)
+    );
+    // Positions count records and chunks together.
+    let root = fs::read(dir.join("audit/chain.root")).unwrap();
+    let root = verify_checkpoint(&root, &fixture.public).unwrap();
+    assert_eq!(root.record_count(), 3 + 10_000);
+    append_mailbox(&mut writer, &[MailboxEvent::Delivered]).unwrap();
+    writer.chunk(chunk(10_000)).unwrap();
+    writer.sign_chain().unwrap();
+    assert_eq!(
+        phase(&dir, &fixture).unwrap(),
+        Some(MailboxPhase::DispatchFenced)
+    );
+}
+
+#[test]
+fn a_chunk_needs_a_fenced_open_message() {
+    let fixture = Fixture::new().unwrap();
+    let mut writer = fixture.journal().unwrap();
+    assert!(matches!(writer.chunk(chunk(0)), Err(Error::Integrity)));
+    writer
+        .commit_mailbox(mailbox_request(InvocationKind::Run), None, MAILBOX_SCOPE)
+        .unwrap();
+    assert!(matches!(writer.chunk(chunk(0)), Err(Error::Integrity)));
+    append_mailbox(&mut writer, &[MailboxEvent::DispatchFenced]).unwrap();
+    writer.chunk(chunk(0)).unwrap();
+    // Output has no sender.
+    for direction in [Direction::Stdout, Direction::Stderr] {
+        let output = Chunk {
+            direction,
+            ..chunk(1)
+        };
+        assert!(matches!(writer.chunk(output), Err(Error::Integrity)));
+        writer
+            .chunk(Chunk {
+                sender: 0,
+                ..output
+            })
+            .unwrap();
+    }
+    let failed = MailboxEvent::Terminal(MailboxOutcome::Failed(MailboxReason::GuestFailed));
+    append_mailbox(&mut writer, &[failed]).unwrap();
+    assert!(matches!(writer.chunk(chunk(2)), Err(Error::Integrity)));
+}
+
+#[test]
+fn a_misplaced_chunk_is_refused_when_read() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    writer.chunk(chunk(0)).unwrap();
+    writer.sync().unwrap();
+    drop(writer);
+    let log = dir.join("audit/journal.audit");
+    let payloads = commits(&dir);
+    let read = |payloads: &[&[u8]]| {
+        let frames: Vec<u8> = payloads
+            .iter()
+            .flat_map(|payload| commit(payload))
+            .collect();
+        fs::write(&log, frames).unwrap();
+        phase(&dir, &fixture)
+    };
+    let [accepted, fence, chunks] = &payloads[..] else {
+        panic!("three commits");
+    };
+    assert!(read(&[accepted, fence, chunks]).unwrap().is_some());
+    // The fence's digest is what the chunk names, so relink it to the acceptance.
+    let mut accepted_records = accepted.as_slice();
+    take(&mut accepted_records);
+    take(&mut accepted_records);
+    let last = take(&mut accepted_records);
+    let mut unfenced = chunks.clone();
+    let predecessor = unfenced.len() - 48;
+    unfenced[predecessor..].copy_from_slice(PackageDigest::of(&last).as_bytes());
+    assert!(matches!(
+        read(&[accepted, &unfenced]),
+        Err(Error::Integrity)
+    ));
+    // Neither a cut entry nor one of another shape is a chunk.
+    for bad in [&chunks[4..chunks.len() - 1], &[2, 3]] {
+        assert!(matches!(
+            read(&[accepted, fence, &framed(bad)]),
+            Err(Error::Format)
+        ));
+    }
+}
+
+#[test]
+fn a_cut_frame_of_chunks_reads_as_unfinished() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    let log = dir.join("audit/journal.audit");
+    writer.chunk(chunk(0)).unwrap();
+    // A signature over what came before the cut does not make it damage.
+    writer.sign_chain().unwrap();
+    let before = written(&log).len();
+    for number in 1..100 {
+        writer.chunk(chunk(number)).unwrap();
+    }
+    writer.sync().unwrap();
+    let whole = written(&log);
+    for end in [before + 1, (before + whole.len()) / 2, whole.len() - 1] {
+        fs::write(&log, &whole[..end]).unwrap();
+        assert!(matches!(
+            inspect_journal(&dir, &fixture.public).unwrap(),
+            Recovery::Incomplete
+        ));
+        // One zero byte is no mark of a commit that never finished.
+        let expected = (end == before + 1).then_some(MailboxPhase::DispatchFenced);
+        assert_eq!(phase(&dir, &fixture).unwrap(), expected);
+    }
+}
+
+#[test]
+fn a_changed_dropped_or_swapped_chunk_is_refused() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    for number in 0..4 {
+        writer.chunk(chunk(number)).unwrap();
+    }
+    writer.sign_chain().unwrap();
+    drop(writer);
+    let log = dir.join("audit/journal.audit");
+    let whole = written(&log);
+    let mut payloads = commits(&dir);
+    let entries: Vec<Vec<u8>> = {
+        let last = payloads.pop().unwrap();
+        last.chunks(4 + CHUNK_LEN).map(<[u8]>::to_vec).collect()
+    };
+    let kept: Vec<u8> = payloads
+        .iter()
+        .flat_map(|payload| commit(payload))
+        .collect();
+    assert_eq!([&kept[..], &commit(&entries.concat())].concat(), whole);
+    let refused = |log_bytes: &[u8]| {
+        fs::write(&log, log_bytes).unwrap();
+        assert!(matches!(phase(&dir, &fixture), Err(Error::Integrity)));
+        assert!(matches!(
+            inspect_journal(&dir, &fixture.public),
+            Err(Error::Integrity)
+        ));
+        assert!(matches!(
+            AuditJournal::close_interrupted_mailbox(&dir, ID, &fixture.key, MAILBOX_SCOPE),
+            Err(Error::Integrity)
+        ));
+    };
+    for at in 0..entries.len() {
+        // After the length, tag, direction, sender, number and length.
+        let mut changed = entries.clone();
+        changed[at][4 + 18] ^= 1;
+        refused(&[&kept[..], &commit(&changed.concat())].concat());
+        let mut dropped = entries.clone();
+        dropped.remove(at);
+        refused(&[&kept[..], &commit(&dropped.concat())].concat());
+        for other in 0..at {
+            let mut swapped = entries.clone();
+            swapped.swap(at, other);
+            refused(&[&kept[..], &commit(&swapped.concat())].concat());
+        }
+    }
+    // What the signature counts was durable, so its loss is no interrupted write.
+    refused(&kept);
+    refused(&whole[..whole.len() - 1]);
+    refused(&[]);
+    fs::write(&log, whole).unwrap();
+    assert!(phase(&dir, &fixture).unwrap().is_some());
+}
+
+#[test]
+fn a_chain_signature_must_be_this_attempts_own() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    writer.sign_chain().unwrap();
+    drop(writer);
+    let root = dir.join("audit/chain.root");
+    let ours = fs::read(&root).unwrap();
+    let foreign = fixture.resign(ROOT_DOMAIN, &ours, ID, &"0".repeat(32));
+    fs::write(&root, foreign).unwrap();
+    assert!(matches!(phase(&dir, &fixture), Err(Error::Integrity)));
+    fs::write(&root, &ours[1..]).unwrap();
+    assert!(phase(&dir, &fixture).is_err());
+    fs::remove_file(&root).unwrap();
+    fs::create_dir(&root).unwrap();
+    assert!(matches!(phase(&dir, &fixture), Err(Error::Format)));
+    fs::remove_dir(&root).unwrap();
+    // One that was never put in place is not read.
+    fs::write(&root, ours).unwrap();
+    fs::write(dir.join("audit/.pending-root"), b"torn").unwrap();
+    assert!(phase(&dir, &fixture).unwrap().is_some());
+}
+
+#[test]
+fn only_the_newest_chain_signature_is_kept() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    let log = dir.join("audit/journal.audit");
+    // A signature that a crash left unfinished does not stop the next.
+    fs::write(dir.join("audit/.pending-root"), b"torn").unwrap();
+    let before = written(&log).len();
+    for round in 0..3 {
+        for number in 0..10 {
+            writer.chunk(chunk(round * 10 + number)).unwrap();
+        }
+        writer.sign_chain().unwrap();
+    }
+    let mut names: Vec<_> = fs::read_dir(dir.join("audit"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["chain.root", "initial.root", "journal.audit"]);
+    let frames = 3 * (4 + 48);
+    assert_eq!(written(&log).len() - before, 30 * (CHUNK_LEN + 4) + frames);
+}
+
+#[test]
+fn a_failed_append_publishes_nothing() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    let log = dir.join("audit/journal.audit");
+    fs::rename(&log, dir.join("kept")).unwrap();
+    writer.chunk(chunk(0)).unwrap();
+    assert!(matches!(writer.sync(), Err(Error::Io(_))));
+    fs::rename(dir.join("kept"), &log).unwrap();
+    assert!(matches!(writer.chunk(chunk(1)), Err(Error::Incomplete)));
+    assert!(matches!(writer.sync(), Err(Error::Incomplete)));
+    assert!(matches!(writer.sign_chain(), Err(Error::Incomplete)));
+    assert!(
+        writer
+            .finish_mailbox(
+                MAILBOX_SCOPE,
+                &[],
+                MailboxOutcome::Unknown(MailboxReason::Interrupted)
+            )
+            .is_err()
+    );
+    assert!(!dir.join("audit/chain.root").exists());
+    assert!(!dir.join("audit/execution.receipt").exists());
+}
+
+#[test]
+fn a_chain_signature_that_cannot_be_kept_ends_the_writer() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    fs::create_dir(dir.join("audit/chain.root")).unwrap();
+    writer.chunk(chunk(0)).unwrap();
+    assert!(matches!(writer.sign_chain(), Err(Error::Io(_))));
+    assert!(matches!(writer.chunk(chunk(1)), Err(Error::Incomplete)));
+}
+
+/// Until receipts can hold them, neither chunks nor a longer log can be sealed.
+#[test]
+fn a_log_that_no_receipt_can_hold_is_never_sealed() {
+    let unknown = MailboxOutcome::Unknown(MailboxReason::Interrupted);
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    writer.chunk(chunk(0)).unwrap();
+    writer.sync().unwrap();
+    assert!(matches!(
+        writer.finish_mailbox(MAILBOX_SCOPE, &[], unknown),
+        Err(Error::Incomplete)
+    ));
+    assert!(matches!(
+        AuditJournal::close_interrupted_mailbox(&dir, ID, &fixture.key, MAILBOX_SCOPE),
+        Err(Error::Incomplete)
+    ));
+    assert!(!dir.join("audit/execution.receipt").exists());
+    assert_eq!(
+        phase(&dir, &fixture).unwrap(),
+        Some(MailboxPhase::DispatchFenced)
+    );
+
+    let fixture = Fixture::new().unwrap();
+    let dir = fixture.directory.join(ID);
+    fs::create_dir(&dir).unwrap();
+    let mut writer = AuditJournal::create(&dir, ID, &fixture.key).unwrap();
+    let request = mailbox_request(InvocationKind::Run);
+    writer.commit_mailbox(request, None, MAILBOX_SCOPE).unwrap();
+    for epoch in 1..=32 {
+        (writer, _) =
+            AuditJournal::reauthorize_mailbox(&dir, ID, &fixture.key, MAILBOX_SCOPE, epoch)
+                .unwrap();
+    }
+    append_mailbox(&mut writer, &[MailboxEvent::DispatchFenced]).unwrap();
+    assert_eq!(
+        phase(&dir, &fixture).unwrap(),
+        Some(MailboxPhase::DispatchFenced)
+    );
+    assert!(matches!(
+        writer.finish_mailbox(MAILBOX_SCOPE, &[], unknown),
+        Err(Error::Incomplete)
+    ));
+    assert!(!dir.join("audit/execution.receipt").exists());
 }

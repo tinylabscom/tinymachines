@@ -46,14 +46,12 @@ pub(crate) fn root(leaves: &[Hash]) -> Hash {
 
 /// The tree [`root`] computes, grown one leaf at a time in logarithmic memory.
 #[derive(Default)]
-#[allow(dead_code)] // Task 3 appends stream chunks to it.
 pub(crate) struct Tree {
     // Roots of the complete subtrees, largest first: one per set bit of `count`.
     peaks: Vec<Hash>,
     count: usize,
 }
 
-#[allow(dead_code)] // Task 3 appends stream chunks to it.
 impl Tree {
     pub(crate) fn push(&mut self, mut leaf: Hash) {
         for _ in 0..self.count.trailing_ones() {

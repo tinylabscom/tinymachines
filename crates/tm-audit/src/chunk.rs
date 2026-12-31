@@ -6,10 +6,8 @@ use crate::merkle::Hash;
 
 /// First byte of a chunk entry. `tm_keys::split_evidence` refuses it, so a
 /// verifier that predates chunks refuses the whole log.
-#[allow(dead_code)] // Task 3 writes and reads chunk entries.
 pub(crate) const CHUNK_TAG: u8 = 2;
 /// Tag, direction, sender, number, length, digest and predecessor.
-#[allow(dead_code)] // Task 3 writes and reads chunk entries.
 pub(crate) const CHUNK_LEN: usize = 1 + 1 + 4 + 8 + 4 + 48 + 48;
 
 /// Which of a program's streams a chunk belongs to.
@@ -38,8 +36,14 @@ pub struct Chunk {
     pub digest: PackageDigest,
 }
 
+impl Chunk {
+    /// Output comes from the program, so it names no sender.
+    pub(crate) fn sound(&self) -> bool {
+        self.direction == Direction::Input || self.sender == 0
+    }
+}
+
 /// The entry for `chunk`, chained to `predecessor`; integers are big endian.
-#[allow(dead_code)] // Task 3 writes chunk entries.
 pub(crate) fn encode(chunk: &Chunk, predecessor: Hash) -> [u8; CHUNK_LEN] {
     let direction = match chunk.direction {
         Direction::Input => 0,
@@ -64,7 +68,6 @@ pub(crate) fn encode(chunk: &Chunk, predecessor: Hash) -> [u8; CHUNK_LEN] {
 }
 
 /// The chunk and predecessor of an entry [`encode`] made, or `None`.
-#[allow(dead_code)] // Task 3 reads chunk entries.
 pub(crate) fn decode(bytes: &[u8]) -> Option<(Chunk, Hash)> {
     let (&[tag, direction], rest) = bytes.split_first_chunk()?;
     let (sender, rest) = rest.split_first_chunk()?;
@@ -85,7 +88,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Chunk, Hash)> {
         length: u32::from_be_bytes(*length),
         digest: PackageDigest::from_bytes(*digest),
     };
-    (tag == CHUNK_TAG).then_some((chunk, Hash::from_bytes(predecessor)))
+    (tag == CHUNK_TAG && chunk.sound()).then_some((chunk, Hash::from_bytes(predecessor)))
 }
 
 #[cfg(test)]
@@ -95,7 +98,7 @@ mod tests {
     fn chunk(direction: Direction) -> Chunk {
         Chunk {
             direction,
-            sender: 7,
+            sender: if direction == Direction::Input { 7 } else { 0 },
             number: u64::MAX,
             length: u32::MAX,
             digest: PackageDigest::of(b"chunk"),
@@ -108,6 +111,8 @@ mod tests {
         for direction in [Direction::Input, Direction::Stdout, Direction::Stderr] {
             let bytes = encode(&chunk(direction), predecessor);
             assert_eq!(bytes[0], CHUNK_TAG);
+            // Nothing that expects a signed record takes one.
+            assert_eq!(tm_keys::split_evidence(&bytes), None);
             assert_eq!(decode(&bytes), Some((chunk(direction), predecessor)));
         }
     }
@@ -117,10 +122,35 @@ mod tests {
         let bytes = encode(&chunk(Direction::Input), Hash::default());
         assert_eq!(decode(&bytes[..CHUNK_LEN - 1]), None);
         assert_eq!(decode(&[&bytes[..], &[0]].concat()), None);
-        for (at, value) in [(0, 1), (1, 3)] {
+        // Another tag, an unknown direction, and output that names a sender.
+        for (at, value) in [(0, 1), (1, 3), (1, 1), (1, 2)] {
             let mut other = bytes;
             other[at] = value;
             assert_eq!(decode(&other), None);
+        }
+    }
+
+    #[test]
+    fn the_layout_is_fixed_and_big_endian() {
+        let chunk = Chunk {
+            direction: Direction::Input,
+            sender: 0x0102_0304,
+            number: 0x0506_0708_090a_0b0c,
+            length: 0x0d0e_0f10,
+            digest: PackageDigest::from_bytes([0xaa; 48]),
+        };
+        let mut expected = vec![2, 0];
+        expected.extend(1..=16);
+        expected.extend([0xaa; 48]);
+        expected.extend([0xbb; 48]);
+        assert_eq!(encode(&chunk, Hash::from_bytes([0xbb; 48]))[..], expected);
+        let output = |direction| Chunk {
+            direction,
+            sender: 0,
+            ..chunk
+        };
+        for (direction, byte) in [(Direction::Stdout, 1), (Direction::Stderr, 2)] {
+            assert_eq!(encode(&output(direction), Hash::default())[1], byte);
         }
     }
 }

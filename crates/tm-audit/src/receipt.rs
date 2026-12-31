@@ -32,7 +32,7 @@ impl ExecutionReceipt {
 /// Signed root verified using an independently supplied public key.
 #[derive(Debug)]
 pub struct VerifiedCheckpoint {
-    root: Root,
+    pub(crate) root: Root,
     signer: Hash,
 }
 
@@ -42,12 +42,12 @@ impl VerifiedCheckpoint {
         &self.root.attempt
     }
 
-    /// Number of committed records at this checkpoint.
+    /// Number of committed records and stream chunks at this checkpoint.
     pub fn record_count(&self) -> usize {
         self.root.count
     }
 
-    /// RFC 6962 Merkle root over the exact signed records.
+    /// RFC 6962 Merkle root over the exact signed records and chunk entries.
     pub fn commitment(&self) -> PackageDigest {
         self.root.commitment
     }
@@ -275,10 +275,7 @@ pub(crate) fn issue(
 /// Refuses invalid signatures, unsupported encoding, and empty commitments.
 pub fn verify_checkpoint(bytes: &[u8], trust: &[u8]) -> Result<VerifiedCheckpoint, Error> {
     let root: Root = wire::authenticate(ROOT_DOMAIN, bytes, trust)?;
-    if root.version != VERSION
-        || !crate::valid_attempt_id(&root.attempt)
-        || !(1..=MAX_RECORDS).contains(&root.count)
-    {
+    if root.version != VERSION || !crate::valid_attempt_id(&root.attempt) || root.count == 0 {
         return Err(Error::Format);
     }
     Ok(VerifiedCheckpoint {
@@ -333,15 +330,18 @@ pub fn verify_receipt(
     }
     let unpacked = frame::decode_within(rem, MAX_JOURNAL_BYTES).map_err(|_| Error::Format)?;
     let mut rem = unpacked.as_slice();
-    let mut signed = Vec::with_capacity(summary.count);
+    // This receipt holds signed records only.
+    let mut history = wire::History::default();
     for _ in 0..summary.count {
-        signed.push(wire::take_field(&mut rem)?.to_vec());
+        history.record(wire::take_field(&mut rem)?, trust)?;
     }
     if !rem.is_empty() {
         return Err(Error::Format);
     }
-    let records = wire::verify_records(&signed, trust)?;
-    let tail = &records[records.len() - 1]; // `verify_records` refuses empty logs
+    let wire::History {
+        records, signed, ..
+    } = history;
+    let tail = &records[records.len() - 1]; // `summary.count` is at least one
     let leaves: Vec<_> = signed.iter().map(|bytes| merkle::leaf(bytes)).collect();
     let valid = summary.position == records.len() - 1
         && tail.attempt == summary.attempt
