@@ -70,6 +70,21 @@ jobs:
           for kernel in "$work"/image-kernel-*; do
             cp "$kernel/kernel.config" "source/image-kernel.config-$ARCH"
           done
+          # The licences of everything else, and the source LGPL asks for.
+          cp tools/boot-bundle/GUEST-NOTICE.md source/NOTICE.md
+          cp tools/boot-bundle/{guest-init.c,mailbox-app.h,build-initramfs.sh} source/
+          cp /usr/share/common-licenses/{Apache-2.0,GPL-2,LGPL-2.1} source/
+          cp -L /usr/share/doc/libc6/copyright source/glibc-copyright
+          cp -L /usr/share/doc/zlib1g/copyright source/zlib-copyright
+          for file in LICENSE NOTICE THIRD-PARTY; do
+            tar -xzOf "$work"/downloads/firecracker-*.tgz --wildcards "*/$file" \
+              > "source/firecracker-$file-$ARCH"
+            test -s "source/firecracker-$file-$ARCH"
+          done
+          glibc=$(dpkg-query -W -f='${source:Version}' libc6-dev)
+          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get update
+          (cd source && apt-get source --download-only "glibc=$glibc")
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: out/*
@@ -100,7 +115,7 @@ jobs:
           tag=guest-$(cd out && sha256sum -- * | sha256sum | cut -c1-12)
           gh release create "$tag" --draft --latest=false --target "$GITHUB_SHA" \
             --title "Guest files ($tag)" \
-            --notes "What tinymachine downloads to set a machine up. The kernels are GPL-2.0 with the Linux syscall note, not Apache 2.0; their source, configuration and build script are attached. Publish with immutable releases on, and never delete it." \
+            --notes "What tinymachine downloads to set a machine up. The kernels are GPL-2.0 with the Linux syscall note, not Apache 2.0; their source, configuration and build script are attached. NOTICE.md covers the rest. Publish with immutable releases on, and never delete it." \
             out/* source/*
           {
             echo 'Add to tools/pins.txt:'
