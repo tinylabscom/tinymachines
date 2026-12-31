@@ -115,6 +115,17 @@ pub enum Operation {
         /// The host clock it was set to.
         to: u64,
     },
+    /// This host was set up from the pinned guest files, or the setup failed.
+    HostSetUp {
+        /// Digest of the pin lines naming the files used.
+        pins: String,
+        /// Digest of the build configuration written.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<String>,
+        /// Why it failed, when it did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+    },
     /// This machine's own application signer was trusted for development.
     DeveloperEnrolled {
         /// Digest of the enrolled public key.

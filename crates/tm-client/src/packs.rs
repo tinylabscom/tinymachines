@@ -2,6 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf, absolute};
 
 use tm_package::TrustEvidence;
@@ -337,6 +338,20 @@ fn other_key(snapshot: &Path, publisher: &str) -> io::Error {
     ))
 }
 
+/// Open the build configuration and lock it, so writers take turns. Setup
+/// replaces the file whole, so one locked after a wait may no longer be the one
+/// at `path`.
+pub(crate) fn locked_config(path: &Path) -> io::Result<File> {
+    loop {
+        let file = File::options().read(true).append(true).open(path)?;
+        file.lock()?;
+        let (held, named) = (file.metadata()?, fs::metadata(path)?);
+        if (held.dev(), held.ino()) == (named.dev(), named.ino()) {
+            return Ok(file);
+        }
+    }
+}
+
 /// Verify `pack` under `public_key`, then copy it beside `owner_config`, trust
 /// its publisher for packs, and name it there.
 ///
@@ -388,12 +403,8 @@ fn install(
         return Err(invalid(format!("pack {name} was signed with another key")));
     }
     let owner_config = absolute(owner_config)?;
-    let mut config = File::options()
-        .read(true)
-        .append(true)
-        .open(&owner_config)?;
     // Another install waits here, then reads what this one added.
-    config.lock()?;
+    let mut config = locked_config(&owner_config)?;
     let mut text = String::new();
     config.read_to_string(&mut text)?;
     if let Some(installed) = tm_build::pack_pin(&text, &name).map_err(io::Error::other)? {
@@ -481,6 +492,34 @@ fn install(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn an_install_that_waited_reads_the_config_that_replaced_it() {
+        let temp = Scratch::new("replaced");
+        let path = temp.0.join("owner-build.toml");
+        fs::write(&path, "old\n").unwrap();
+        let held = File::open(&path).unwrap();
+        held.lock().unwrap();
+        let waiting = std::thread::spawn({
+            let path = path.clone();
+            move || {
+                let mut text = String::new();
+                locked_config(&path)
+                    .unwrap()
+                    .read_to_string(&mut text)
+                    .unwrap();
+                text
+            }
+        });
+        // Long enough for the thread to open the old file and wait on it.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let new = temp.0.join("new");
+        fs::write(&new, "new\n").unwrap();
+        fs::rename(&new, &path).unwrap();
+        drop(held);
+        assert_eq!(waiting.join().unwrap(), "new\n");
+    }
+
     use std::os::unix::fs::PermissionsExt;
     use tm_build::{PackContents, PackSeal};
     use tm_package::GuestArch;

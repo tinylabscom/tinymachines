@@ -1084,7 +1084,7 @@ fn provision(
 ) -> Result<(Builder, Provisioned), BuildEvidenceError> {
     let root = owner_config.parent().ok_or(BuildEvidenceError::Manifest)?;
     let mut owner: OwnerConfig = read_toml(owner_config)?;
-    let config = owner.builder.take().ok_or(BuildEvidenceError::Manifest)?;
+    let config = owner.builder.take().ok_or(BuildEvidenceError::NoBuilder)?;
     let (manifest, now) = verified_manifest(root, &config, lane)?;
     let provisioned = select(
         root,
@@ -1521,6 +1521,24 @@ fn verify_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_configuration_without_a_builder_names_the_command_that_adds_one() {
+        let dir = std::env::temp_dir().join(format!("tm-no-builder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("owner-build.toml");
+        let text = format!(
+            "workload_base = 'b'\nworkload_base_pin = '{}'\n[workload_base_trust]\n\
+             snapshot = 't'\npublisher = 'p'\nminimum_generation = 1\n",
+            "0".repeat(96)
+        );
+        std::fs::write(&config, text).unwrap();
+        let Err(error) = provision(&config, &LANES[0], SignerRole::App, None, &[], None) else {
+            panic!("built without a builder");
+        };
+        assert!(error.to_string().contains("just builder"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
 
     fn verify_nix_manifest(
