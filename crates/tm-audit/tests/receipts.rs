@@ -3256,10 +3256,13 @@ fn a_reader_of_a_live_log_never_sees_damage() {
             }
         });
         while !writing.is_finished() {
-            assert_eq!(
-                phase(&dir, &fixture).unwrap(),
-                Some(MailboxPhase::DispatchFenced)
-            );
+            // `None` when it reads in the middle of an append: a commit not finished yet.
+            let seen = phase(&dir, &fixture).unwrap();
+            assert!(matches!(seen, None | Some(MailboxPhase::DispatchFenced)));
         }
     });
+    assert_eq!(
+        phase(&dir, &fixture).unwrap(),
+        Some(MailboxPhase::DispatchFenced)
+    );
 }
