@@ -1,0 +1,11 @@
+# Only changes no test could notice. Say why for each.
+exclude_re = [
+    # These sums only size a buffer before it is written.
+    "DomainEvent::data_len",
+    "replace \\+ with \\* in Envelope::encode",
+    # The two bits are disjoint, and `d` is below 24, so `^` gives the same byte.
+    "replace \\| with \\^ in content_address",
+    "builder_job\\.rs:.*replace \\| with \\^",
+    # Only a message whose compressed frame is exactly at the limit would tell.
+    "replace > with >= in encode_within",
+]

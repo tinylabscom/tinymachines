@@ -88,3 +88,12 @@ fn only_imported_roots_select_no_managed_builder() {
     );
     assert_eq!(BuilderKind::default(), BuilderKind::Nix);
 }
+
+#[test]
+fn endpoints_admit_the_longest_label_and_name() {
+    let label = format!("{}.com:1", "a".repeat(63));
+    assert!(label.parse::<Endpoint>().is_ok());
+    let name = format!("{}{}:1", "a.".repeat(125), "com");
+    assert_eq!(name.len(), 253 + ":1".len());
+    assert!(name.parse::<Endpoint>().is_ok());
+}
