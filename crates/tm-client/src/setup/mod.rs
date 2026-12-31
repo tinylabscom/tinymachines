@@ -912,4 +912,27 @@ mod tests {
             assert!(!shell("needs_builder", &home.config()));
         }
     }
+
+    #[test]
+    fn the_builder_script_does_not_enroll_withdrawn_trust_again() {
+        for gone in ["boot-trust.toml", "boot.der"] {
+            let home = Home::new(&format!("script-{gone}"));
+            home.run(&release("1"), &serve).unwrap();
+            fs::remove_file(home.0.join("builder").join(gone)).unwrap();
+            assert!(!shell("needs_builder", &home.config()), "no long build");
+            let script = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tools/seed/builder-install.sh"
+            );
+            let run = std::process::Command::new("bash")
+                .arg(script)
+                .args([&home.0, &home.0])
+                .arg("/usr/bin/true")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stderr);
+            assert!(!run.status.success() && said.contains("withdraw"), "{said}");
+            assert!(!home.0.join("builder").join(gone).exists());
+        }
+    }
 }

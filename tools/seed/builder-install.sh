@@ -18,6 +18,12 @@ mkdir -p "$2"
 home=$(cd "$2" && pwd -P)
 config=$home/owner-build.toml
 marker='# Written by `just builder`. It is replaced on the next run.'
+# A withdrawn trust is not enrolled again behind a configuration that relies on it.
+[[ ! -e $config ]] || ! unedited_setup_config "$config" || setup_trust_kept "$config" || {
+    echo "$home/builder/boot.der or boot-trust.toml is gone, which withdraws that trust;" \
+        "move $config away to set up anew" >&2
+    exit 1
+}
 # `tinymachine` sets a machine up on its first image run; this may replace that.
 [[ ! -e $config ]] || [[ $(head -1 "$config") == "$marker" ]] ||
     unedited_setup_config "$config" || {

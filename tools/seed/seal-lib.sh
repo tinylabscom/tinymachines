@@ -13,8 +13,16 @@ unedited_setup_config() {
     [[ $first == *", contents sha384:$(printf %s "$body" | openssl dgst -sha384 -r | cut -d' ' -f1)." ]]
 }
 
+# setup_trust_kept CONFIG: whether the boot key and trust `tinymachine` made
+# beside it are still there. Deleting either withdraws that trust.
+setup_trust_kept() {
+    local dir
+    dir=$(dirname "$1")/builder
+    [[ -e $dir/boot.der && -e $dir/boot-trust.toml ]]
+}
+
 # needs_builder CONFIG: whether building the builder may make or replace it.
-needs_builder() { [[ ! -e $1 ]] || unedited_setup_config "$1"; }
+needs_builder() { [[ ! -e $1 ]] || { unedited_setup_config "$1" && setup_trust_kept "$1"; }; }
 
 # trust NAME PUBLISHER KEY VALID_FROM VALID_UNTIL: the raw public key is the tail
 # of the DER encoding.
