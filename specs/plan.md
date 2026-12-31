@@ -1692,6 +1692,8 @@ the host lifecycle and do not reopen the signed-off Slice 5 mailbox scope.
   Define supported rootfs and boot-base formats with real fixtures rather than
   promising arbitrary filesystem images. A compatible, independently signed
   external base uses the same verifier without rebuild or re-signing.
+  Published bases are signed with a release key, which is not made yet
+  ([release keys](plans/release-keys.md)).
 - [ ] Treat user-built rootfs bytes as inputs, not boot authority. Bind exact
   source bytes and target, validate the entrypoint and required runtime and
   boot capabilities, and prepare verified boot through the same package path.
@@ -2352,15 +2354,18 @@ included, is never a required step.
 
 The guest startup change comes first, because the rest depends on it.
 
-- [ ] Let the guest start a declared application from a pack disk, with its
+- [x] Let the guest start a declared application from a pack disk, with its
   arguments and environment. Today it runs one program sent from the
   application package, with no arguments and an empty environment. This needs
-  new signed bases and a new builder image, which holds the recipe for
+  new bases and a new builder image, which holds the recipe for
   `tools/boot-bundle/guest-init.c`. Same-named packs from two publishers refuse
   until disk names and mount paths carry the publisher. Pull request #222 changes the same file and
   the kernel build, so land it first.
   Done in the guest, manifest and command line (design:
-  `specs/plans/pack-applications.md`); open until the bases are signed. The
+  `specs/plans/pack-applications.md`). Each owner builds and signs their own
+  bases; publishing bases signed with a release key belongs to the curated
+  bases item in slice 6 (owner, 2026-12-31). The published `python` 3.14.11-r3
+  ran `python -c` on HVF. The owner reviewed the guest init change. The
   `@linux` application scenario passed on Firecracker x86_64 and arm64. Launch
   timing on a Raspberry Pi 5, `main` against the change, two alternating rounds
   of 100: median ready 122/124 ms against 126/125 ms cold fresh, 66/63 against
@@ -2372,7 +2377,7 @@ The guest startup change comes first, because the rest depends on it.
   its named applications. No component and license list (owner, 2026-12-29):
   nothing would read or check it, and a pack's disk carries its license texts.
   Done with format, command and scenario tests on macOS. The Python pack is
-  sealed with a version once `tinymachines-packs` passes it.
+  sealed with a version as published (`python` 3.14.11-r3).
 - [ ] Add what a pack needs, each field together with the code that enforces it,
   as optional manifest fields: what it needs from the base, with the base
   contract; and at run time, with forwarding: other packs, each by publisher,
