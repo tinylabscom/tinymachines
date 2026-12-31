@@ -91,6 +91,7 @@ fn a_separate_crate_can_supply_a_backend_without_platform_types() -> Result<(), 
         application: b"fixture",
         application_digest: &[0; 48],
         software_disks: [None; 4],
+        memory_mib: 128,
     };
     assert_eq!(exercise(&TestBackend, inputs)?, Stopped::HostDestroyed);
     // A backend offers no software-disk profile unless it says so.

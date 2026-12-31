@@ -2423,7 +2423,10 @@ The guest startup change comes first, because the rest depends on it.
 - [ ] Let a machine with a pack disk set its memory with an option on the run
   command; 512 MiB, fixed today, becomes the default. Both backends, warm
   snapshots and the Firecracker sandbox rules expect exact sizes, so change and
-  witness each.
+  witness each. Done on Apple Silicon (2026-12-30): `--memory-mib` when
+  building, the size signed into the machine, and a warm run at 768 MiB. Open
+  until Firecracker passes and the warm cost of a larger machine is measured
+  there.
 - [ ] Add a pack in the same command that runs it: `--pack` takes a file or a
   name. It applies when building; a sealed `.tinymachine` refuses it. The
   official publisher name is reserved, and the prompt shows publisher, pack and

@@ -60,10 +60,6 @@ Scenario: a program reads the software disk its signed pack brought
   And the output contains "hello"
   When I run "machine stop ${id}"
   Then it succeeds
-  And a file "script" containing "#!/bin/sh"
-  When I run "package seal --program script --config owner/owner-build.toml --pack typed --memory-mib 128 small.tinymachine"
-  Then it is refused
-  And the output contains "runs with 512 MiB"
   When I run "package seal --program hello/app.c --config owner/owner-build.toml bare.tinymachine"
   Then it is refused
   And the output contains "selected workload base is unavailable"
@@ -87,3 +83,52 @@ Scenario: a pack's application runs with its arguments, without a script
   When I run "machine run shown.tinymachine"
   Then it succeeds
   And the output contains "sealed-word"
+
+Scenario: a machine with a software disk runs at the size it was sealed with
+  Given a built machine with a software disk from the "memory" project with "768" MiB
+  And a file "input" containing "hi"
+  When I run "machine run owner/app.tinymachine --input input"
+  Then it succeeds
+  And the output contains "more than 600 MiB"
+  When I run "machine run owner/app.tinymachine --memory-mib 768"
+  Then it is refused
+  And the output contains "already holds its memory size"
+
+@macos
+Scenario: run takes the memory size when it builds with a software disk
+  Given a built machine with a software disk from the "memory" project with "768" MiB
+  And a file "input" containing "hi"
+  When I run "machine run --config owner/owner-build.toml --pack typed hello --input input"
+  Then it succeeds
+  And the output contains "at most 512 MiB"
+  When I run "machine run --config owner/owner-build.toml --pack typed --memory-mib 768 hello --input input"
+  Then it succeeds
+  And the output contains "more than 600 MiB"
+
+@macos
+Scenario: run refuses a memory size for a build without a software disk
+  Given a built machine
+  When I run "machine run --config owner/owner-build.toml --memory-mib 768 hello"
+  Then it is refused
+  And the output contains "only a machine with a software disk"
+
+@linux
+Scenario: a pack's application gets the memory the run asks for
+  Given a file "script" containing "#!/software/typed/show"
+  And a machine that runs the script "script"
+  When I run "machine run --config owner/owner-build.toml --pack typed -- show memory"
+  Then it succeeds
+  And the output contains "at most 512 MiB"
+  When I run "machine run --config owner/owner-build.toml --pack typed --memory-mib 768 -- show memory"
+  Then it succeeds
+  And the output contains "more than 600 MiB"
+
+Scenario: a larger machine with a software disk is kept warm at its size
+  Given a built machine with a software disk from the "memory" project with "768" MiB
+  And a file "input" containing "hi"
+  When I start "--json machine warm owner/app.tinymachine"
+  And it reports "warm" "1" times
+  And I run "--json machine run owner/app.tinymachine --require-warm --input input"
+  Then it succeeds
+  And the field "source" is "warm"
+  And the output contains "more than 600 MiB"

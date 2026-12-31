@@ -379,6 +379,7 @@ impl Firecracker {
         )
         .map_err(fail)?;
         state.drive = drive;
+        state.memory_mib = inputs.memory_mib;
         let process = launch(&state).map_err(fail)?;
         Ok(FirecrackerVm {
             process,
@@ -879,6 +880,7 @@ struct StateDir {
     path: PathBuf,
     staged: Vec<&'static str>,
     drive: Option<disk::Drive>,
+    memory_mib: u32,
 }
 
 impl StateDir {
@@ -895,6 +897,7 @@ impl StateDir {
             path,
             staged: Vec::new(),
             drive: None,
+            memory_mib: MEMORY_MIB,
         })
     }
 

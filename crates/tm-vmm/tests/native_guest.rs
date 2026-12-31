@@ -73,6 +73,7 @@ fn inputs<'a>(
         application: APP,
         application_digest: &DIGEST,
         software_disks: [None; 4],
+        memory_mib: 128,
     }
 }
 

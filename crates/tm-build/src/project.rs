@@ -462,6 +462,12 @@ impl SealedMachine {
         }
     }
 
+    /// Whether a pack's software disk is part of this machine.
+    #[must_use]
+    pub fn has_software_disk(&self) -> bool {
+        !self.boot.software_disks().is_empty()
+    }
+
     /// Stream the exact sealed machine and return the digest of the written bytes.
     ///
     /// # Errors
@@ -556,7 +562,6 @@ pub fn build_project(
         overrides.app_signing_key,
     )?;
     let memory_mib = resolve_memory(&definition, provisioned.resources())?;
-    provisioned.check_disk_memory(memory_mib)?;
     let candidate = builder.build(lane, worker, &source, OutputKind::Entrypoint)?;
     let entrypoint = candidate
         .entrypoint()
@@ -726,7 +731,6 @@ pub fn seal_program(
         // Else the least they run with: a script has nowhere else to ask.
         .or_else(|| resources.iter().filter_map(|r| r.minimum_memory_mib).max());
     check_memory(provisioned.resources(), memory_mib)?;
-    provisioned.check_disk_memory(memory_mib)?;
     let digest = PackageDigest::of(&program);
     provisioned.seal(&program, digest, memory_mib)
 }
@@ -983,17 +987,6 @@ impl Provisioned {
         self.pack
             .as_ref()
             .is_some_and(|pack| pack.base.software_disks().iter().any(|d| d.name == name))
-    }
-
-    /// A launch refuses any other request, so say so before anything is built.
-    fn check_disk_memory(&self, memory: Option<NonZeroU32>) -> Result<(), BuildEvidenceError> {
-        let base = self.pack.as_ref().map_or(&self.workload_base, |p| &p.base);
-        if !base.software_disks().is_empty()
-            && memory.is_some_and(|memory| memory.get() != tm_runtime::launch::SOFTWARE_MEMORY_MIB)
-        {
-            return Err(BuildEvidenceError::DiskMemory);
-        }
-        Ok(())
     }
 
     /// Sign `program` against the base, composed with any packs.

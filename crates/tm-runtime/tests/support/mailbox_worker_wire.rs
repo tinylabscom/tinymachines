@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// The memory size every launch frame carries after its disk count.
+const MEMORY: [u8; 4] = 128_u32.to_be_bytes();
+
 #[test]
 fn malformed_worker_launch_frames_do_not_reach_native_start() {
     for input in [
@@ -14,7 +17,7 @@ fn malformed_worker_launch_frames_do_not_reach_native_start() {
         assert!(run_session(input.as_slice(), &mut out, |_, _| panic!("unexpected file")).is_err());
         assert!(out.is_empty());
     }
-    let mut input = [HELLO.as_slice(), &[0; 98]].concat();
+    let mut input = [HELLO.as_slice(), &[0; 102]].concat();
     input[HELLO.len()] = 1; // the protocol byte
     write_count(&mut input, MAX_MEMBER_BYTES + 1).unwrap();
     let mut out = Vec::new();
@@ -31,7 +34,7 @@ fn malformed_worker_launch_frames_do_not_reach_native_start() {
 fn a_worker_refuses_an_image_that_does_not_match_its_digest() -> io::Result<()> {
     let digest = crate::disk::hash(b"checked");
     for changed in 0..2 {
-        let mut frame = [HELLO.as_slice(), &[0; 50]].concat();
+        let mut frame = [HELLO.as_slice(), &[0; 54]].concat();
         frame[HELLO.len()] = 1; // the protocol byte
         for image in 0..2 {
             frame.extend_from_slice(&digest);
@@ -64,7 +67,7 @@ fn a_worker_refuses_an_image_that_does_not_match_its_digest() -> io::Result<()> 
 
 #[test]
 fn declared_disk_missing_from_worker_refuses_before_native_start() -> io::Result<()> {
-    let mut frame = [HELLO.as_slice(), &[1, 1], &[0; 48]].concat();
+    let mut frame = [HELLO.as_slice(), &[1, 1], &MEMORY, &[0; 48]].concat();
     for _ in 0..2 {
         frame.extend_from_slice(&crate::disk::hash(b"x"));
         write_field(&mut frame, b"x")?;
@@ -96,7 +99,7 @@ fn a_worker_refuses_disks_whose_roots_were_swapped() -> io::Result<()> {
     }
     let path = std::env::temp_dir().join(format!("tmw-swap-{}", std::process::id()));
     std::fs::write(&path, &file)?;
-    let mut frame = [HELLO.as_slice(), &[1, 2], &[0; 48]].concat();
+    let mut frame = [HELLO.as_slice(), &[1, 2], &MEMORY, &[0; 48]].concat();
     for _ in 0..2 {
         frame.extend_from_slice(&crate::disk::hash(b"x"));
         write_field(&mut frame, b"x")?;
@@ -142,7 +145,7 @@ fn a_damaged_snapshot_or_an_unknown_session_never_reaches_native_start() -> io::
     // Saved with one digest, offered with another.
     let path = std::env::temp_dir().join(format!("tmw-saved-{}", std::process::id()));
     std::fs::write(&path, [7; 4096])?;
-    let mut frame = vec![RESTORE, 0, 0];
+    let mut frame = [&[RESTORE, 0, 0][..], &MEMORY].concat();
     frame.extend_from_slice(&crate::disk::hash(b"what was saved"));
     frame.extend_from_slice(&crate::disk::hash(b"app"));
     refused(&frame, &|| File::open(&path));
@@ -164,6 +167,7 @@ fn a_builder_guest_or_a_missing_worker_program_is_refused() {
         application: b"app",
         application_digest: &[0; 48],
         software_disks: Default::default(),
+        memory_mib: 128,
     };
     let mut frame = Vec::new();
     assert!(write_guest(&mut frame, &inputs(BootProtocol::BuilderJob)).is_err());

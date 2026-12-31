@@ -89,6 +89,7 @@ impl Worker {
         );
         send_with_files(wire, HELLO, &files)?;
         wire.write_all(&[RESTORE, protocol_byte(inputs.protocol)?])?;
+        wire.write_all(&inputs.memory_mib.to_be_bytes())?;
         wire.write_all(snapshot.digest)?;
         wire.write_all(inputs.application_digest)?;
         write_field(wire, vmm.program())?;
@@ -128,6 +129,8 @@ fn restore(
         return Err(invalid());
     }
     let protocol = read_protocol(&mut input)?;
+    let mut memory_mib = [0; 4];
+    input.read_exact(&mut memory_mib)?;
     let digest = read_digest(&mut input)?;
     let app_digest = read_digest(&mut input)?;
     let program = read_field(&mut input, MAX_MEMBER_BYTES)?;
@@ -138,7 +141,7 @@ fn restore(
         hash: crate::disk::hash,
     };
     let waiting = Firecracker::new(program, OsStr::from_bytes(&root).into())
-        .wait_from(protocol, disk, &snapshot)
+        .wait_from(protocol, disk, u32::from_be_bytes(memory_mib), &snapshot)
         .map_err(io::Error::other)?;
     output.write_all(&[0])?;
     // Until an app comes, this process holds a paused VM and waits. Its owner
@@ -160,11 +163,12 @@ mod tests {
             write_field(&mut field, bytes).expect("frame");
             field
         };
+        let memory = 128_u32.to_be_bytes();
         let frame = |session: &[u8], program: &[u8]| {
             let root = std::env::temp_dir();
             let root = field(root.as_os_str().as_bytes());
             // No file has this digest.
-            [session, &[0; 96], &field(program), &root].concat()
+            [session, &memory, &[0; 96], &field(program), &root].concat()
         };
         let whole = frame(&[RESTORE, 1], b"program");
         for bad in [

@@ -14,8 +14,6 @@ pub enum BuildEvidenceError {
     Template,
     /// A resolved memory setting does not meet a signed pack requirement.
     PackMemoryRequirement,
-    /// The resolved memory is not what a machine with a software disk boots with.
-    DiskMemory,
     /// A software disk is not ext4 with 4096-byte blocks.
     DiskFilesystem,
     /// The selected base does not have an operator-provisioned entry.
@@ -87,9 +85,6 @@ impl fmt::Display for BuildEvidenceError {
             Self::Project => "expected a managed project with app.c, entrypoint /bin/app, and no added build inputs or policy effects",
             Self::Template => "expected a bounded template with safe flat file names and literal content",
             Self::PackMemoryRequirement => "resolved memory does not meet a signed pack minimum",
-            Self::DiskMemory => {
-                "a machine with a software disk runs with 512 MiB: set memory_mib to 512 or leave it unset"
-            }
             Self::DiskFilesystem => {
                 "a software disk must be ext4 with 4096-byte blocks (mke2fs -t ext4 -b 4096)"
             }

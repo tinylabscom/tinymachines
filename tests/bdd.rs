@@ -172,6 +172,10 @@ struct World {
     script: bool,
     /// What the README's placeholders stand for in this scenario.
     means: Vec<(String, String)>,
+    /// The program is plain: the typed pack declares no input or reply.
+    plain: bool,
+    /// The size in MiB a machine with that disk is sealed with, if not 512.
+    memory: Option<u32>,
 }
 
 impl Drop for World {
@@ -458,7 +462,8 @@ impl World {
     /// The example policy, with room for the larger machine a disk needs.
     fn sized(&self, config: &str) -> String {
         if self.disk {
-            config.replace("max_memory_mib = 128", "max_memory_mib = 512")
+            let ceiling = format!("max_memory_mib = {}", self.memory.unwrap_or(512));
+            config.replace("max_memory_mib = 128", &ceiling)
         } else {
             config.into()
         }
@@ -541,7 +546,7 @@ impl World {
             "--rootfs owner/pack.cpio"
         };
         // Only a program written for calls has one.
-        let contract = if self.script {
+        let contract = if self.script || self.plain {
             ""
         } else {
             "--input utf8 --reply utf8 "
@@ -633,11 +638,10 @@ impl World {
         };
         let out = "owner/app.tinymachine";
         // A machine with a software disk boots larger than the starter's request.
-        let config = if self.disk {
-            "--memory-mib 512 --config owner/owner-build.toml --json"
-        } else {
-            "--config owner/owner-build.toml --json"
-        };
+        let mut config = String::from("--config owner/owner-build.toml --json");
+        if self.disk {
+            config = format!("--memory-mib {} {config}", self.memory.unwrap_or(512));
+        }
         self.succeed(&if cfg!(target_os = "linux") {
             format!("{make} {with}{config} {out}")
         } else {
@@ -848,6 +852,14 @@ impl World {
                 self.disk = true;
                 self.developer_machine()?;
                 let source = format!("{ROOT}/tests/features/projects/disk/app.c");
+                fs::copy(source, self.dir.join("hello/app.c"))?;
+                self.built_machine("hello", true)?;
+            }
+            "a built machine with a software disk from the \"\" project with \"\" MiB" => {
+                self.memory = Some(value(1)?.parse()?);
+                (self.disk, self.plain) = (true, true);
+                self.developer_machine()?;
+                let source = format!("{ROOT}/tests/features/projects/{}/app.c", value(0)?);
                 fs::copy(source, self.dir.join("hello/app.c"))?;
                 self.built_machine("hello", true)?;
             }
@@ -1426,6 +1438,8 @@ fn run_all(base: &Path) -> Result {
             background: Vec::new(),
             disk: false,
             script: false,
+            plain: false,
+            memory: None,
         };
         // Linux seals the machine itself, so say which scenarios never ran `build`.
         let sealed = cfg!(target_os = "linux")
@@ -1481,6 +1495,8 @@ mod harness_tests {
             disk: false,
             script: false,
             means: Vec::new(),
+            plain: false,
+            memory: None,
         })
     }
 

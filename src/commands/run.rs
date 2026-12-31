@@ -48,6 +48,10 @@ pub(super) struct Args {
     /// read it, so never a credential.
     #[arg(long = "env", value_name = "NAME=VALUE", requires = "words")]
     env: Vec<String>,
+    /// How much memory a machine with a pack's software disk gets, when
+    /// building one; 512 unless the project or a pack says otherwise.
+    #[arg(long)]
+    memory_mib: Option<std::num::NonZeroU32>,
     /// Give the program this file, or `-`, as its standard input. Data piped
     /// to this command is used without it.
     #[arg(long)]
@@ -114,6 +118,11 @@ impl Args {
                     .into(),
             );
         }
+        if !builds && self.memory_mib.is_some() {
+            return Err("a built machine already holds its memory size: \
+                 --memory-mib applies when building from a folder or a script"
+                .into());
+        }
         if builds && self.detach {
             return Err(
                 "--detach takes a built file: run `tinymachine build`, then run that".into(),
@@ -134,10 +143,12 @@ impl Args {
                 };
                 let input = self.input.as_deref();
                 return if self.words.is_empty() {
-                    super::project::run(&target, self.config, &packs, input, output)
+                    let memory = self.memory_mib;
+                    super::project::run(&target, self.config, &packs, memory, input, output)
                 } else {
-                    let (words, env) = (&self.words, &self.env);
-                    super::project::run_words(words, env, self.config, &packs, input, output)
+                    let program = (self.words.as_slice(), self.env.as_slice());
+                    let memory = self.memory_mib;
+                    super::project::run_words(program, self.config, &packs, memory, input, output)
                 };
             }
             #[cfg(not(unix))]
