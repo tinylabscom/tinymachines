@@ -133,7 +133,8 @@ nothing: it could already run anything in its own machine.
 - An older base cannot start a record and exits 126. A named refusal before boot
   belongs to the later base-contract item (design call).
 - The official Python pack needs a new release that declares `python`. Signing
-  it, and the bases, is the owner's step.
+  it is the owner's step. So is signing published bases, which is later release
+  work: until then each owner builds and signs their own.
 
 ## Evidence before the boxes are ticked
 
