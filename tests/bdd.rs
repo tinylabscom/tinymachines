@@ -115,6 +115,15 @@ fn firecracker_pin() -> Result<String> {
     ))
 }
 
+/// The same as a `--firecracker` value.
+fn firecracker_flag() -> Result<String> {
+    let Some(program) = firecracker() else {
+        return Ok(String::new());
+    };
+    let digest = PackageDigest::of(&fs::read(&program)?);
+    Ok(format!("{},{digest}", fs::canonicalize(program)?.display()))
+}
+
 /// The VMM that selects the Linux backend. Elsewhere HVF needs no selection.
 fn firecracker() -> Option<PathBuf> {
     std::env::var_os("TM_FIRECRACKER")
@@ -554,6 +563,52 @@ impl World {
         self.save("archive_pin", "pin")
     }
 
+    /// Build with this machine's own `owner-build.toml` and nothing else: it names no
+    /// application key, and no run configuration is written.
+    fn built_here(&mut self, pack: bool) -> Result {
+        self.developer_machine()?;
+        if pack {
+            self.typed_pack(std::env::consts::ARCH)?;
+            self.provision_pack()?;
+            let source = format!("{ROOT}/tests/features/projects/typed/app.c");
+            fs::copy(source, self.dir.join("hello/app.c"))?;
+        }
+        for entry in fs::read_dir(self.dir.join("owner"))? {
+            let path = entry?.path();
+            let name = path.file_name().ok_or("no file name")?;
+            if path.is_file() {
+                fs::copy(&path, self.dir.join("home").join(name))?;
+            }
+        }
+        let config: String = self
+            .read("owner/owner-build.toml")?
+            .replace("'boot-signer/", "'../owner/boot-signer/")
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("app_signing_key"))
+            .collect();
+        self.write("home/owner-build.toml", config.as_bytes(), 0o600)?;
+        // The scenario is about the first machine this signer signs.
+        fs::remove_file(self.dir.join("home/state/keys/app.trust"))?;
+        let pack = if pack { "--pack typed " } else { "" };
+        self.succeed(&if cfg!(target_os = "linux") {
+            self.compile("hello/app.c", "owner/app")?;
+            format!("--json package seal --program owner/app {pack}app.tinymachine")
+        } else {
+            // What the builder makes stays in the machine, so this stands in for it.
+            let fixtures = std::env::var_os("TM_BDD_FIXTURES").ok_or("TM_BDD_FIXTURES is unset")?;
+            let program = Path::new(&fixtures).join("boot/fixture-app");
+            fs::copy(program, self.dir.join("owner/app"))?;
+            format!("--json build hello {pack}-o app.tinymachine")
+        })?;
+        self.save("signer_enrolled", "enrolled")?;
+        for (pointer, name) in [("application", "app"), ("base", "base")] {
+            self.save(pointer, name)?;
+            let digest = self.vars[name].trim_start_matches("sha384:").to_string();
+            self.vars.insert(name.into(), digest);
+        }
+        Ok(())
+    }
+
     /// Build a project and provision the two example run configurations for it.
     fn built_machine(&mut self, project: &str, pack: bool) -> Result {
         let mut with = "";
@@ -772,6 +827,8 @@ impl World {
                 fs::copy(format!("{source}/app.c"), self.dir.join("hello/app.c"))?;
                 self.built_machine("hello", false)?;
             }
+            "a machine built here" => self.built_here(false)?,
+            "a machine with a typed contract built here" => self.built_here(true)?,
             "an owner config for a \"\" base" => self.builderless_owner(&format!(
                 "base seal-fixture --arch {} --kernel kernel --initramfs base.cpio \
                  --provenance provenance",
@@ -893,6 +950,12 @@ impl World {
                 let args = self.args(&values[0])?;
                 let mut command = self.command(&args);
                 command.env("TINYMACHINES_SENDER", value(1)?);
+                self.last = Some(command.stdin(Stdio::null()).output()?);
+            }
+            "I run \"\" with \"\" set to \"\"" => {
+                let args = self.args(&values[0])?;
+                let mut command = self.command(&args);
+                command.env(value(1)?, value(2)?);
                 self.last = Some(command.stdin(Stdio::null()).output()?);
             }
             "I let others read \"\"" => {
@@ -1337,6 +1400,15 @@ fn run_all(base: &Path) -> Result {
             vars: BTreeMap::from([
                 ("launch_budget_ms".into(), launch_budget_ms.to_string()),
                 ("arch".into(), std::env::consts::ARCH.into()),
+                ("firecracker".into(), firecracker_flag()?),
+                // Nothing where HVF needs no selection.
+                (
+                    "vmm".into(),
+                    match firecracker_flag()?.as_str() {
+                        "" => String::new(),
+                        pin => format!("--firecracker {pin}"),
+                    },
+                ),
                 (
                     "image_config".into(),
                     image_config.clone().unwrap_or_default(),
@@ -1360,7 +1432,7 @@ fn run_all(base: &Path) -> Result {
             && scenario
                 .steps
                 .iter()
-                .any(|step| step.contains("a built machine"));
+                .any(|step| step.contains("a built machine") || step.contains("built here"));
         let note = if sealed { " (without `build`)" } else { "" };
         println!("  {}{note}", scenario.name);
         for step in &scenario.steps {

@@ -145,7 +145,7 @@ Scenario: the quick start, public images, packs, and the checker
   Given in the README "./target/release/tinymachine" means "tinymachine"
   And in the README "examples/c" means "${root}/examples/c"
   And in the README "checker.tinymachine" means "${dir}/checker.tinymachine"
-  Then the README block with "sed -n" works
+  Then the README block with "build examples/checker" works
 
 @slow
 Scenario: configuration checks with each level of tracing

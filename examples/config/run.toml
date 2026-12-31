@@ -1,5 +1,6 @@
 # Policy for `tinymachine machine run <machine> --config run.toml`.
-# Paths are relative to this file.
+# Paths are relative to this file. Every setting may be left out, and a flag wins over
+# this file: see "Launch settings" in the README.
 
 expected_application = "<SHA-384 of the application that `build` reports>"
 app_trust = "app-trust.toml"

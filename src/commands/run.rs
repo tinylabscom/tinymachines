@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 use tm_client::{
     Client, ColdRun, LaunchRequest, LocalRun, MailboxOutcome, MailboxReason, OutputSource,
-    TransientMailboxError, WarmStart,
+    ReadAhead, TransientMailboxError, WarmStart,
 };
 
 use super::{
@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     error::{Error, MailboxRunFailure, ProgramExit, RunFailure, WithFields},
-    local::run_config::with_run_config,
+    local::run_config::{Config, Settings},
     output::Output,
 };
 
@@ -27,7 +27,8 @@ pub(super) struct Args {
     /// public container image, such as `alpine:3.21`, whose own command to run.
     target: Option<PathBuf>,
     /// For a folder, a script or an image, the builder's `owner-build.toml`; for a file,
-    /// the run configuration. Each replaces the one installed on this machine.
+    /// a run configuration naming any of the launch settings below. Each replaces the
+    /// one installed on this machine.
     #[arg(long)]
     config: Option<PathBuf>,
     /// A pack for a script or a folder: a `.tinypack` file, or an installed
@@ -64,6 +65,8 @@ pub(super) struct Args {
     /// the image that was pulled under it before.
     #[arg(long)]
     pull: bool,
+    #[command(flatten)]
+    settings: Settings,
 }
 
 impl Args {
@@ -103,6 +106,13 @@ impl Args {
                  an image runs only without it"
             )
             .into());
+        }
+        if (builds || image.is_some()) && self.settings != Settings::default() {
+            return Err(
+                "the launch settings take a built .tinymachine file; a folder, a script or an \
+                 image takes them from owner-build.toml"
+                    .into(),
+            );
         }
         if builds && self.detach {
             return Err(
@@ -160,6 +170,7 @@ impl Args {
                 machine::Launch {
                     application: target,
                     config: self.config,
+                    settings: self.settings,
                     name: self.name,
                 },
                 output,
@@ -185,7 +196,7 @@ impl Args {
         if self.require_warm {
             warm = warm.require();
         }
-        with_launch_config(&target, self.config.as_deref(), warm, run)
+        with_launch_config(&target, (self.config.as_deref(), self.settings), warm, run)
     }
 }
 
@@ -221,7 +232,7 @@ fn a_waiting_vm_does_not_replace_the_callers_configuration() {
     for warm in [WarmStart::default(), WarmStart::default().require()] {
         let error = with_launch_config(
             Path::new("test.tinymachine"),
-            Some(&missing),
+            (Some(&missing), Settings::default()),
             warm,
             |_, _| -> Result<(), Error> { panic!("launched without the caller's configuration") },
         )
@@ -238,22 +249,38 @@ fn source(run: &ColdRun) -> &'static str {
     }
 }
 
-/// Run with `warm` and the launch trust: `--config` when given, else the installed profile.
+/// Run with `warm` and the settings these flags, then `--config` or else the installed
+/// profile, then the environment name, and this machine's own for the rest.
 pub(super) fn with_launch_config<T>(
     application: &Path,
-    config: Option<&Path>,
+    (config, flags): (Option<&Path>, Settings),
     warm: WarmStart,
     run: impl FnOnce(LaunchRequest<'_>, LocalRun<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     if let Some(config) = config {
-        return with_run_config(application, config, |request, owner| {
-            run(request, LocalRun { warm, ..owner })
-        });
+        let settings = flags.resolve(application, Some(Config::load(config)?))?;
+        return settings.launch(application, warm, Default::default(), run);
     }
+    if !cfg!(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )) {
+        return Err("installed launch requires a supported native VM backend".into());
+    }
+    if application.extension() != Some("tinymachine".as_ref()) {
+        return Err("installed run takes a .tinymachine archive path".into());
+    }
+    // Loading the evidence key is slow, so the machine is read meanwhile.
+    let ahead = ReadAhead::start(application, &warm);
     #[cfg(unix)]
-    return crate::local::installed::with_installed_config(application, warm, run);
+    let installed = crate::local::installed::load()?;
     #[cfg(not(unix))]
-    Err("installed launch requires a supported native VM backend".into())
+    let installed = None;
+    let settings = flags.resolve(application, installed)?;
+    settings.launch(application, warm, ahead, run)
 }
 
 /// What was piped or redirected to this command; from a terminal, nothing.

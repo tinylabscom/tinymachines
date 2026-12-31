@@ -169,8 +169,8 @@ Neither `run` nor a detached machine puts a time limit on a call.
 ## Run an ordinary program
 
 The program in a machine needs no code of ours. It reads stdin, writes stdout
-and stderr, and exits. A built file needs a run configuration (`installed.toml`
-or `--config`); a project folder does not:
+and stderr, and exits. A project folder and a file built on this machine run as they
+are; [anyone else's file](#launch-settings) needs to be told whom to trust:
 
 ```sh
 printf 'name = "demo"\n' | tinymachine machine run ./checker.tinymachine
@@ -254,16 +254,14 @@ tinymachine machine run ./app.tinymachine --config ./run.toml
 
 `build` alone builds the current directory into `<directory name>.tinymachine`.
 
-Create `run.toml` using the template below, **omitting `boot_bundle`** because
-`build` always embeds the exact signed base. Omit `--config` when an
-operator has provisioned `owner-build.toml` in the local config directory
-(`$TINYMACHINES_HOME` when overridden). Set `expected_application` to the
-96 hex digits of the **application** digest reported by `build` (without
-`sha384:`), not the digest of the outer file. Use independently provisioned
-trust snapshots for the app signer and the embedded base signer. `init`
-creates the local evidence directory and signer; it does not generate
-`run.toml` or enroll artifact trust. The fixture method below is a separate
-development path that still uses a base sidecar.
+Omit `--config` for `build` when an operator has provisioned `owner-build.toml` in the
+local config directory (`$TINYMACHINES_HOME` when overridden). With no
+`app_signing_key` there, `build` signs with this machine's own key and trusts it, and
+the file then runs here with no `run.toml`. Otherwise name the signer, as in
+[launch settings](#launch-settings), from trust snapshots you provisioned
+independently. `init` creates the local evidence directory and signer; it does not
+enroll artifact trust. The fixture method below is a separate development path that
+still uses a base sidecar.
 
 A `#!` script whose interpreter is in a pack runs in one command, on Apple
 Silicon and Linux:
@@ -363,7 +361,8 @@ An unprovisioned name refuses; a project cannot enroll its own publisher.
 
 The build embeds the newly signed base and original pack evidence in the
 supplied order. File collisions refuse; shared directory entries must agree.
-In `run.toml`, use the prepared base signer's trust for `boot_trust` and add
+The machine that built it takes the trust for these from `owner-build.toml`. Elsewhere,
+in `run.toml`, use the prepared base signer's trust for `boot_trust` and add
 one independently provisioned `[[packs]]` table per pack in the same order,
 with `trust`, `publisher`, and `minimum_generation`. The archive supplies
 no trust snapshots.
@@ -469,10 +468,10 @@ establish trust. Keep private signing keys out of archives and release artifacts
 
 To see what a package declares before running it, use
 `tinymachine package inspect app.tinymachine`. It takes the app and pack
-publishers from `installed.toml` and shows the application digest, base pin,
+publishers from `installed.toml`, or without one this machine's own, and shows the application digest, base pin,
 entrypoint, Call contract and memory request (`--json` for the same fields).
-It does not verify the base, read run evidence or admit a launch. Without an
-installed profile, pass all of `--trust`, `--publisher`, `--arch`, `--abi`
+It does not verify the base, read run evidence or admit a launch. For another
+publisher without an installed profile, pass all of `--trust`, `--publisher`, `--arch`, `--abi`
 and `--minimum-generation`; that path cannot check pack publishers.
 
 ### Check native host readiness
@@ -562,7 +561,8 @@ mismatch refuses before any VM starts. The app and base must be signed for the
 host's architecture (`--arch x86_64` on x86_64). The same `[firecracker]`
 table works in the independently provisioned `installed.toml` for `run` or
 `run --detach` without `--config`. The policy digest in the receipt covers the
-pin. Without this table, launch selects HVF and refuses on Linux.
+pin. Without this table, launch uses the one in `owner-build.toml`; with neither, it
+selects HVF and refuses on Linux.
 
 Cold and mailbox Firecracker launches require usable KVM and namespace
 permissions, and by default use our own namespace sandbox, with no program to
@@ -681,23 +681,54 @@ independently of the guest (`--json` for one object):
 ./target/release/tinymachine machine inspect ATTEMPT_ID
 ```
 
-To ship it as one file, build it. Running a built file also needs a run
-configuration that pins the printed `application` digest. After `just builder`,
-this writes one from [`run.toml`](examples/config/run.toml) beside the keys it
-names, then runs the file:
+To ship it as one file, build it. This machine runs what it built with no further
+setup:
 
 ```sh
-home=${TINYMACHINES_HOME:-$HOME/.config/tinymachines}
-app=$(./target/release/tinymachine build examples/checker --output checker.tinymachine |
-  sed -n 's/^application: sha384://p')
-sed "s/<SHA-384 of the application.*>/$app/" examples/config/run.toml > "$home/builder/run.toml"
-printf 'name = "demo"\n' |
-  ./target/release/tinymachine machine run checker.tinymachine --config "$home/builder/run.toml"
+./target/release/tinymachine build examples/checker --output checker.tinymachine
+printf 'name = "demo"\n' | ./target/release/tinymachine machine run checker.tinymachine
 ```
 
-The project asks for 128 MiB: with `max_memory_mib = 64` in that configuration the
-run is refused with `resource_ceiling` before boot, and inspect reports that guest
-work did not run.
+The project asks for 128 MiB: with `--max-memory-mib 64` the run is refused with
+`resource_ceiling` before boot, and inspect reports that guest work did not run.
+
+## Launch settings
+
+`machine run FILE`, `run --detach` and `machine warm` take each setting from the first
+of these that names it:
+
+1. a flag, such as `--max-memory-mib 512`
+2. the `--config` file, or without one `installed.toml`
+3. an environment variable, such as `TINYMACHINES_MAX_MEMORY_MIB=512`
+4. this machine's default
+
+| Flag | In a `--config` file | Default |
+| --- | --- | --- |
+| `--expected-application` | `expected_application` | any the publisher signed |
+| `--expected-boot-bundle` | `expected_boot_bundle` | any the base's publisher signed |
+| `--app-trust FILE,PUBLISHER,GENERATION` | `app_trust`, `app_publisher`, `app_minimum_generation` | this machine's own signer |
+| `--boot-trust FILE,PUBLISHER,GENERATION` | `boot_trust`, `boot_publisher`, `boot_minimum_generation` | the base's trust in `owner-build.toml` |
+| `--pack-trust FILE,PUBLISHER,GENERATION`, once per pack | `[[packs]]` | the packs' trust in `owner-build.toml` |
+| `--boot-bundle` | `boot_bundle` | the base in the file |
+| `--max-vcpus` | `max_vcpus` | 1 |
+| `--max-memory-mib` | `max_memory_mib` | what the file asks for |
+| `--evidence DIRECTORY,KEY` | `evidence`, `evidence_key` | this machine's evidence |
+| `--model-credential` | `model_credential` | none |
+| `--firecracker PROGRAM,SHA-384[,SANDBOX]` | `[firecracker]` | `[firecracker]` in `owner-build.toml` |
+
+A variable is `TINYMACHINES_` and the flag's name in capitals, with the flag's value;
+several packs are separated by `;`. A file may name any part of its settings, but a
+signer's three values go together, and so do the two for evidence. Paths in a file are
+relative to it, and others to the current directory.
+
+By default every file this machine has signed runs, older builds included. To allow
+one build only, pin it: `--expected-application` takes the `application` digest `build`
+printed, without `sha384:`. A file someone else signed is refused until you name its
+signer. Running a file never makes this machine trust anyone.
+
+If your `owner-build.toml` was written before this, it names a separate
+`app_signing_key`, and files signed with that are refused without `--app-trust`. Run
+`just builder` again, or delete that line, and rebuild.
 
 ## Warm launches
 
@@ -734,7 +765,7 @@ its name and run ID. Later commands find it by either; no socket paths or
 passwords to pass around.
 
 ```sh
-tinymachine machine run --detach app.tinymachine --name builder   # add --config owner.toml if needed
+tinymachine machine run --detach app.tinymachine --name builder
 tinymachine machine ps                              # --all adds stopped and failed ones
 cat FILE | tinymachine machine call builder         # or --input FILE; add --stream for live output
 tinymachine machine send builder --input FILE       # returns at once; `inspect` the ID it prints

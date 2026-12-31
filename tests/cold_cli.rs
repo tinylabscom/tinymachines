@@ -1045,7 +1045,7 @@ fn native_installed_run_uses_only_the_embedded_pinned_base()
         fixture.join("run.example.toml"),
         scratch.0.join("installed.toml"),
     )?;
-    refused("./hello.tinymachine", "operator profile is unavailable")?;
+    refused("./hello.tinymachine", "signed no application")?;
     assert!(!state.exists());
     fs::create_dir_all(&profile)?;
     for trust in ["app-trust.toml", "boot-trust.toml"] {
@@ -1754,6 +1754,15 @@ fn native_pack_contribution_returns_one_mailbox_reply() -> Result<(), Box<dyn st
     let installed_public = fs::read(home.join("state/keys/evidence.public"))?;
     let verified = verify_receipt(&fs::read(receipt)?, &installed_public, None)?;
     assert_eq!(verified.outcome(), Outcome::ConfirmedStop);
+    // Without a profile, the packs' publishers are the build configuration's.
+    fs::copy(&build_config, scratch.0.join("owner-build.toml"))?;
+    let inspected = tinymachine(&cli)
+        .env("TINYMACHINES_HOME", &scratch.0)
+        .env("TINYMACHINES_APP_TRUST", "app.toml,fixture,1")
+        .current_dir(&scratch.0)
+        .args(["package", "inspect", "packed.tinymachine", "--json"])
+        .output()?;
+    assert!(inspected.status.success(), "{inspected:?}");
     let before = fs::read_dir(scratch.0.join("evidence"))?.count();
     let trust_file = |file: &str| scratch.0.join(file);
     let (app_trust, base_trust, first_trust, second_trust) = (
@@ -2496,5 +2505,23 @@ fn native_dev_loop_shows_an_edited_reply() -> Result<(), Box<dyn std::error::Err
         archives += usize::from(entry?.path().extension() == Some("tinymachine".as_ref()));
     }
     assert_eq!(archives, 1, "only the newest build is kept");
+
+    // What `build` writes runs on the same trust, with nothing else named.
+    let owner = fs::read_to_string(&config)?
+        .replace("'parent.boot'", "'../parent.boot'")
+        .replace("'base.toml'", "'../base.toml'");
+    fs::write(home.join("owner-build.toml"), owner)?;
+    let app = scratch.0.join("hello.tinymachine");
+    let built = tinymachine(&cli)
+        .env("TINYMACHINES_HOME", &home)
+        .arg("build")
+        .arg(&project)
+        .arg("--output")
+        .arg(&app)
+        .output()?;
+    assert!(built.status.success(), "{built:?}");
+    let (ok, said) = run(&[app.to_str().ok_or("path")?])?;
+    assert!(ok, "{said}");
+    assert_eq!(said["stdout"], "goodbye\n", "{said}");
     Ok(())
 }

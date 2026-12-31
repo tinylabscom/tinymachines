@@ -13,7 +13,7 @@ use super::{
 };
 
 /// Operator-selected Firecracker confinement. Failed preflight never changes providers.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FirecrackerSandbox {
     /// Our own namespace sandbox, which needs no program on the host but the

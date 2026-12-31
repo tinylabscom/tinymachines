@@ -48,11 +48,11 @@ CONFIG
 }
 
 # owner_config TOOLCHAIN PREFIX BASE_PIN: the same, and the workload base beside it.
+# It names no app_signing_key, so builds are signed with the machine's own.
 owner_config() {
     cat <<CONFIG
 workload_base = "$2fixture.boot"
 workload_base_pin = "$3"
-app_signing_key = "$2app.der"
 
 [workload_base_trust]
 snapshot = "$2boot-trust.toml"

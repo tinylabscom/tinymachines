@@ -44,7 +44,7 @@ base_pin=$("$cli" base seal-fixture --kernel "$in/workload/Image" \
 # seal TOOLCHAIN PAYLOAD BASE_DIR: seal a builder here and select it.
 seal() {
     seal_builder "$1" "$in" "$2" "$3" "$root/build/builder.der"
-    owner_config "$1" "" "$base_pin" > owner-build.toml
+    { printf 'app_signing_key = "app.der"\n'; owner_config "$1" "" "$base_pin"; } > owner-build.toml
 }
 seal nix "$in/payload/builder-probe.cpio" "$in/base"
 if [[ -d $in/bitbake ]]; then
