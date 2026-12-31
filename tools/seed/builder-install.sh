@@ -20,7 +20,7 @@ config=$home/owner-build.toml
 marker='# Written by `just builder`. It is replaced on the next run.'
 # `tinymachine` sets a machine up on its first image run; this may replace that.
 [[ ! -e $config ]] || [[ $(head -1 "$config") == "$marker" ]] ||
-    [[ $(head -1 "$config") == '# Written by tinymachine setup '* ]] || {
+    unedited_setup_config "$config" || {
     echo "$config was not written by this script; move it away first" >&2; exit 1; }
 
 mkdir -p "$home/builder"

@@ -11,11 +11,14 @@ seed=$(cd "$(dirname "$0")" && pwd -P)
 repo=$(cd "$seed/../.." && pwd -P)
 project=$(cd "$2" && pwd -P)
 cli=${CARGO_TARGET_DIR:-$repo/target}/release/tinymachine
+# shellcheck source=tools/seed/seal-lib.sh
+. "$seed/seal-lib.sh"
 build() { (cd "$repo" && cargo build --quiet --release --locked --bin tinymachine) >&2; }
 
 if [[ $(uname -sm) == "Darwin arm64" ]]; then
     home=${TINYMACHINES_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/tinymachines}
-    if [[ ! -e $home/owner-build.toml ]]; then
+    # What `tinymachine` set up by itself has no builder, which a project needs.
+    if needs_builder "$home/owner-build.toml"; then
         echo "Building the guest toolchain once. This takes about 25 minutes and several GiB." >&2
         bash "$seed/coverage-fixtures.sh" --builder "$home" "$1" < /dev/null >&2
     fi

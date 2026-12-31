@@ -14,6 +14,8 @@ concurrency:
 jobs:
   build:
     name: Build for ${{ matrix.arch }}
+    # Only what was reviewed is attested.
+    if: github.ref == 'refs/heads/main'
     strategy:
       matrix:
         include:
@@ -55,6 +57,11 @@ jobs:
             cp "$from/boot.provenance" "out/${as}boot.provenance-$ARCH"
           done
           cp "$work/fixtures/firecracker" "out/firecracker-$ARCH"
+          # Committed with the pins, so CI sees when the pinned archive moves on.
+          {
+            awk -v name="firecracker/linux-$ARCH" '$1 == name { sub(/^sha256:/, "source_sha256=", $3); print $3 }' tools/pins.txt
+            (cd "$work/fixtures" && sha256sum firecracker)
+          } > "source/firecracker.provenance-$ARCH"
           # What the GPL-2.0 kernels were built from.
           cp "$work"/downloads/linux-*.tar.xz "$work"/downloads/linux-*.tar.sign source/
           cp tools/boot-bundle/build-kernel.sh source/

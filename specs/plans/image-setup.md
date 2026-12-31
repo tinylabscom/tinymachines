@@ -81,7 +81,9 @@ On `machine run` of a public image, or of command words with `--pack`, when no
 - does not exist, or
 - was written by this setup for pins other than the ones this program carries.
 
-A file written by hand or by `just builder` is never changed. Nothing else
+A file written by hand or by `just builder` is never changed, and a run warns
+when `just builder` or an earlier setup made it from older guest files. A file
+written wholly by hand cannot be judged. Nothing else
 triggers setup. A file that setup wrote and someone then edited counts as written
 by hand. A project folder does not: building one needs the `[builder]`
 table, which setup does not write.

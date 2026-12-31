@@ -21,6 +21,14 @@ const SETUP_MARKER: &str = "# Written by tinymachine setup from sha384:";
 /// The first line `tools/seed/builder-install.sh` writes.
 const BUILDER_MARKER: &str = "# Written by `just builder`. It is replaced on the next run.";
 
+/// How to get a configuration without setup, ending the reason a download failed.
+const WITHOUT_SETUP: &str = if cfg!(target_os = "macos") {
+    "`just builder` in a TinyMachines checkout sets up without it"
+} else {
+    "`just run` in a TinyMachines checkout makes a configuration in .fixtures/run without it: \
+     set TINYMACHINES_HOME to that"
+};
+
 /// What an existing `owner-build.toml` means for setup.
 #[derive(Debug, PartialEq)]
 enum State {
@@ -28,9 +36,9 @@ enum State {
     Current,
     /// It is missing, or setup wrote it from other pins and nobody edited it.
     Needed,
-    /// Someone else's. `builder_is_old` when `just builder` made it from other
-    /// guest sources than this program's.
-    Theirs { builder_is_old: bool },
+    /// Someone else's. `old` when `just builder` made it from other guest
+    /// sources than this program's, or setup from other pins before an edit.
+    Theirs { old: bool },
 }
 
 /// The first line of the file setup writes. `body` is everything it writes
@@ -81,13 +89,15 @@ fn state(config: &Path, pins: &GuestPins, sources: PackageDigest) -> io::Result<
     let written_for = first
         .strip_prefix(SETUP_MARKER)
         .and_then(|words| words.split_once(','))
-        .and_then(|(digest, _)| digest.parse::<PackageDigest>().ok())
-        .filter(|&digest| marker(digest, &rest[..packs_at(rest)]) == first);
+        .and_then(|(digest, _)| digest.parse::<PackageDigest>().ok());
     Ok(match written_for {
+        Some(digest) if marker(digest, &rest[..packs_at(rest)]) != first => State::Theirs {
+            old: digest != pins.digest,
+        },
         Some(digest) if digest == pins.digest => State::Current,
         Some(_) => State::Needed,
         None => State::Theirs {
-            builder_is_old: first == BUILDER_MARKER
+            old: first == BUILDER_MARKER
                 && rest.lines().next() != Some(&format!("# guest sources sha384:{sources}")),
         },
     })
@@ -147,10 +157,20 @@ fn replace(
     if state(config, pins, guest_sources())? != State::Needed {
         return Ok(());
     }
-    let old = match fs::read_to_string(config) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        old => old?,
-    };
+    let old = read_or_empty(config)?;
+    // Deleting either withdraws the trust, which only the owner can give again.
+    // Without a configuration this is a setup that was interrupted.
+    for file in ["boot.der", "boot-trust.toml"] {
+        let file = builder.join(file);
+        if !old.is_empty() && fs::symlink_metadata(&file).is_err() {
+            return Err(io::Error::other(format!(
+                "{} is gone, so setup will not trust a key in its place; move {} away to set \
+                 up anew",
+                file.display(),
+                config.display()
+            )));
+        }
+    }
     let files = fetch(pins, download, announce)?;
     let key = boot_key(home, &builder)?;
 
@@ -177,6 +197,13 @@ fn replace(
     local::publish(&pending, text.as_bytes())?;
     // Fails closed: a key that does not match the kept trust stops here.
     tm_build::check_image_base(&pending).map_err(io::Error::other)?;
+    // Editors and `just builder` take no lock.
+    if read_or_empty(config)? != old {
+        return Err(io::Error::other(format!(
+            "{} changed while setting up, so it was left as it is",
+            config.display()
+        )));
+    }
     record_in(
         home,
         Operation::HostSetUp {
@@ -185,9 +212,24 @@ fn replace(
             refused: None,
         },
     )?;
-    fs::rename(&pending, config)?;
+    if old.is_empty() {
+        // Fails rather than replaces a file made since the check above.
+        fs::hard_link(&pending, config)?;
+        let _ = fs::remove_file(&pending);
+    } else {
+        fs::rename(&pending, config)?;
+    }
     crate::sync_directory(root)?;
-    remove_older(&builder, &name, &old)
+    // The new configuration is live: what is left over only takes disk space.
+    let _ = remove_older(&builder, &name, &old);
+    Ok(())
+}
+
+fn read_or_empty(path: &Path) -> io::Result<String> {
+    match fs::read_to_string(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        text => text,
+    }
 }
 
 /// Every pinned file, in memory, each checked before anything reads it.
@@ -212,8 +254,7 @@ fn fetch(
                 })
                 .map_err(|error| {
                     io::Error::other(format!(
-                        "cannot download {}: {error}; `just builder` in a checkout sets up \
-                         without it",
+                        "cannot download {}: {error}; {WITHOUT_SETUP}",
                         pin.url
                     ))
                 })?;
@@ -390,10 +431,11 @@ fn ensure(
     };
     match state(config, &pins, guest_sources())? {
         State::Current => {}
-        State::Theirs { builder_is_old } => {
-            return Ok(builder_is_old.then_some(
-                "the machine bases from `just builder` come from older guest sources than \
-                 this tinymachine; run `just builder` again to update them",
+        State::Theirs { old } => {
+            return Ok(old.then_some(
+                "the machine bases in owner-build.toml come from older guest files than this \
+                 tinymachine's and will not be updated; run `just builder` again if it made them, \
+                 or move the file away to set up again",
             ));
         }
         State::Needed => {
@@ -444,11 +486,13 @@ mod tests {
         assert_eq!(of(&older), State::Needed);
         assert_eq!(of(&format!("{current}{packs}")), State::Current);
         assert_eq!(of(&format!("{older}{packs}")), State::Needed);
-        let theirs = State::Theirs {
-            builder_is_old: false,
-        };
+        let theirs = State::Theirs { old: false };
         assert_eq!(of(&current.replace("\"a\"", "\"b\"")), theirs);
-        assert_eq!(of(&older.replace("\"a\"", "\"b\"")), theirs);
+        // Edited, and so left alone, but a run says it is behind.
+        assert_eq!(
+            of(&older.replace("\"a\"", "\"b\"")),
+            State::Theirs { old: true }
+        );
         assert_eq!(of("workload_base = \"a\"\n"), theirs);
         assert_eq!(of("# Written by tinymachine setup from sha384:x\n"), theirs);
         assert_eq!(
@@ -457,12 +501,7 @@ mod tests {
             )),
             theirs
         );
-        assert_eq!(
-            of(&format!("{builder}{body}")),
-            State::Theirs {
-                builder_is_old: true
-            }
-        );
+        assert_eq!(of(&format!("{builder}{body}")), State::Theirs { old: true });
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -633,7 +672,7 @@ mod tests {
         for download in [&other as Download, &short, &long, &proxy] {
             let error = home.run(&new, download).unwrap_err().to_string();
             assert!(error.contains("https://releases.test/2/kernel"), "{error}");
-            assert!(error.ends_with("`just builder` in a checkout sets up without it"));
+            assert!(error.ends_with(WITHOUT_SETUP), "{error}");
             assert_eq!(home.text(), before);
             assert!(matches!(
                 home.operations().last().unwrap(),
@@ -790,5 +829,87 @@ mod tests {
             .unwrap();
         let printed = String::from_utf8(run.stdout).unwrap();
         assert_eq!(printed.trim(), guest_sources().to_string());
+    }
+
+    #[test]
+    fn withdrawn_trust_is_not_enrolled_again() {
+        for gone in ["boot-trust.toml", "boot.der"] {
+            let (home, old, new) = (Home::new(gone), release("1"), release("2"));
+            home.run(&old, &serve).unwrap();
+            let before = home.text();
+            fs::remove_file(home.0.join("builder").join(gone)).unwrap();
+            let error = home.run(&new, &|_, _, _| panic!("downloaded")).unwrap_err();
+            assert!(error.to_string().contains(gone), "{error}");
+            assert_eq!(home.text(), before);
+            assert!(!home.0.join("builder").join(gone).exists());
+        }
+    }
+
+    #[test]
+    fn a_configuration_written_during_the_download_is_kept() {
+        let (old, new) = (release("1"), release("2"));
+        for (label, configured) in [("appears", false), ("changes", true)] {
+            let home = Home::new(label);
+            if configured {
+                home.run(&old, &serve).unwrap();
+            }
+            let mine = "workload_base = 'mine'\n";
+            let error = home
+                .run(&new, &|url, len, out| {
+                    fs::write(home.config(), mine).unwrap();
+                    serve(url, len, out)
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains("changed while"), "{error}");
+            assert_eq!(home.text(), mine);
+        }
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_removed_does_not_fail_the_setup() {
+        let (home, pins) = (Home::new("cleanup"), release("1"));
+        crate::local::private_dir(&home.0.join("builder")).unwrap();
+        let stuck = PackageDigest::of(b"long ago").to_string();
+        fs::write(home.0.join("builder").join(stuck), "a file").unwrap();
+        home.run(&pins, &serve).unwrap();
+        assert!(matches!(
+            home.operations().last().unwrap(),
+            Operation::HostSetUp { refused: None, .. }
+        ));
+    }
+
+    /// Run `function` of `tools/seed/seal-lib.sh` on `config`.
+    fn shell(function: &str, config: &Path) -> bool {
+        let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let script = format!(". \"$1/tools/seed/seal-lib.sh\"; {function} \"$2\"");
+        std::process::Command::new("bash")
+            .args(["-c", &script, "-", repo])
+            .arg(config)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[test]
+    fn the_scripts_replace_only_what_setup_wrote_and_nobody_edited() {
+        let home = Home::new("shell");
+        assert!(shell("needs_builder", &home.config()), "nothing there");
+        home.run(&release("1"), &serve).unwrap();
+        let written = home.text();
+        let packs = "\n[pack_sources.python]\narchive = 'p'\n";
+        for unedited in [written.clone(), format!("{written}{packs}")] {
+            fs::write(home.config(), unedited).unwrap();
+            assert!(shell("unedited_setup_config", &home.config()));
+            assert!(shell("needs_builder", &home.config()));
+        }
+        for other in [
+            written.replace("generation = 1", "generation = 2"),
+            format!("{written}[custom_bases.mine]\n"),
+            "workload_base = 'mine'\n".to_owned(),
+        ] {
+            fs::write(home.config(), other).unwrap();
+            assert!(!shell("unedited_setup_config", &home.config()));
+            assert!(!shell("needs_builder", &home.config()));
+        }
     }
 }

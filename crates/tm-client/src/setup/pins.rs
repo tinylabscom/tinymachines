@@ -192,7 +192,7 @@ mod tests {
     /// Why the provenance committed for `arch` does not show that its pinned
     /// files were built from this tree.
     fn stale(pins: &str, arch: GuestArch, committed: &dyn Fn(&str) -> String) -> Vec<String> {
-        let Some(guests) = guest_pins(pins, arch, false).unwrap() else {
+        let Some(guests) = guest_pins(pins, arch, true).unwrap() else {
             return Vec::new();
         };
         let pinned = |file: &str| {
@@ -213,6 +213,19 @@ mod tests {
             GuestArch::X86_64 => "vmlinux",
         };
         let mut wrong = Vec::new();
+        // The Firecracker published must be out of the archive pinned now.
+        let upstream = format!("firecracker/linux-{arch} ");
+        let archive = pins.lines().find(|line| line.starts_with(&upstream));
+        let archive = archive.and_then(|line| line.split("sha256:").nth(1));
+        let text = committed("firecracker.provenance");
+        for line in [
+            format!("source_sha256={}", archive.unwrap()),
+            format!("{}  firecracker", pinned("firecracker")),
+        ] {
+            if !text.lines().any(|found| found == line) {
+                wrong.push(format!("{arch} firecracker.provenance lacks {line}"));
+            }
+        }
         for guest in ["", "image-"] {
             let name = format!("{guest}boot.provenance");
             let text = committed(&name);
@@ -279,7 +292,7 @@ mod tests {
             text
         };
         let pins = |provenance: &str| {
-            let files = set("aarch64", false);
+            let files = set("aarch64", true);
             let digest = sha256(provenance.as_bytes());
             let files: String = files
                 .lines()
@@ -288,15 +301,37 @@ mod tests {
                     false => format!("{line}\n"),
                 })
                 .collect();
-            format!("linux 1 sha256:{} signer\n{files}", "cc".repeat(32))
+            format!(
+                "linux 1 sha256:{} signer\nfirecracker/linux-aarch64 1 sha256:{}\n{files}",
+                "cc".repeat(32),
+                "dd".repeat(32)
+            )
         };
-        let check =
-            |text: String, pins: String| stale(&pins, GuestArch::Aarch64, &|_| text.clone());
+        let vmm = |archive: &str| {
+            format!(
+                "source_sha256={archive}\n{}  firecracker\n",
+                "a1".repeat(32)
+            )
+        };
+        let good = vmm(&"dd".repeat(32));
+        let check = |text: String, pins: String| {
+            stale(&pins, GuestArch::Aarch64, &|name| match name {
+                "firecracker.provenance" => good.clone(),
+                _ => text.clone(),
+            })
+        };
         let current = built(SOURCES[0].1);
         assert_eq!(check(current.clone(), pins(&current)), Vec::<String>::new());
         let old = built("an older init");
         assert_eq!(check(old.clone(), pins(&old)).len(), 2);
         assert_eq!(check(current.clone(), pins(&old)).len(), 2);
+        // A VMM from another archive than the one pinned now.
+        let other = vmm(&"ee".repeat(32));
+        let wrong = stale(&pins(&current), GuestArch::Aarch64, &|name| match name {
+            "firecracker.provenance" => other.clone(),
+            _ => current.clone(),
+        });
+        assert_eq!(wrong.len(), 1, "{wrong:?}");
     }
 
     #[test]

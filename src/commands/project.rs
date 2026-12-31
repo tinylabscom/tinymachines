@@ -126,15 +126,14 @@ pub(super) fn enroll(output: Output) -> io::Result<(PathBuf, bool)> {
 
 /// Set this machine up, when it needs it, before an image or a pack is run
 /// without `--config`.
-fn set_up(output: Output) -> Result<(), Error> {
+fn set_up() -> Result<(), Error> {
     let config = local_root(LocalTree::Config)?.join("owner-build.toml");
     let warning = ensure_set_up(&config, &mut |url, size| {
-        if matches!(output, Output::Text) {
-            let megabytes = size.div_ceil(1_000_000);
-            eprintln!("Setting up this machine: downloading {megabytes} MB from {url}");
-        }
+        let megabytes = size.div_ceil(1_000_000);
+        eprintln!("Setting up this machine: downloading {megabytes} MB from {url}");
     })?;
-    if let Some(warning) = warning.filter(|_| matches!(output, Output::Text)) {
+    // On standard error whatever the output, which stays machine-readable.
+    if let Some(warning) = warning {
         eprintln!("Warning: {warning}");
     }
     Ok(())
@@ -197,7 +196,7 @@ pub(super) fn run_words(
     output: Output,
 ) -> Result<(), Error> {
     if config.is_none() && !packs.packs.is_empty() {
-        set_up(output)?;
+        set_up()?;
     }
     let config = owner_config(config)?;
     // What a published pack offers can only be read once it is here.
@@ -259,7 +258,7 @@ pub(super) fn run_image(
         )
     };
     if config.is_none() {
-        set_up(output)?;
+        set_up()?;
     }
     let config = owner_config(config).map_err(|error| no_base(error.to_string()))?;
     if !has_image_base(&read_bounded(&config, 64 * 1024)?)? {
