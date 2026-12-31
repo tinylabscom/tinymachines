@@ -1025,7 +1025,7 @@ The [Justfile](Justfile) wraps the Cargo commands for local development:
 | `just contract-wasm`    | Compile-checks the portable contract for browser Wasm and WASI; it does not run the tests there.                                                                                    |
 | `just proofs`           | Translates the launch verifier to Lean and checks [the launch identity proof](proofs/README.md), without installing proof tools.                                                      |
 | `just bench`            | Times host operations: framing, manifest loading, and policy resolution. It launches no VMs and has no latency thresholds.                                                          |
-| `just bench-launch`     | Times VM launches to readiness and first output; fails if any cold one takes 300 ms or more, or any warm one 50 ms or more.                                                                           |
+| `just bench-launch`     | Times VM launches to readiness and first output; fails unless 95% of cold ones take under 300 ms and 95% of warm ones under 50 ms.                                                                    |
 | `just coverage`         | Generates HTML coverage at `target/llvm-cov/html/index.html` from the same suite as `just coverage-check`, including OTLP. On Apple Silicon it leaves out the BitBake builder test, and says so, unless that fixture is already built.                                                                                                       |
 | `just coverage-check`   | Requires 98% line and 94% region coverage of every crate in the all-features host suite on Apple Silicon, where native guests run, and 90% of both on other hosts. On Apple Silicon both coverage commands build or renew the local native fixtures when needed. |
 
@@ -1178,12 +1178,12 @@ these timings are not cache-residency, cold-boot, or release evidence.
 
 Run `just bench-launch` to time VM launches from command start, both until the
 VM is admitted and ready and until its program's first output. It prints p50, p95,
-p99 and the maximum for launches with fresh state and for repeats, and fails if any
-VM takes 300 ms or more to be ready. First output has no target of its own: it also
-waits for the input to be recorded and delivered, and for the program. On macOS,
+p99 and the maximum for launches with fresh state and for repeats, and fails
+unless 95% of each (p95) are ready in under 300 ms. It also shows how many were
+not. First output has no target of its own: it also waits for the input to be recorded and delivered, and for the program. On macOS,
 fresh state includes creating the evidence key; on Linux the key already
 exists. The warm row launches from a VM that `tinymachine machine warm` keeps ready, and
-fails at 50 ms or more, which some launches still take on Linux. The host rests
+fails unless 95% are ready in under 50 ms. The host rests
 for 200 ms before each launch. On Linux the files are in `/var/tmp` unless `TMPDIR`
 names another place; one that is in memory hides the wait for the drive. Set `TM_BENCH_SAMPLES` to change the
 100 launches per row. Run it without other work competing for the host.

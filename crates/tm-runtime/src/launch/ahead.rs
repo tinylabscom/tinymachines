@@ -5,7 +5,7 @@
 //! where it would otherwise have done that work, once its attempt is recorded.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use super::effects::{BaseFile, BaseHead};
@@ -56,6 +56,7 @@ pub struct ReadAhead {
     machine: Mutex<Option<Reading>>,
     /// Whether this launch boots a VM, as far as is known.
     boots: bool,
+    certified: OnceLock<()>,
     #[cfg(target_os = "linux")]
     vmm: Mutex<Option<(LocalBackend, JoinHandle<Vmm>)>>,
 }
@@ -99,6 +100,19 @@ impl ReadAhead {
         #[cfg(not(target_os = "linux"))]
         let _ = backend;
         self
+    }
+
+    /// Wait for [`certified`](Self::certified), to make a new hardware key without
+    /// holding up the launch: such hardware does one thing at a time.
+    pub fn wait_certified(&self) {
+        if cfg!(target_os = "macos") {
+            self.certified.wait();
+        }
+    }
+
+    /// The launch has the certificates it verifies under, or has ended without them.
+    pub fn certified(&self) {
+        let _ = self.certified.set(());
     }
 
     pub(super) fn boots(&self) -> bool {

@@ -100,6 +100,15 @@ mod unix {
     use std::sync::{Mutex, OnceLock, mpsc};
     use std::thread;
 
+    /// Lets the call make its key once the launch ends, however it ends.
+    struct Ended<'a>(&'a crate::ReadAhead);
+
+    impl Drop for Ended<'_> {
+        fn drop(&mut self) {
+            self.0.certified();
+        }
+    }
+
     pub(super) fn run(
         client: &Client,
         request: &LaunchRequest<'_>,
@@ -136,6 +145,7 @@ mod unix {
         let abandon = AtomicBool::new(false);
         let (ready, listening) = mpsc::channel::<(String, PackageDigest)>();
         let call = |listening: mpsc::Receiver<(String, PackageDigest)>| {
+            owner.ahead.wait_certified();
             let signer = signer().inspect_err(|_| abandon.store(true, Ordering::Release))?;
             let _ = key.set(signer.public_key().to_vec());
             let Ok((run_id, host)) = listening.recv() else {
@@ -166,6 +176,7 @@ mod unix {
             let calling = thread::Builder::new()
                 .spawn_scoped(scope, || call(listening))
                 .map_err(Setup)?;
+            let ended = Ended(&owner.ahead);
             // The launch stays on this thread: its processor already runs fast.
             let notify = move |run_id: &str, host| {
                 let _ = ready.send((run_id.to_owned(), host));
@@ -183,6 +194,7 @@ mod unix {
             );
             // A launch that never listened must not leave the call waiting.
             drop(notify);
+            drop(ended);
             let exchange = calling
                 .join()
                 .map_err(|_| Setup(io::Error::other("mailbox call ended without a result")))?;

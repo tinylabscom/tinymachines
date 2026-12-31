@@ -321,6 +321,11 @@ pub(super) fn launch(
     // Why no key could be made to sign the input with, if none could.
     let mut unsigned = None;
     let signer = || {
+        // Beside the launch: holding its log open shares the certificate made for it, or
+        // recording a new key takes the hardware another.
+        let _log = kept
+            .is_none()
+            .then(|| tm_client::OperationLog::open(evidence, owner.evidence_key));
         kept.map_or_else(load, Ok).map_err(|error| {
             let error = error.to_string();
             unsigned = Some(error.clone());

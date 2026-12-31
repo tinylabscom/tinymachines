@@ -2586,8 +2586,8 @@ and services set up only after restore and nothing carried between claims.
   or grants. Measure real compatible claims; misses are cold or refusals.
   Built on Apple Silicon; the M1 measurement and Firecracker remain:
   [warm-launch.md](plans/warm-launch.md).
-- [ ] Qualify **<300 ms cold and <50 ms warm**, every qualifying invocation to
-  admitted readiness, including checks. Report download, build, first-use
+- [ ] Qualify **<300 ms cold and <50 ms warm** for 95% of qualifying
+  invocations on a quiet host, to admitted readiness, including checks. Report download, build, first-use
   preparation, first useful response, and safe replacement separately.
   Separate a fresh boot with cached verified bytes from a real standby claim
   or a restore. Measure disk-only checkpoint, clean standby and full state

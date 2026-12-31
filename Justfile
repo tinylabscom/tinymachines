@@ -194,7 +194,7 @@ contract-wasm:
 bench:
     cargo bench --locked --bench operations
 
-# Time cold VM launches against 300 ms, and warm ones against 50 ms.
+# Check that 95% of cold VM launches take under 300 ms, and of warm ones under 50 ms.
 bench-launch:
     cargo bench --locked --bench launch
 

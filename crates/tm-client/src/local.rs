@@ -178,7 +178,7 @@ impl Evidence {
         private_dir(&keys)?;
         private_dir(&root)?;
         let (key, public, _) = signing_identity(&keys, "evidence", |key, created| {
-            crate::record_operation(&root, key, created).map_err(io::Error::other)
+            tm_audit::order_key_creation(&root, key, created).map_err(io::Error::other)
         })?;
         // Ahead of anything it signs, so no evidence outlives its key.
         order_directory(&keys)?;
@@ -224,7 +224,9 @@ pub fn launch_signer(evidence_root: &Path, evidence_key: &[u8]) -> io::Result<cr
         tracing::info!(operation = ?created, "recording operation");
         // A launch that cannot use its log refuses by itself; the key must
         // still be recorded somewhere.
-        crate::record_operation(evidence_root, evidence_key, created.clone())
+        tm_audit::order_operation(evidence_root, evidence_key, created.clone())
+            // The evidence may be on another drive than the keys, which are synced later.
+            .and_then(|()| Ok(sync_directory(evidence_root)?))
             .or_else(|_| record(created))
     })
 }

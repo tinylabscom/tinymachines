@@ -8,8 +8,8 @@ pub use tm_audit::{
 };
 pub use tm_audit::{MailboxOutcome, MailboxReason};
 pub use tm_audit::{
-    Operation, Operations, order_directory, private_dir_builder, read_operations, record_operation,
-    sync_directory, sync_ordered,
+    Operation, OperationLog, Operations, order_directory, private_dir_builder, read_operations,
+    record_operation, sync_directory, sync_ordered,
 };
 pub use tm_build::rootfs::{MAX_ROOTFS_BYTES, PreparedRootfs};
 pub use tm_build::{
