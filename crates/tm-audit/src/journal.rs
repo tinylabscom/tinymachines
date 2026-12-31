@@ -87,6 +87,12 @@ pub struct AuditJournal {
     signed: Vec<Vec<u8>>,
     /// Every record and chunk entry, of which only the records are kept.
     chain: Chain,
+    /// How many records are in the files of an earlier version instead of the log.
+    outside: usize,
+    /// How many entries the newest [`CHAIN_ROOT`] covers, if there is one.
+    anchored: Option<usize>,
+    /// How many of an interrupted attempt's entries no signature covered on reopening.
+    unsigned: usize,
     /// Empty until the first record is committed.
     initial: Vec<u8>,
     /// How many of the newest records and chunk entries are not yet on disk.
@@ -270,6 +276,9 @@ impl AuditJournal {
             records: Vec::new(),
             signed: Vec::new(),
             chain: Chain::default(),
+            outside: 0,
+            anchored: None,
+            unsigned: 0,
             initial: Vec::new(),
             staged: 0,
             pending: Vec::new(),
@@ -341,19 +350,31 @@ impl AuditJournal {
 
     /// Make everything staged durable, then sign all of it in place of the last
     /// such signature. Chunks after the newest signature are linked, not signed.
+    /// It does nothing if that signature already covers everything.
     ///
     /// # Errors
     /// Refuses an empty journal. After a failure the writer cannot sign
     /// successful closure.
     pub fn sign_chain(&mut self) -> Result<(), Error> {
         let result = self.commit().and_then(|()| {
+            let count = self.chain.count();
+            if self.anchored == Some(count) {
+                return Ok(());
+            }
             let root = self.checkpoint()?;
             let pending = self.dir.join(".pending-root");
-            let mut file = File::create(&pending)?;
+            // A crash may have left one. Nothing is written through whatever is there.
+            match fs::remove_file(&pending) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => {}
+            }
+            let mut file = File::create_new(&pending)?;
             file.write_all(&root)?;
             // A crash leaves the last signature or this one, never part of one.
             crate::sync_ordered(&file)?;
-            Ok(fs::rename(pending, self.dir.join(CHAIN_ROOT))?)
+            fs::rename(pending, self.dir.join(CHAIN_ROOT))?;
+            self.anchored = Some(count);
+            Ok(())
         });
         if result.is_err() {
             self.poisoned = true;
@@ -483,6 +504,10 @@ impl AuditJournal {
         {
             return Err(Error::Integrity);
         }
+        // A record's own signature covers everything before it, as a chain's does.
+        let anchored = prefix.history.anchor.as_ref().map(|root| root.count);
+        let signed = (tail.position + 1).max(anchored.unwrap_or(0));
+        let unsigned = prefix.history.chain.count() - signed;
         // An attempt from an earlier version has no log yet; it continues in one.
         OpenOptions::new()
             .create(true)
@@ -498,6 +523,9 @@ impl AuditJournal {
             records: prefix.history.records,
             signed: prefix.history.signed,
             chain: prefix.history.chain,
+            outside: prefix.outside,
+            anchored,
+            unsigned,
             staged: 0,
             pending: Vec::new(),
             length: prefix.length,
@@ -622,23 +650,12 @@ impl AuditJournal {
     ///
     /// # Errors
     /// An interrupted, unclosed, or unwritable journal cannot produce a receipt.
-    /// Nor can one with stream chunks, or more records than a receipt holds.
     pub fn finish(mut self) -> Result<ExecutionReceipt, Error> {
-        if self.chain.count() != self.signed.len() || self.signed.len() > MAX_RECORDS {
-            return Err(Error::Incomplete);
-        }
         self.commit()?;
         // Give back the zeros left over. Readers accept them, so nothing waits for this.
         open_end(&self.dir.join(LOG), self.length)?.set_len(self.length)?;
         let terminal = self.checkpoint()?;
-        let receipt = receipt::issue(
-            &self.signer,
-            &self.records,
-            &self.signed,
-            &self.initial,
-            &terminal,
-        )?;
-        self.publish("execution.receipt", receipt.as_bytes())?;
+        let receipt = self.publish(&terminal)?;
         crate::sync_directory(&self.dir)?;
         Ok(receipt)
     }
@@ -675,23 +692,81 @@ impl AuditJournal {
         self.finish()
     }
 
-    // Order the inode ahead of its link. The caller makes both durable.
-    fn publish(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+    /// Write the receipt and link it. Its inode is ordered ahead of its link; the
+    /// caller makes both durable.
+    ///
+    /// The log is compressed straight into the file, because it need not fit in memory.
+    /// The summary in front of it signs its digest, so that is written last. Its length
+    /// does not depend on the digest.
+    fn publish(&self, terminal: &[u8]) -> Result<ExecutionReceipt, Error> {
+        let head = |digest| {
+            receipt::head(
+                &self.signer,
+                &self.records,
+                self.chain.count(),
+                self.unsigned,
+                terminal,
+                digest,
+            )
+        };
+        let space = head(Hash::default())?;
         let pending = self.dir.join(".pending");
         let mut file = OpenOptions::new()
             .create_new(true)
+            .read(true)
             .write(true)
             .open(&pending)?;
-        file.write_all(bytes)?;
+        file.write_all(&space)?;
+        let digest = receipt::attach(&self.chain, &|each| self.entries(each), &file);
+        if digest.is_err() {
+            // Nothing was published, so a reader should see what is wrong with the log.
+            let _ = fs::remove_file(&pending);
+        }
+        let head = head(digest?)?;
+        if head.len() != space.len() {
+            return Err(Error::Format);
+        }
+        file.rewind()?;
+        file.write_all(&head)?;
         crate::sync_ordered(&file)?;
-        fs::hard_link(&pending, self.dir.join(name))?;
-        fs::remove_file(pending)
+        fs::hard_link(&pending, self.dir.join("execution.receipt"))?;
+        fs::remove_file(pending)?;
+        Ok(ExecutionReceipt::published(file))
+    }
+
+    /// Give `each` every committed entry, oldest first, as the disk holds it.
+    fn entries(&self, each: &mut dyn FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error> {
+        for record in &self.signed[..self.outside] {
+            each(record)?;
+        }
+        let log = open(&self.dir.join(LOG))?;
+        // The log begins with the first root, unless an earlier version began the attempt.
+        let mut root = self.outside == 0;
+        let mut end = 0;
+        while end < self.length {
+            let Next::Frame(payload) = next_frame(&log, end)? else {
+                return Err(Error::Integrity);
+            };
+            let mut objects = payload.as_slice();
+            while !objects.is_empty() {
+                let object = wire::take_field(&mut objects)?;
+                if root {
+                    root = false;
+                } else {
+                    each(object)?;
+                }
+            }
+            end += (FRAME_BYTES + payload.len()) as u64;
+        }
+        Ok(())
     }
 }
 
 /// Read up to `size` bytes; fewer means the file ended.
 fn read_up_to(log: &mut impl Read, size: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
+    // A damaged length may ask for more memory than there is.
+    bytes.try_reserve_exact(usize::try_from(size).map_err(io::Error::other)?)?;
     log.take(size).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
@@ -706,6 +781,58 @@ fn rest_is_zero(log: &mut impl BufRead) -> io::Result<bool> {
         let read = bytes.len();
         log.consume(read);
     }
+}
+
+/// What follows a frame of the log.
+#[derive(Eq, PartialEq)]
+enum Next {
+    /// The payload of a whole frame.
+    Frame(Vec<u8>),
+    /// Zeros to the end of the file, or nothing.
+    End,
+    /// Bytes that are no whole frame: their length, their digest and whether anything
+    /// but zeros follows them.
+    Torn(usize, Hash, bool),
+}
+
+/// Read what is at `at`. A writer may be committing meanwhile, so a frame is only torn
+/// once a second read finds the same.
+fn next_frame(log: &File, at: u64) -> Result<Next, Error> {
+    let mut next = read_frame(log, at)?;
+    while matches!(next, Next::Torn(..)) {
+        let again = read_frame(log, at)?;
+        if again == next {
+            break;
+        }
+        next = again;
+    }
+    Ok(next)
+}
+
+/// Nothing read ahead for one frame is used for the next: a writer may have replaced
+/// those zeros since.
+fn read_frame(mut log: &File, at: u64) -> Result<Next, Error> {
+    log.seek(SeekFrom::Start(at))?;
+    let size = read_up_to(&mut log, 4)?;
+    if is_zero(&size) && rest_is_zero(&mut BufReader::new(log))? {
+        return Ok(Next::End);
+    }
+    // A write that never finished can leave its length as zeros, or
+    // short, or right with too little or the wrong bytes after it.
+    let size = size.try_into().map_or(0, u32::from_be_bytes);
+    if size == 0 {
+        return Ok(Next::Torn(0, Hash::default(), false));
+    }
+    let left = log.metadata()?.len().saturating_sub(at + 4);
+    let mut bytes = read_up_to(&mut log, left.min(u64::from(size) + 48))?;
+    if let Some((payload, digest)) = bytes.split_at_checked(size as usize)
+        && wire::sha384(payload).as_bytes()[..] == *digest
+    {
+        bytes.truncate(size as usize);
+        return Ok(Next::Frame(bytes));
+    }
+    let followed = !rest_is_zero(&mut BufReader::new(log))?;
+    Ok(Next::Torn(bytes.len(), wire::sha384(&bytes), followed))
 }
 
 /// Verify the log one frame at a time, after what `history` already holds, and
@@ -730,24 +857,18 @@ fn read_log(
     if !path_present(&path)? {
         return Ok(Some(end));
     }
-    let mut log = BufReader::new(open(&path)?);
+    let log = open(&path)?;
     loop {
-        let size = read_up_to(&mut log, 4)?;
-        if is_zero(&size) && rest_is_zero(&mut log)? {
-            return Ok(Some(end));
-        }
-        // A write that never finished can leave its length as zeros, or
-        // short, or right with too little or the wrong bytes after it.
-        let size = size.try_into().map_or(0, u32::from_be_bytes);
-        let payload = read_up_to(&mut log, size.into())?;
-        let digest = read_up_to(&mut log, 48)?;
-        if payload.is_empty() || wire::sha384(&payload).as_bytes()[..] != digest {
-            let followed = !payload.is_empty() && !rest_is_zero(&mut log)?;
-            if followed || path_present(&dir.join("execution.receipt"))? {
-                return Err(Error::Integrity);
+        let payload = match next_frame(&log, end)? {
+            Next::Frame(payload) => payload,
+            Next::End => return Ok(Some(end)),
+            Next::Torn(_, _, followed) => {
+                if followed || path_present(&dir.join("execution.receipt"))? {
+                    return Err(Error::Integrity);
+                }
+                return Ok(None);
             }
-            return Ok(None);
-        }
+        };
         let mut objects = payload.as_slice();
         while !objects.is_empty() {
             let object = wire::take_field(&mut objects)?;
@@ -805,6 +926,8 @@ struct Prefix {
     initial: VerifiedCheckpoint,
     initial_bytes: Vec<u8>,
     history: History,
+    /// How many records are in files of their own, before the log.
+    outside: usize,
     /// Where the log's last frame ends.
     length: u64,
 }
@@ -815,19 +938,18 @@ struct Prefix {
 /// Refuses bad signatures, file gaps, wrong roots and receipts that omit local records.
 pub fn inspect_journal(attempt_dir: &Path, trust: &[u8]) -> Result<Recovery, Error> {
     let dir = attempt_dir.join("audit");
+    let terminal = dir.join("execution.receipt");
+    // Asked before the log is read: one published after that may cover more of it.
+    let closed = path_present(&terminal)?;
     let Some(prefix) = read_prefix(&dir, trust)? else {
         return Ok(Recovery::Incomplete);
     };
-    let terminal = dir.join("execution.receipt");
-    if !path_present(&terminal)? {
+    if !closed {
         return Ok(Recovery::Incomplete);
     }
-    let receipt = receipt::verify_receipt(
-        &read(&terminal, receipt::MAX_RECEIPT_BYTES as u64)?,
-        trust,
-        Some(&prefix.initial),
-    )?;
-    if prefix.history.signed != receipt.signed_records() {
+    let receipt = receipt::verify_receipt_from(open(&terminal)?, trust, Some(&prefix.initial))?;
+    let log = &prefix.history.chain;
+    if log.count() != receipt.root.count || log.root() != receipt.root.commitment {
         return Err(Error::Integrity);
     }
     Ok(Recovery::Closed(Box::new(receipt)))
@@ -951,6 +1073,7 @@ fn read_prefix(dir: &Path, trust: &[u8]) -> Result<Option<Prefix>, Error> {
             return Err(Error::Integrity);
         }
     }
+    let outside = history.records.len();
     // The log holds the first root, unless an earlier version began the attempt.
     let mut initial_bytes = None;
     let end = read_log(dir, trust, &mut history, &mut initial_bytes)?;
@@ -1010,6 +1133,14 @@ fn read_prefix(dir: &Path, trust: &[u8]) -> Result<Option<Prefix>, Error> {
         initial,
         initial_bytes,
         history,
+        outside,
         length,
     }))
+}
+
+#[cfg(test)]
+#[test]
+fn a_length_that_memory_cannot_hold_is_an_error() {
+    assert!(read_up_to(&mut io::empty(), u64::MAX).is_err());
+    assert_eq!(read_up_to(&mut &b"four"[..], 4).unwrap(), b"four");
 }

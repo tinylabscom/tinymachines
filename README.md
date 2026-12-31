@@ -547,7 +547,7 @@ the runtime records typed observations with `tm-audit` independently of tracing.
 
 A recorded refusal or terminal run publishes
 `<evidence>/<attempt-id>/audit/execution.receipt`: the signed summary and
-complete compressed audit log, with its Merkle commitments and proofs.
+complete compressed audit log, with its signed Merkle root. It has no size limit.
 Verify it without a VM, collector, or network:
 
 ```sh

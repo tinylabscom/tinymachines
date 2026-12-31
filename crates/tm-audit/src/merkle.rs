@@ -21,7 +21,7 @@ fn branch(left: &Hash, right: &Hash) -> Hash {
     sha384_bytes(ctx.finish())
 }
 
-fn sha384_bytes(digest: digest::Digest) -> Hash {
+pub(crate) fn sha384_bytes(digest: digest::Digest) -> Hash {
     let mut hash = [0; 48];
     hash.copy_from_slice(digest.as_ref());
     Hash::from_bytes(hash)
@@ -78,6 +78,7 @@ impl Tree {
 }
 
 /// Returns sibling hashes from leaf to root for a zero-based index.
+#[cfg(test)]
 pub(crate) fn inclusion(leaves: &[Hash], index: usize) -> Option<Vec<Hash>> {
     if index >= leaves.len() {
         return None;
@@ -87,6 +88,7 @@ pub(crate) fn inclusion(leaves: &[Hash], index: usize) -> Option<Vec<Hash>> {
     Some(path)
 }
 
+#[cfg(test)]
 fn inclusion_path(leaves: &[Hash], index: usize, path: &mut Vec<Hash>) {
     if leaves.len() == 1 {
         return;

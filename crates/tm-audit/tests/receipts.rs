@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
 use tm_audit::{
-    Actor, AuditJournal, Backend, Chunk, Direction, Error, Event, InvocationKind,
-    MAX_RECEIPT_BYTES, Machine, MailboxControlDecision, MailboxEvent, MailboxOutcome,
-    MailboxOutput, MailboxPhase, MailboxReason, MailboxRequest, Outcome, Reason, Recovery, Scope,
-    Sender, SignedBy, Stage, audit, inspect_journal, inspect_open_mailbox, verify_checkpoint,
-    verify_receipt,
+    Actor, AuditJournal, Backend, Chunk, Direction, Error, Event, InvocationKind, Machine,
+    MailboxControlDecision, MailboxEvent, MailboxOutcome, MailboxOutput, MailboxPhase,
+    MailboxReason, MailboxRequest, Outcome, Reason, Recovery, Scope, Sender, SignedBy, Stage,
+    StreamTotal, audit, inspect_journal, inspect_open_mailbox, verify_checkpoint, verify_receipt,
+    verify_receipt_from,
 };
 use tm_contract::mailbox::{SignedHeader, SignedOperation};
 use tm_keys::SIGNATURE_LEN;
@@ -167,7 +167,7 @@ fn complete_success_is_bound_to_independently_observed_prefix()
     audit!(writer, Event::Ready, scope)?;
     audit!(writer, Event::GuestPoweredOff, scope)?;
     let receipt = writer.finish()?;
-    let verified = verify_receipt(receipt.as_bytes(), &fixture.public, Some(&prior))?;
+    let verified = verify_receipt(&receipt.bytes()?, &fixture.public, Some(&prior))?;
     assert_eq!(verified.attempt_id(), ID);
     assert_eq!(verified.outcome(), Outcome::ConfirmedStop);
     assert_eq!(verified.scope(), scope);
@@ -192,15 +192,15 @@ fn complete_success_is_bound_to_independently_observed_prefix()
         Recovery::Closed(_)
     ));
 
-    let mut altered = receipt.as_bytes().to_vec();
+    let mut altered = receipt.bytes()?;
     *altered.last_mut().expect("receipt attachment exists") ^= 1;
     assert!(matches!(
         verify_receipt(&altered, &fixture.public, Some(&prior)),
-        Err(Error::Integrity)
+        Err(Error::Format)
     ));
     assert!(
         verify_receipt(
-            &receipt.as_bytes()[..receipt.as_bytes().len() - 3],
+            &receipt.bytes()?[..receipt.bytes()?.len() - 3],
             &fixture.public,
             Some(&prior)
         )
@@ -208,7 +208,7 @@ fn complete_success_is_bound_to_independently_observed_prefix()
     );
     let other = Fixture::new()?;
     assert!(matches!(
-        verify_receipt(receipt.as_bytes(), &other.public, None),
+        verify_receipt(&receipt.bytes()?, &other.public, None),
         Err(Error::Signature)
     ));
 
@@ -239,7 +239,7 @@ fn signed_refusal_is_terminal_but_never_success() -> Result<(), Box<dyn std::err
     writer.append(Event::ApplicationVerified, scope)?;
     writer.append(Event::Refused(refusal), scope)?;
     let receipt = writer.finish()?;
-    let verified = verify_receipt(receipt.as_bytes(), &fixture.public, None)?;
+    let verified = verify_receipt(&receipt.bytes()?, &fixture.public, None)?;
     assert_eq!(verified.outcome(), Outcome::Refused(refusal));
     assert_eq!(verified.machine(), None);
     assert_eq!(verified.events().len(), 3);
@@ -296,7 +296,7 @@ fn separately_trusted_prefix_cannot_be_replaced_by_a_signed_fork()
     let receipt = writer.finish()?;
     assert_ne!(anchor.commitment(), PackageDigest::from_bytes([0; 48]));
     assert!(matches!(
-        verify_receipt(receipt.as_bytes(), &fixture.public, Some(&anchor)),
+        verify_receipt(&receipt.bytes()?, &fixture.public, Some(&anchor)),
         Err(Error::Integrity)
     ));
     assert!(matches!(divergent.finish(), Err(Error::Incomplete)));
@@ -356,7 +356,7 @@ fn model_turn_is_fenced_then_completed_and_recorded_without_content()
         Output(MailboxOutput::Incomplete),
     ];
     let receipt = writer.finish_mailbox(MAILBOX_SCOPE, &observations, MailboxOutcome::Replied)?;
-    let verified = verify_receipt(receipt.as_bytes(), &fixture.public, Some(&anchor))?;
+    let verified = verify_receipt(&receipt.bytes()?, &fixture.public, Some(&anchor))?;
     assert!(verified.events().contains(&Event::Mailbox(ModelFenced)));
     Ok(())
 }
@@ -412,7 +412,7 @@ fn call_receipt_binds_full_correlation_and_body_free_observations()
         Output(MailboxOutput::Incomplete),
     ];
     let receipt = writer.finish_mailbox(MAILBOX_SCOPE, &observations, MailboxOutcome::Replied)?;
-    let verified = verify_receipt(receipt.as_bytes(), &fixture.public, Some(&anchor))?;
+    let verified = verify_receipt(&receipt.bytes()?, &fixture.public, Some(&anchor))?;
     assert_eq!(
         verified.outcome(),
         Outcome::Mailbox(MailboxOutcome::Replied)
@@ -538,7 +538,7 @@ fn mailbox_terminal_receipt_cases() -> Result<(), Box<dyn std::error::Error>> {
         append_mailbox(&mut writer, &[Requested(mailbox_request(kind))])?;
         append_mailbox(&mut writer, &observations)?;
         let receipt = writer.finish()?;
-        let verified = verify_receipt(receipt.as_bytes(), &fixture.public, None)?;
+        let verified = verify_receipt(&receipt.bytes()?, &fixture.public, None)?;
         assert_eq!(verified.outcome(), Outcome::Mailbox(outcome));
         assert_eq!(verified.machine(), None);
     }
@@ -1047,7 +1047,7 @@ fn mailbox_acceptance_batch_is_durable_before_the_separate_dispatch_fence()
         &[],
         MailboxOutcome::Unknown(MailboxReason::Interrupted),
     )?;
-    let verified = verify_receipt(terminal.as_bytes(), &fixture.public, None)?;
+    let verified = verify_receipt(&terminal.bytes()?, &fixture.public, None)?;
     assert_eq!(
         verified.events(),
         [
@@ -1108,7 +1108,7 @@ fn observation_grant_receipt_is_not_an_invocation_outcome() -> Result<(), Box<dy
         };
         writer.append(event.clone(), MAILBOX_SCOPE)?;
         let receipt = writer.finish()?;
-        let verified = verify_receipt(receipt.as_bytes(), &fixture.public, None)?;
+        let verified = verify_receipt(&receipt.bytes()?, &fixture.public, None)?;
         assert_eq!(verified.outcome(), Outcome::MailboxObservation(decision));
         assert_eq!(verified.events(), &[event]);
         assert!(verified.mailbox_request().is_none());
@@ -1125,8 +1125,8 @@ fn observation_grant_receipt_is_not_an_invocation_outcome() -> Result<(), Box<dy
 
 const RECORD_DOMAIN: &[u8] = b"tinymachines/audit/record/v1\0";
 const ROOT_DOMAIN: &[u8] = b"tinymachines/audit/root/v1\0";
-const RECEIPT_DOMAIN: &[u8] = b"tinymachines/audit/receipt/v1\0";
-const MAGIC: &[u8] = b"TMRCPT\x01\0";
+const RECEIPT_DOMAIN: &[u8] = b"tinymachines/audit/receipt/v2\0";
+const MAGIC: &[u8] = b"TMRCPT\x02\0";
 
 impl Fixture {
     // A holder of the enrolled key can sign anything; verification must still refuse nonsense.
@@ -1167,7 +1167,6 @@ fn hash(bytes: &[u8]) -> toml::Value {
 #[derive(Clone)]
 struct Parts {
     summary: toml::Table,
-    initial: Vec<u8>,
     terminal: Vec<u8>,
     attachment: Vec<u8>,
 }
@@ -1178,7 +1177,6 @@ impl Parts {
         let summary = take(&mut rest);
         Self {
             summary: toml::from_str(std::str::from_utf8(&summary[SIGNED..]).unwrap()).unwrap(),
-            initial: take(&mut rest),
             terminal: take(&mut rest),
             attachment: rest.to_vec(),
         }
@@ -1187,7 +1185,6 @@ impl Parts {
     // Re-sign the summary so that its digests match whatever the parts now hold.
     fn join(mut self, fixture: &Fixture) -> Vec<u8> {
         for (field, bytes) in [
-            ("prior_root_digest", &self.initial),
             ("terminal_root_digest", &self.terminal),
             ("attachment_digest", &self.attachment),
         ] {
@@ -1197,15 +1194,18 @@ impl Parts {
         [
             MAGIC,
             &framed(&fixture.sign(RECEIPT_DOMAIN, body.as_bytes())),
-            &framed(&self.initial),
             &framed(&self.terminal),
             &self.attachment,
         ]
         .concat()
     }
 
+    fn set(&mut self, name: &str, value: impl Into<toml::Value>) {
+        self.summary.insert(name.into(), value.into());
+    }
+
     fn records(&self) -> Vec<Vec<u8>> {
-        let journal = tm_contract::frame::decode(&self.attachment).unwrap();
+        let journal = miniz_oxide::inflate::decompress_to_vec_zlib(&self.attachment).unwrap();
         let mut rest = journal.as_slice();
         let mut records = Vec::new();
         while !rest.is_empty() {
@@ -1216,7 +1216,7 @@ impl Parts {
 
     fn attach(&mut self, records: &[Vec<u8>]) {
         let journal: Vec<u8> = records.iter().flat_map(|record| framed(record)).collect();
-        self.attachment = tm_contract::frame::encode(&journal).unwrap();
+        self.attachment = miniz_oxide::deflate::compress_to_vec_zlib(&journal, 1);
     }
 }
 
@@ -1233,7 +1233,7 @@ fn replied_call(fixture: &Fixture) -> Vec<u8> {
         Terminal(MailboxOutcome::Replied),
     ];
     append_mailbox(&mut writer, &history).unwrap();
-    writer.finish().unwrap().as_bytes().to_vec()
+    writer.finish().unwrap().bytes().unwrap()
 }
 
 #[test]
@@ -1247,25 +1247,41 @@ fn receipt_refuses_signed_but_inconsistent_parts() {
     verify_receipt(&rejoined, &fixture.public, None).unwrap();
 
     type Edit = fn(&mut Parts, &Fixture);
-    let cases: [(Edit, &str); 14] = [
+    let cases: [(Edit, Error); 21] = [
+        (|p, _| p.set("version", 1), Error::Format),
+        (|p, _| p.set("count", 0), Error::Format),
+        (|p, _| p.set("count", 8), Error::Integrity),
+        (|p, _| p.set("signed", 0), Error::Format),
+        (|p, _| p.set("signed", 8), Error::Format),
+        // No chunk is there to be unsigned.
+        (|p, _| p.set("signed", 6), Error::Integrity),
+        (|p, _| p.set("attempt", "not an attempt"), Error::Format),
+        (|p, _| p.set("attempt", "0".repeat(32)), Error::Integrity),
         (
-            |p, _| drop(p.summary.insert("version".into(), 2.into())),
-            "format",
+            |p, _| {
+                let outcome = p.summary["outcome"].as_table_mut().unwrap();
+                let reason = outcome["reason"].as_table_mut().unwrap();
+                assert!(reason.insert("kind".into(), "exited".into()).is_some());
+            },
+            Error::Integrity,
         ),
         (
-            |p, _| drop(p.summary.insert("count".into(), 0.into())),
-            "format",
+            |p, _| {
+                let scope = p.summary["scope"].as_table_mut().unwrap();
+                scope.insert("policy".into(), hash(b"another"));
+            },
+            Error::Integrity,
         ),
         (
-            |p, _| drop(p.summary.insert("count".into(), 8.into())),
-            "integrity",
+            |p, _| p.set("machine", toml::Value::try_from(MACHINE).unwrap()),
+            Error::Integrity,
         ),
         (
             |p, _| {
                 let records = p.records();
                 p.attach(&records[..6]);
             },
-            "format",
+            Error::Format,
         ),
         (
             |p, _| {
@@ -1273,27 +1289,31 @@ fn receipt_refuses_signed_but_inconsistent_parts() {
                 records.push(records[6].clone());
                 p.attach(&records);
             },
-            "format",
+            Error::Format,
+        ),
+        (|p, _| p.attachment = b"not zlib".to_vec(), Error::Format),
+        (|p, _| p.terminal = vec![0; 10], Error::Format),
+        (|p, _| p.terminal = vec![0; SIGNED], Error::Signature),
+        (
+            |p, f| p.terminal = f.resign(ROOT_DOMAIN, &p.terminal, "version = 1", "version = 2"),
+            Error::Format,
         ),
         (
-            |p, _| drop(p.summary.insert("position".into(), 0.into())),
-            "integrity",
+            |p, f| {
+                let body = std::str::from_utf8(&p.terminal[SIGNED..]).unwrap();
+                let mut root: toml::Table = toml::from_str(body).unwrap();
+                root.insert("commitment".into(), hash(b"another history"));
+                p.terminal = f.sign(ROOT_DOMAIN, toml::to_string(&root).unwrap().as_bytes());
+            },
+            Error::Integrity,
         ),
-        (|p, _| p.attachment = b"not a frame".to_vec(), "format"),
-        (|p, _| p.initial = vec![0; 10], "format"),
-        (|p, _| p.terminal = vec![0; SIGNED], "signature"),
-        (
-            |p, f| p.initial = f.resign(ROOT_DOMAIN, &p.initial, "version = 1", "version = 2"),
-            "format",
-        ),
-        (|p, _| p.initial.clone_from(&p.terminal), "integrity"),
         (
             |p, f| {
                 let mut records = p.records();
                 records[1] = f.resign(RECORD_DOMAIN, &records[1], "position = 1", "position = 2");
                 p.attach(&records);
             },
-            "integrity",
+            Error::Integrity,
         ),
         // A signed reply without a child exit is not a terminal success.
         (
@@ -1307,9 +1327,10 @@ fn receipt_refuses_signed_but_inconsistent_parts() {
                 records[5] = f.sign(RECORD_DOMAIN, toml::to_string(&record).unwrap().as_bytes());
                 p.attach(&records);
                 p.terminal = f.resign(ROOT_DOMAIN, &p.terminal, "count = 7", "count = 6");
-                p.summary.insert("count".into(), 6.into());
+                p.set("count", 6);
+                p.set("signed", 6);
             },
-            "integrity",
+            Error::Integrity,
         ),
         (
             |p, f| {
@@ -1317,41 +1338,34 @@ fn receipt_refuses_signed_but_inconsistent_parts() {
                 records[0] = f.sign(RECORD_DOMAIN, b"\xff");
                 p.attach(&records);
             },
-            "format",
+            Error::Format,
         ),
     ];
     for (index, (edit, expected)) in cases.into_iter().enumerate() {
         let mut bad = parts.clone();
         edit(&mut bad, &fixture);
         let error = verify(&bad.join(&fixture));
-        let matched = match expected {
-            "format" => matches!(error, Error::Format),
-            "signature" => matches!(error, Error::Signature),
-            _ => matches!(error, Error::Integrity),
-        };
-        assert!(matched, "case {index}: {error:?}");
+        assert_eq!(error.to_string(), expected.to_string(), "case {index}");
     }
 
+    // The same log compressed another way is not what was signed.
+    let mut recompressed = receipt[..receipt.len() - parts.attachment.len()].to_vec();
+    let journal: Vec<u8> = parts.records().iter().flat_map(|r| framed(r)).collect();
+    recompressed.extend(miniz_oxide::deflate::compress_to_vec_zlib(&journal, 0));
+    assert!(matches!(verify(&recompressed), Error::Integrity));
+    // Nor is a signed root other than the one the summary names.
+    let summary = framed(&take(&mut &receipt[MAGIC.len()..]));
+    let other = fixture.resign(ROOT_DOMAIN, &parts.terminal, ID, &"0".repeat(32));
+    let swapped = [MAGIC, &summary, &framed(&other), &parts.attachment].concat();
+    assert!(matches!(verify(&swapped), Error::Integrity));
+
     // Framing refusals before any signature can be checked.
-    let summary_end = MAGIC.len() + 4 + take(&mut &receipt[MAGIC.len()..]).len();
-    let prior_end = summary_end + 4 + parts.initial.len();
-    for end in [0, MAGIC.len(), summary_end, prior_end] {
+    for end in [0, MAGIC.len(), MAGIC.len() + summary.len()] {
         assert!(matches!(verify(&receipt[..end]), Error::Format), "{end}");
     }
-    assert!(matches!(
-        verify(&vec![0; MAX_RECEIPT_BYTES + 1]),
-        Error::Format
-    ));
-    let oversized = [
-        MAGIC,
-        &framed(&vec![
-            0;
-            2 + tm_keys::MAX_SCOPE_LEN
-                + tm_keys::DELEGATED_LEN
-                + 17 * 1024
-        ]),
-    ]
-    .concat();
+    assert!(matches!(verify(b"TMRCPT\x03\0"), Error::Format));
+    // A length that no signed object has is refused before any of it is read.
+    let oversized = [MAGIC, &u32::MAX.to_be_bytes()].concat();
     assert!(matches!(verify(&oversized), Error::Format));
 }
 
@@ -1371,7 +1385,7 @@ fn a_longer_or_foreign_checkpoint_is_not_a_prefix() {
     });
     let anchor = verify_checkpoint(&Parts::split(&long).terminal, &fixture.public).unwrap();
     assert!(matches!(
-        verify_receipt(short.as_bytes(), &fixture.public, Some(&anchor)),
+        verify_receipt(&short.bytes().unwrap(), &fixture.public, Some(&anchor)),
         Err(Error::Integrity)
     ));
 }
@@ -1485,7 +1499,7 @@ fn control_and_failed_launch_receipts_report_their_own_outcome() {
             PackageDigest::of(&fixture.public)
         );
         let receipt = writer.finish().unwrap();
-        let verified = verify_receipt(receipt.as_bytes(), &fixture.public, None).unwrap();
+        let verified = verify_receipt(&receipt.bytes().unwrap(), &fixture.public, None).unwrap();
         assert_eq!(verified.outcome(), outcome);
         assert_eq!(verified.diagnosis().map(|why| why.stage), Some(stage));
     }
@@ -1945,7 +1959,7 @@ fn new_firecracker_receipts_require_and_bind_the_provider() -> Result<(), Box<dy
         writer.append(Event::Ready, scope)?;
         writer.append(Event::GuestPoweredOff, scope)?;
         let receipt = writer.finish()?;
-        let verified = verify_receipt(receipt.as_bytes(), &fixture.public, None)?;
+        let verified = verify_receipt(&receipt.bytes()?, &fixture.public, None)?;
         assert_eq!(verified.machine(), Some(machine));
         assert!(verified.events().contains(&Event::Admitted(machine)));
         assert!(verified.events().contains(&Event::Started(machine)));
@@ -2004,7 +2018,7 @@ fn observations_become_durable_together_with_the_record_that_follows()
     let receipt = writer.finish()?;
     let anchor = verify_checkpoint(&fs::read(fixture.audit("initial.root"))?, &fixture.public)?;
     assert_eq!(anchor.record_count(), 1);
-    let verified = verify_receipt(receipt.as_bytes(), &fixture.public, Some(&anchor))?;
+    let verified = verify_receipt(&receipt.bytes()?, &fixture.public, Some(&anchor))?;
     assert_eq!(verified.outcome(), Outcome::ConfirmedStop);
     assert_eq!(verified.events().len(), 9);
     assert_eq!(commits(&fixture.directory).len(), 3);
@@ -2028,7 +2042,7 @@ fn finishing_makes_staged_observations_durable_and_the_refusal_still_closes()
     )?;
     let receipt = writer.finish()?;
     assert_eq!(commits(&fixture.directory).len(), 1);
-    let verified = verify_receipt(receipt.as_bytes(), &fixture.public, None)?;
+    let verified = verify_receipt(&receipt.bytes()?, &fixture.public, None)?;
     assert_eq!(
         verified.outcome(),
         Outcome::Refused(Reason::ClockUnavailable)
@@ -2348,7 +2362,7 @@ fn a_receipt_names_a_verified_sender_and_holds_no_body() -> Result<(), Box<dyn s
         ],
     )?;
     let receipt = writer.finish()?;
-    let verified = verify_receipt(receipt.as_bytes(), &fixture.public, None)?;
+    let verified = verify_receipt(&receipt.bytes()?, &fixture.public, None)?;
     assert_eq!(verified.mailbox_request(), Some(&request));
     assert_eq!(verified.mailbox_sender(), Some(&sender));
     Ok(())
@@ -2431,7 +2445,7 @@ fn a_control_record_names_its_sender_or_says_the_key_is_unverified()
         let mut writer = fixture.journal()?;
         writer.append(stop(by, decision), MAILBOX_SCOPE)?;
         let receipt = writer.finish()?;
-        let verified = verify_receipt(receipt.as_bytes(), &fixture.public, None)?;
+        let verified = verify_receipt(&receipt.bytes()?, &fixture.public, None)?;
         assert_eq!(verified.mailbox_sender(), shown);
     }
 
@@ -2877,28 +2891,210 @@ fn a_chain_signature_that_cannot_be_kept_ends_the_writer() {
     assert!(matches!(writer.chunk(chunk(1)), Err(Error::Incomplete)));
 }
 
-/// Until receipts can hold them, neither chunks nor a longer log can be sealed.
+/// Give the fenced run of `fixture` the chunks of three streams, and count them.
+fn streamed(writer: &mut AuditJournal, chunks: u64) -> Vec<StreamTotal> {
+    let mut totals = [
+        (Direction::Input, 0),
+        (Direction::Input, 1),
+        (Direction::Stdout, 0),
+    ]
+    .map(|(direction, sender)| StreamTotal {
+        direction,
+        sender,
+        chunks: 0,
+        bytes: 0,
+    });
+    for number in 0..chunks {
+        // An uneven share, so that no two totals are alike.
+        let total = &mut totals[[0, 1, 1, 2, 2, 2][number as usize % 6]];
+        let length = number as u32 % 1000;
+        writer
+            .chunk(Chunk {
+                direction: total.direction,
+                sender: total.sender,
+                length,
+                ..chunk(number)
+            })
+            .unwrap();
+        total.chunks += 1;
+        total.bytes += u64::from(length);
+        if number % 1000 == 999 {
+            writer.sync().unwrap();
+        }
+    }
+    totals.into()
+}
+
+const UNKNOWN: MailboxOutcome = MailboxOutcome::Unknown(MailboxReason::Interrupted);
+
 #[test]
-fn a_log_that_no_receipt_can_hold_is_never_sealed() {
-    let unknown = MailboxOutcome::Unknown(MailboxReason::Interrupted);
+fn a_receipt_totals_each_stream() {
     let fixture = Fixture::new().unwrap();
     let (dir, mut writer) = fenced(&fixture);
-    writer.chunk(chunk(0)).unwrap();
-    writer.sync().unwrap();
-    assert!(matches!(
-        writer.finish_mailbox(MAILBOX_SCOPE, &[], unknown),
-        Err(Error::Incomplete)
-    ));
-    assert!(matches!(
-        AuditJournal::close_interrupted_mailbox(&dir, ID, &fixture.key, MAILBOX_SCOPE),
-        Err(Error::Incomplete)
-    ));
-    assert!(!dir.join("audit/execution.receipt").exists());
+    let totals = streamed(&mut writer, 20);
+    let finished = writer.finish_mailbox(MAILBOX_SCOPE, &[], UNKNOWN).unwrap();
+    let bytes = finished.bytes().unwrap();
     assert_eq!(
-        phase(&dir, &fixture).unwrap(),
-        Some(MailboxPhase::DispatchFenced)
+        fs::read(dir.join("audit/execution.receipt")).unwrap(),
+        bytes
     );
+    let verified = verify_receipt(&bytes, &fixture.public, None).unwrap();
+    assert_eq!(verified.streams(), totals);
+    // The final record is signed, and it covers every chunk before it.
+    assert_eq!(verified.unsigned_tail(), 0);
+    // A chunk is no record.
+    assert_eq!(verified.events().len(), 4);
+    assert_eq!(verified.record_bodies().len(), 4);
+    let Recovery::Closed(closed) = inspect_journal(&dir, &fixture.public).unwrap() else {
+        panic!("a finished attempt is closed");
+    };
+    assert_eq!(closed.streams(), totals);
+}
 
+#[test]
+fn a_receipt_of_a_hundred_thousand_chunks_verifies() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    let totals = streamed(&mut writer, 100_000);
+    writer.finish_mailbox(MAILBOX_SCOPE, &[], UNKNOWN).unwrap();
+    let receipt = fs::File::open(dir.join("audit/execution.receipt")).unwrap();
+    let verified = verify_receipt_from(receipt, &fixture.public, None).unwrap();
+    assert_eq!(verified.streams(), totals);
+    assert_eq!(verified.outcome(), Outcome::Mailbox(UNKNOWN));
+}
+
+#[test]
+fn a_truncated_or_altered_stream_receipt_is_refused() {
+    let fixture = Fixture::new().unwrap();
+    let (_, mut writer) = fenced(&fixture);
+    streamed(&mut writer, 50);
+    let receipt = writer
+        .finish_mailbox(MAILBOX_SCOPE, &[], UNKNOWN)
+        .unwrap()
+        .bytes()
+        .unwrap();
+    let verify = |bytes: &[u8]| verify_receipt(bytes, &fixture.public, None);
+    verify(&receipt).unwrap();
+    for end in (0..receipt.len()).step_by(331).chain([receipt.len() - 1]) {
+        assert!(
+            matches!(verify(&receipt[..end]), Err(Error::Format)),
+            "{end}"
+        );
+    }
+    // Every byte of the last block, whose padding bits no decompressor reads, and some
+    // of the rest.
+    for at in (0..receipt.len())
+        .step_by(331)
+        .chain(receipt.len() - 64..receipt.len())
+    {
+        for bit in 0..8 {
+            let mut altered = receipt.clone();
+            altered[at] ^= 1 << bit;
+            assert!(verify(&altered).is_err(), "bit {bit} of byte {at}");
+        }
+    }
+    assert!(matches!(
+        verify(&[&receipt[..], &[0]].concat()),
+        Err(Error::Format)
+    ));
+}
+
+#[test]
+fn a_known_checkpoint_must_be_a_prefix() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    let mut known = vec![fs::read(dir.join("audit/initial.root")).unwrap()];
+    for number in 0..10 {
+        writer.chunk(chunk(number)).unwrap();
+        writer.sign_chain().unwrap();
+        known.push(fs::read(dir.join("audit/chain.root")).unwrap());
+    }
+    let receipt = writer.finish_mailbox(MAILBOX_SCOPE, &[], UNKNOWN).unwrap();
+    let receipt = receipt.bytes().unwrap();
+    let verify = |root: &[u8], trust: &[u8]| {
+        let known = verify_checkpoint(root, trust).unwrap();
+        verify_receipt(&receipt, &fixture.public, Some(&known))
+    };
+    for root in &known {
+        verify(root, &fixture.public).unwrap();
+    }
+    let foreign = |fixture: &Fixture, root: &[u8]| {
+        let body = std::str::from_utf8(&root[SIGNED..]).unwrap();
+        let mut root: toml::Table = toml::from_str(body).unwrap();
+        root.insert("commitment".into(), hash(b"another history"));
+        fixture.sign(ROOT_DOMAIN, toml::to_string(&root).unwrap().as_bytes())
+    };
+    // Another history with this attempt's name, and this one signed by another key.
+    let stranger = Fixture::new().unwrap();
+    let body = &known[4][SIGNED..];
+    for (root, trust) in [
+        (foreign(&fixture, &known[4]), &fixture.public),
+        (
+            fixture.resign(ROOT_DOMAIN, &known[4], ID, &"0".repeat(32)),
+            &fixture.public,
+        ),
+        (
+            fixture.resign(ROOT_DOMAIN, &known[4], "count = 7", "count = 100"),
+            &fixture.public,
+        ),
+        (stranger.sign(ROOT_DOMAIN, body), &stranger.public),
+    ] {
+        assert!(matches!(verify(&root, trust), Err(Error::Integrity)));
+    }
+}
+
+/// A receipt that cannot be read is not called malformed.
+#[test]
+fn an_unreadable_receipt_is_a_filesystem_error() {
+    let fixture = Fixture::new().unwrap();
+    let writer_only = fs::File::create(fixture.directory.join("receipt")).unwrap();
+    assert!(matches!(
+        verify_receipt_from(writer_only, &fixture.public, None),
+        Err(Error::Io(_))
+    ));
+}
+
+#[test]
+fn a_receipt_says_how_far_a_signature_reached_before_a_crash() {
+    // Without its newest signature, everything since the last record is unsigned.
+    for (keep_root, unsigned) in [(true, 3), (false, 8)] {
+        let fixture = Fixture::new().unwrap();
+        let (dir, mut writer) = fenced(&fixture);
+        streamed(&mut writer, 5);
+        writer.sign_chain().unwrap();
+        for number in 5..8 {
+            writer.chunk(chunk(number)).unwrap();
+        }
+        writer.sync().unwrap();
+        drop(writer);
+        if !keep_root {
+            fs::remove_file(dir.join("audit/chain.root")).unwrap();
+        }
+        let receipt =
+            AuditJournal::close_interrupted_mailbox(&dir, ID, &fixture.key, MAILBOX_SCOPE).unwrap();
+        let verified = verify_receipt(&receipt.bytes().unwrap(), &fixture.public, None).unwrap();
+        assert_eq!(verified.unsigned_tail(), unsigned);
+        let chunks: u64 = verified.streams().iter().map(|total| total.chunks).sum();
+        assert_eq!(chunks, 8);
+        assert!(matches!(
+            inspect_journal(&dir, &fixture.public).unwrap(),
+            Recovery::Closed(_)
+        ));
+    }
+    // A record is signed too, and covers the chunks before it.
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    streamed(&mut writer, 5);
+    append_mailbox(&mut writer, &[MailboxEvent::Delivered]).unwrap();
+    drop(writer);
+    let receipt =
+        AuditJournal::close_interrupted_mailbox(&dir, ID, &fixture.key, MAILBOX_SCOPE).unwrap();
+    let verified = verify_receipt(&receipt.bytes().unwrap(), &fixture.public, None).unwrap();
+    assert_eq!(verified.unsigned_tail(), 0);
+}
+
+#[test]
+fn more_than_thirty_two_signed_records_are_sealed() {
     let fixture = Fixture::new().unwrap();
     let dir = fixture.directory.join(ID);
     fs::create_dir(&dir).unwrap();
@@ -2910,14 +3106,160 @@ fn a_log_that_no_receipt_can_hold_is_never_sealed() {
             AuditJournal::reauthorize_mailbox(&dir, ID, &fixture.key, MAILBOX_SCOPE, epoch)
                 .unwrap();
     }
-    append_mailbox(&mut writer, &[MailboxEvent::DispatchFenced]).unwrap();
+    // Cancelled before it was ever dispatched.
+    let cancelled = MailboxEvent::Terminal(MailboxOutcome::Cancelled);
+    append_mailbox(&mut writer, &[cancelled]).unwrap();
+    let receipt = writer.finish().unwrap().bytes().unwrap();
+    let verified = verify_receipt(&receipt, &fixture.public, None).unwrap();
     assert_eq!(
-        phase(&dir, &fixture).unwrap(),
-        Some(MailboxPhase::DispatchFenced)
+        verified.outcome(),
+        Outcome::Mailbox(MailboxOutcome::Cancelled)
     );
+    assert_eq!(verified.events().len(), 2 + 32 + 1);
+    assert_eq!(verified.unsigned_tail(), 0);
     assert!(matches!(
-        writer.finish_mailbox(MAILBOX_SCOPE, &[], unknown),
-        Err(Error::Incomplete)
+        inspect_journal(&dir, &fixture.public).unwrap(),
+        Recovery::Closed(_)
+    ));
+}
+
+/// The writer signed what it wrote, so it never seals anything else.
+#[test]
+fn a_log_changed_before_it_is_sealed_gets_no_receipt() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    streamed(&mut writer, 5);
+    writer.sync().unwrap();
+    let log = dir.join("audit/journal.audit");
+    let mut payloads = commits(&dir);
+    let chunks = payloads.last_mut().unwrap();
+    // The last chunk's digest: nothing after it names it, and its frame is whole.
+    let at = chunks.len() - 48 - 1;
+    chunks[at] ^= 1;
+    let frames: Vec<u8> = payloads.iter().flat_map(|p| commit(p)).collect();
+    assert_eq!(frames.len(), written(&log).len());
+    fs::write(&log, frames).unwrap();
+    assert!(matches!(
+        writer.finish_mailbox(MAILBOX_SCOPE, &[], UNKNOWN),
+        Err(Error::Integrity)
     ));
     assert!(!dir.join("audit/execution.receipt").exists());
+    // The final record is linked to what the writer wrote, so a reader sees the damage.
+    assert!(matches!(
+        inspect_journal(&dir, &fixture.public),
+        Err(Error::Integrity)
+    ));
+}
+
+#[test]
+fn a_receipt_for_another_log_does_not_close_this_one() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    streamed(&mut writer, 5);
+    writer.sync().unwrap();
+    let log = dir.join("audit/journal.audit");
+    let shorter = fs::read(&log).unwrap();
+    writer.finish_mailbox(MAILBOX_SCOPE, &[], UNKNOWN).unwrap();
+    // Both are genuine, but the receipt covers a record that this log lacks.
+    fs::write(&log, shorter).unwrap();
+    assert!(matches!(
+        inspect_journal(&dir, &fixture.public),
+        Err(Error::Integrity)
+    ));
+}
+
+#[test]
+fn only_the_chain_signature_catches_a_relinked_change() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    for number in 0..4 {
+        writer.chunk(chunk(number)).unwrap();
+    }
+    writer.sign_chain().unwrap();
+    drop(writer);
+    let mut payloads = commits(&dir);
+    let chunks = payloads.last_mut().unwrap();
+    // Change the second chunk's digest, then link everything after it to the change.
+    chunks[4 + CHUNK_LEN + 4 + 18] ^= 1;
+    for at in 2..4 {
+        let (before, entry) = chunks.split_at_mut(at * (4 + CHUNK_LEN));
+        let previous = PackageDigest::of(&before[before.len() - CHUNK_LEN..]);
+        entry[4 + CHUNK_LEN - 48..4 + CHUNK_LEN].copy_from_slice(previous.as_bytes());
+    }
+    let frames: Vec<u8> = payloads.iter().flat_map(|p| commit(p)).collect();
+    fs::write(dir.join("audit/journal.audit"), frames).unwrap();
+    assert!(matches!(phase(&dir, &fixture), Err(Error::Integrity)));
+    // Without it nothing shows the change, so the receipt calls the chunks unsigned.
+    fs::remove_file(dir.join("audit/chain.root")).unwrap();
+    assert!(phase(&dir, &fixture).unwrap().is_some());
+    let receipt =
+        AuditJournal::close_interrupted_mailbox(&dir, ID, &fixture.key, MAILBOX_SCOPE).unwrap();
+    let verified = verify_receipt(&receipt.bytes().unwrap(), &fixture.public, None).unwrap();
+    assert_eq!(verified.unsigned_tail(), 4);
+}
+
+#[test]
+fn a_chain_is_not_signed_again_until_something_is_added() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    let root = dir.join("audit/chain.root");
+    writer.chunk(chunk(0)).unwrap();
+    writer.sign_chain().unwrap();
+    let first = fs::read(&root).unwrap();
+    // Every signature differs, even over the same root.
+    writer.sign_chain().unwrap();
+    assert_eq!(fs::read(&root).unwrap(), first);
+    writer.chunk(chunk(1)).unwrap();
+    writer.sign_chain().unwrap();
+    let second = fs::read(&root).unwrap();
+    assert_ne!(second, first);
+    append_mailbox(&mut writer, &[MailboxEvent::Delivered]).unwrap();
+    writer.sign_chain().unwrap();
+    assert_ne!(fs::read(&root).unwrap(), second);
+    // An empty log still has nothing to sign.
+    let fixture = Fixture::new().unwrap();
+    assert!(matches!(
+        fixture.journal().unwrap().sign_chain(),
+        Err(Error::Incomplete)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_chain_signature_is_never_written_through_a_link() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    let victim = fixture.directory.join("victim");
+    let pending = dir.join("audit/.pending-root");
+    fs::write(&victim, b"untouched").unwrap();
+    std::os::unix::fs::symlink(&victim, &pending).unwrap();
+    writer.sign_chain().unwrap();
+    assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+    let root = dir.join("audit/chain.root");
+    assert!(fs::symlink_metadata(&root).unwrap().is_file());
+    // What cannot be removed ends the writer.
+    fs::create_dir(&pending).unwrap();
+    writer.chunk(chunk(0)).unwrap();
+    assert!(matches!(writer.sign_chain(), Err(Error::Io(_))));
+    assert!(matches!(writer.sync(), Err(Error::Incomplete)));
+}
+
+#[test]
+fn a_reader_of_a_live_log_never_sees_damage() {
+    let fixture = Fixture::new().unwrap();
+    let (dir, mut writer) = fenced(&fixture);
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(move || {
+            for number in 0..400 {
+                writer.chunk(chunk(number)).unwrap();
+                writer.sync().unwrap();
+            }
+        });
+        while !writing.is_finished() {
+            assert_eq!(
+                phase(&dir, &fixture).unwrap(),
+                Some(MailboxPhase::DispatchFenced)
+            );
+        }
+    });
 }

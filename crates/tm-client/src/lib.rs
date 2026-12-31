@@ -3,8 +3,8 @@
 use std::path::Path;
 
 pub use tm_audit::{
-    ExecutionReceipt, MAX_RECEIPT_BYTES, Recovery as AttemptEvidence, VerifiedCheckpoint,
-    VerifiedReceipt, valid_attempt_id,
+    ExecutionReceipt, Recovery as AttemptEvidence, VerifiedCheckpoint, VerifiedReceipt,
+    valid_attempt_id,
 };
 pub use tm_audit::{MailboxOutcome, MailboxReason};
 pub use tm_audit::{
@@ -52,7 +52,7 @@ pub use tm_runtime::boot::{
 };
 pub use tm_runtime::config::{LoadError, LoadedWorkload};
 #[doc(hidden)]
-pub use tm_runtime::input::read_bounded;
+pub use tm_runtime::input::{open_regular, read_bounded};
 pub use tm_runtime::launch::{
     BackendProfile, ColdRun, ColdRunError, ExecutionPlan, FirecrackerSandbox, LaunchRequest,
     LaunchTrust, LocalBackend, LocalPolicy, LocalRun, ReadAhead, Readiness, ReadinessRefusal,
@@ -615,31 +615,31 @@ impl Client {
     /// A Cast acceptance does not create a terminal receipt until it closes.
     ///
     /// # Errors
-    /// Refuses missing, oversized, non-mailbox, or unauthenticated receipts.
+    /// Refuses missing, non-mailbox, or unauthenticated receipts.
     pub fn read_mailbox_receipt(
         &self,
         path: &Path,
         trusted_key: &[u8],
     ) -> Result<VerifiedReceipt, tm_audit::Error> {
-        let bytes = read_bounded(path, MAX_RECEIPT_BYTES)?;
-        let verified = self.verify_execution_receipt(&bytes, trusted_key, None)?;
+        let (file, _) = open_regular(path, u64::MAX)?;
+        let verified = self.verify_execution_receipt(file, trusted_key, None)?;
         if verified.mailbox_request().is_none() {
             return Err(tm_audit::Error::Format);
         }
         Ok(verified)
     }
 
-    /// Verify a complete receipt without consulting runtime state or telemetry.
+    /// Verify a complete receipt of any size, as it is read, without consulting runtime state or telemetry.
     ///
     /// # Errors
     /// Refuses missing, tampered, or untrusted evidence and incompatible checkpoints.
     pub fn verify_execution_receipt(
         &self,
-        bytes: &[u8],
+        receipt: impl std::io::Read,
         trusted_key: &[u8],
         known_prefix: Option<&VerifiedCheckpoint>,
     ) -> Result<VerifiedReceipt, tm_audit::Error> {
-        tm_audit::verify_receipt(bytes, trusted_key, known_prefix)
+        tm_audit::verify_receipt_from(receipt, trusted_key, known_prefix)
     }
 
     /// Authenticate a separately acquired audit checkpoint for use as a trusted prefix.

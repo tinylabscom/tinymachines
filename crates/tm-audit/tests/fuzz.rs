@@ -30,13 +30,13 @@ fn a_mutated_receipt_never_verifies() -> Result<(), Box<dyn std::error::Error>> 
     };
     journal.append(Event::Requested, scope)?;
     journal.append(Event::Refused(Reason::ApplicationUnavailable), scope)?;
-    let receipt = journal.finish()?;
+    let receipt = journal.finish()?.bytes()?;
     fs::remove_dir_all(directory)?;
 
-    verify_receipt(receipt.as_bytes(), public, None)?;
-    fuzz(receipt.as_bytes(), |bytes| {
+    verify_receipt(&receipt[..], public, None)?;
+    fuzz(&receipt[..], |bytes| {
         assert!(
-            verify_receipt(bytes, public, None).is_err() || bytes == receipt.as_bytes(),
+            verify_receipt(bytes, public, None).is_err() || bytes == &receipt[..],
             "forged: {bytes:?}"
         );
     });

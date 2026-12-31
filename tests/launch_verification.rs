@@ -196,12 +196,8 @@ impl Fixture {
             &fs::read(audit.join("initial.root"))?,
             &self.evidence_key.public,
         )?;
-        assert_eq!(
-            fs::read(audit.join("execution.receipt"))?,
-            receipt.as_bytes()
-        );
-        let verified =
-            verify_receipt(receipt.as_bytes(), &self.evidence_key.public, Some(&anchor))?;
+        assert_eq!(fs::read(audit.join("execution.receipt"))?, receipt.bytes()?);
+        let verified = verify_receipt(&receipt.bytes()?, &self.evidence_key.public, Some(&anchor))?;
         assert_eq!(verified.attempt_id(), attempt_id);
         assert!(matches!(verified.outcome(), Outcome::Refused(_)));
         assert_eq!(verified.machine(), None);

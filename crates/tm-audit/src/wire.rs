@@ -1,14 +1,16 @@
 //! Exact, versioned evidence objects. Signing does not reserialize input bytes.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use tm_contract::mailbox::SignedOperation;
 use tm_package::PackageDigest;
 
 use crate::merkle::{self, Hash, Tree};
-use crate::{Error, Event, MailboxControlDecision, MailboxEvent, Scope, chunk, mailbox};
+use crate::{Direction, Error, Event, MailboxControlDecision, MailboxEvent, Scope, chunk, mailbox};
 
 pub(crate) const VERSION: u32 = 1;
-/// The most records a receipt, or an attempt from before `journal.audit`, can hold.
+/// The most records a version 1 receipt, or an attempt from before `journal.audit`, can hold.
 pub(crate) const MAX_RECORDS: usize = 32;
 pub(crate) const MAX_OBJECT: usize = 16 * 1024;
 /// A tag byte, a scope, the longest evidence signature and the object itself.
@@ -17,6 +19,7 @@ pub(crate) const MAX_SIGNED_OBJECT: usize =
 pub(crate) const RECORD_DOMAIN: &[u8] = b"tinymachines/audit/record/v1\0";
 pub(crate) const ROOT_DOMAIN: &[u8] = b"tinymachines/audit/root/v1\0";
 pub(crate) const RECEIPT_DOMAIN: &[u8] = b"tinymachines/audit/receipt/v1\0";
+pub(crate) const STREAM_RECEIPT_DOMAIN: &[u8] = b"tinymachines/audit/receipt/v2\0";
 
 /// A signing key and the attempt (or log) its hardware certificate may vouch for.
 pub(crate) struct Signer(tm_keys::Signer, String);
@@ -146,7 +149,7 @@ impl Scoped for Root {
     }
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Root {
     pub version: u32,
@@ -293,6 +296,8 @@ pub(crate) struct History {
     pub chain: Chain,
     /// The newest signature over the entries, which must reach and match it.
     pub anchor: Option<Root>,
+    /// How many chunks each stream and sender had, and their bytes.
+    pub streams: BTreeMap<(Direction, u32), (u64, u64)>,
 }
 
 impl History {
@@ -302,11 +307,19 @@ impl History {
             return self.record(bytes, trust);
         }
         // Nothing signs a chunk by itself: the next record or root covers it.
-        let (_, predecessor) = chunk::decode(bytes).ok_or(Error::Format)?;
+        let (chunk, predecessor) = chunk::decode(bytes).ok_or(Error::Format)?;
         if self.chain.last() != Some(predecessor) {
             return Err(Error::Integrity);
         }
         check_chunk(&self.records)?;
+        let (chunks, bytes_held) = self
+            .streams
+            .entry((chunk.direction, chunk.sender))
+            .or_default();
+        *chunks += 1;
+        *bytes_held = bytes_held
+            .checked_add(chunk.length.into())
+            .ok_or(Error::Integrity)?;
         self.extend(bytes)
     }
 

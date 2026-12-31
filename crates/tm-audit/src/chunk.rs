@@ -11,7 +11,7 @@ pub(crate) const CHUNK_TAG: u8 = 2;
 pub(crate) const CHUNK_LEN: usize = 1 + 1 + 4 + 8 + 4 + 48 + 48;
 
 /// Which of a program's streams a chunk belongs to.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Direction {
     /// Standard input.
     Input,

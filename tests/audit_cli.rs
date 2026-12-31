@@ -7,9 +7,32 @@ use std::process::{Command, Output};
 use aws_lc_rs::digest::{SHA384, digest};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
-use tm_audit::{AuditJournal, Event, Reason, Scope};
+use tm_audit::{
+    AuditJournal, Chunk, Direction, Event, InvocationKind, MailboxEvent, MailboxRequest, Reason,
+    Scope,
+};
+use tm_package::PackageDigest;
 
 struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let rng = SystemRandom::new();
+        let mut nonce = [0; 16];
+        rng.fill(&mut nonce)
+            .map_err(|_| "audit CLI test entropy unavailable")?;
+        let path =
+            std::env::temp_dir().join(format!("tm-audit-cli-{:032x}", u128::from_ne_bytes(nonce)));
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        Ok(Scratch(path))
+    }
+}
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -45,20 +68,7 @@ fn verify(
 #[test]
 fn offline_cli_verifies_complete_scope_and_rejects_tampering()
 -> Result<(), Box<dyn std::error::Error>> {
-    let rng = SystemRandom::new();
-    let mut nonce = [0; 16];
-    rng.fill(&mut nonce)
-        .map_err(|_| "audit CLI test entropy unavailable")?;
-    let path =
-        std::env::temp_dir().join(format!("tm-audit-cli-{:032x}", u128::from_ne_bytes(nonce)));
-    let mut builder = DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&path)?;
-    let scratch = Scratch(path);
+    let scratch = Scratch::new()?;
     let pair =
         PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).map_err(|_| "test key generation failed")?;
     let key = pair.to_pkcs8v1().map_err(|_| "test key export failed")?;
@@ -104,7 +114,7 @@ fn offline_cli_verifies_complete_scope_and_rejects_tampering()
         "0".repeat(96)
     )));
     assert!(!stdout.contains("predecessor = ["));
-    assert_eq!(fs::read(&file)?, receipt.as_bytes());
+    assert_eq!(fs::read(&file)?, receipt.bytes()?);
 
     let json = verify(&trust, &file, &prior, true, true)?;
     assert!(json.status.success() && json.stderr.is_empty(), "{json:?}");
@@ -113,6 +123,7 @@ fn offline_cli_verifies_complete_scope_and_rejects_tampering()
     assert_eq!(result["outcome"]["kind"], "refused");
     assert_eq!(result["outcome"]["reason"], "application_unavailable");
     assert_eq!(result["record_count"], 2);
+    assert_eq!(result["unsigned_tail"], 0);
     assert_eq!(result["records"][0]["position"], 0);
     assert_eq!(result["records"][1]["event"]["kind"], "refused");
     assert_eq!(
@@ -124,7 +135,7 @@ fn offline_cli_verifies_complete_scope_and_rejects_tampering()
     let summary: serde_json::Value = serde_json::from_slice(&summary.stdout)?;
     assert!(summary.get("records").is_none());
 
-    let mut bytes = receipt.as_bytes().to_vec();
+    let mut bytes = receipt.bytes()?;
     bytes.pop();
     let tampered = scratch.0.join("truncated.receipt");
     fs::write(&tampered, bytes)?;
@@ -137,5 +148,64 @@ fn offline_cli_verifies_complete_scope_and_rejects_tampering()
     assert!(
         String::from_utf8_lossy(&denied.stderr).contains("expected a raw ML-DSA-87 public key")
     );
+    Ok(())
+}
+
+#[test]
+fn offline_cli_says_which_chunks_a_crash_left_unsigned() -> Result<(), Box<dyn std::error::Error>> {
+    let id = "f9459c62e6fa602bdfce97707573d9ed";
+    let scratch = Scratch::new()?;
+    let dir = scratch.0.join(id);
+    fs::create_dir(&dir)?;
+    let pair =
+        PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).map_err(|_| "test key generation failed")?;
+    let key = pair.to_pkcs8v1().map_err(|_| "test key export failed")?;
+    let digest = PackageDigest::of(b"fixture");
+    let scope = Scope {
+        expected_application: digest,
+        application: Some(digest),
+        expected_boot_bundle: Some(digest),
+        boot_bundle: Some(digest),
+        policy: Some(digest),
+    };
+    let request = MailboxRequest {
+        workload_id: [4; 16],
+        original_epoch: 1,
+        current_epoch: 1,
+        message_id: [5; 16],
+        sender: None,
+        kind: InvocationKind::Run,
+        verified_run: Some(digest),
+        origin_attempt: None,
+    };
+    let mut audit = AuditJournal::create(&dir, id, key.as_ref())?;
+    audit.commit_mailbox(request, None, scope)?;
+    audit.append(Event::Mailbox(MailboxEvent::DispatchFenced), scope)?;
+    for number in 0..3 {
+        audit.chunk(Chunk {
+            direction: Direction::Input,
+            sender: 0,
+            number,
+            length: 5,
+            digest,
+        })?;
+        if number == 0 {
+            audit.sign_chain()?;
+        }
+    }
+    audit.sync()?;
+    drop(audit);
+    AuditJournal::close_interrupted_mailbox(&dir, id, key.as_ref(), scope)?;
+
+    let trust = scratch.0.join("enrolled-key");
+    fs::write(&trust, pair.public_key().as_ref())?;
+    let file = dir.join("audit/execution.receipt");
+    let prior = dir.join("audit/chain.root");
+    let shown = verify(&trust, &file, &prior, false, false)?;
+    assert!(shown.status.success(), "{shown:?}");
+    assert!(std::str::from_utf8(&shown.stdout)?.contains("last 2 stream chunks were never signed"));
+    let json = verify(&trust, &file, &prior, false, true)?;
+    let result: serde_json::Value = serde_json::from_slice(&json.stdout)?;
+    assert_eq!(result["unsigned_tail"], 2);
     Ok(())
 }
