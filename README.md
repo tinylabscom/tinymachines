@@ -1089,7 +1089,7 @@ does not wait behind pull requests. **Linux coverage** always uses GitHub's, wit
 access to `/dev/kvm` and unprivileged user namespaces switched on for the job.
 Each of our runners needs a C and
 C++ compiler, CMake, curl and git, and a service that runs as an ordinary user:
-the jobs on them refuse root. The workflows keep its own Rust, Go and crate downloads
+the jobs on them refuse root. The workflows keep their own Rust, Go and crate downloads
 in the runner's tool cache. If the runners are down, set the repository Actions
 variable `TM_LINUX_RUNNER` to `"ubuntu-24.04"`, quotes included, to use GitHub's
 instead. The warning below about unreviewed branch code applies to these machines
