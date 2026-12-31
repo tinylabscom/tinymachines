@@ -12,8 +12,8 @@ use std::num::NonZeroU32;
 use tm_client::{
     BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalPolicy, LocalRun, MAX_KEY_BYTES,
     MachineFile, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
-    ProgramSelection, SealedMachine, TrustSource, add_pack, add_published_pack, choose_word,
-    claimed_applications, pack_names, read_bounded,
+    ProgramSelection, SOFTWARE_MEMORY_MIB, SealedMachine, TrustSource, add_pack,
+    add_published_pack, choose_word, claimed_applications, pack_names, read_bounded,
 };
 
 use super::reply::read_input;
@@ -165,7 +165,7 @@ pub(super) fn run(
             ..BuildOverrides::default()
         },
     )?;
-    refuse_unused_memory(memory_mib, &built.machine)?;
+    check_memory(memory_mib, &built.machine)?;
     launch_built(
         |dir| kept(built.machine, dir),
         built.model_credential,
@@ -203,14 +203,23 @@ pub(super) fn run_words(
             ..ProgramSelection::default()
         },
     )?;
-    refuse_unused_memory(memory_mib, &built)?;
+    check_memory(memory_mib, &built)?;
     launch_built(|dir| kept(built, dir), None, &config, input, output)
 }
 
-/// A machine without a software disk boots one size only.
-fn refuse_unused_memory(memory: Option<NonZeroU32>, built: &SealedMachine) -> Result<(), Error> {
-    if memory.is_some() && !built.has_software_disk() {
+/// The launch of a fresh build takes its ceiling from the build, so what a
+/// project or a pack asks for must not pass the default without the user's say.
+fn check_memory(asked: Option<NonZeroU32>, built: &SealedMachine) -> Result<(), Error> {
+    if asked.is_some() && !built.has_software_disk() {
         return Err("only a machine with a software disk takes --memory-mib".into());
+    }
+    let wanted = built.launch_memory_mib();
+    if asked.is_none() && wanted > SOFTWARE_MEMORY_MIB {
+        return Err(format!(
+            "this machine asks for {wanted} MiB; to give it that much, \
+             run again with --memory-mib {wanted}"
+        )
+        .into());
     }
     Ok(())
 }

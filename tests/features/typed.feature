@@ -104,6 +104,11 @@ Scenario: run takes the memory size when it builds with a software disk
   When I run "machine run --config owner/owner-build.toml --pack typed --memory-mib 768 hello --input input"
   Then it succeeds
   And the output contains "more than 600 MiB"
+  # A project is not trusted to take more than the default on its own say.
+  Given the project "hello" asks for "768" MiB
+  When I run "machine run --config owner/owner-build.toml --pack typed hello --input input"
+  Then it is refused
+  And the output contains "run again with --memory-mib 768"
 
 @macos
 Scenario: run refuses a memory size for a build without a software disk

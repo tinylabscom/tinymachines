@@ -905,6 +905,14 @@ impl World {
                     )?;
                 }
             }
+            "the project \"\" asks for \"\" MiB" => {
+                let name = format!("{}/tinymachine.toml", value(0)?);
+                let asked = format!("memory_mib = {}", value(1)?);
+                let project = self.read(&name)?;
+                assert!(project.contains("memory_mib = 128"), "{project}");
+                let project = project.replace("memory_mib = 128", &asked);
+                self.write(&name, project.as_bytes(), 0o600)?;
+            }
             "a file \"\" containing \"\"" => {
                 self.write(&value(0)?, value(1)?.as_bytes(), 0o600)?;
             }
