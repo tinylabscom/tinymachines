@@ -47,6 +47,8 @@ pub use packs::{
 };
 #[cfg(unix)]
 pub use senders::SenderList;
+#[cfg(unix)]
+pub use setup::ensure_set_up;
 pub use tm_package::pack::{Application, MailboxBodyType, MailboxContract, PackResources};
 pub use tm_package::{
     Encoding, GuestArch, GuestTarget, MAX_MEMBER_BYTES, PackageDigest, Role, VerifiedPackage,

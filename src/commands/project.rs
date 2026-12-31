@@ -12,15 +12,15 @@ use tm_client::{
     BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalPolicy, LocalRun, MAX_KEY_BYTES,
     MachineFile, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
     ProgramSelection, SealedMachine, TrustSource, add_pack, add_published_pack, choose_word,
-    claimed_applications, pack_names, read_bounded,
+    claimed_applications, ensure_set_up, pack_names, read_bounded,
 };
 
 use super::reply::read_input;
 use super::run::{launch, piped_input};
 use crate::local::run_config::{backend, owner_firecracker};
 use crate::local::{
-    DEVELOPER, Evidence, app_signing_key, developer_dir, enroll_developer, images_dir, keep,
-    operator_profile,
+    DEVELOPER, Evidence, LocalTree, app_signing_key, developer_dir, enroll_developer, images_dir,
+    keep, local_root, operator_profile,
 };
 use crate::{
     error::{Error, WithFields},
@@ -124,6 +124,22 @@ pub(super) fn enroll(output: Output) -> io::Result<(PathBuf, bool)> {
     Ok((trust, enrolled))
 }
 
+/// Set this machine up, when it needs it, before an image or a pack is run
+/// without `--config`.
+fn set_up(output: Output) -> Result<(), Error> {
+    let config = local_root(LocalTree::Config)?.join("owner-build.toml");
+    let warning = ensure_set_up(&config, &mut |url, size| {
+        if matches!(output, Output::Text) {
+            let megabytes = size.div_ceil(1_000_000);
+            eprintln!("Setting up this machine: downloading {megabytes} MB from {url}");
+        }
+    })?;
+    if let Some(warning) = warning.filter(|_| matches!(output, Output::Text)) {
+        eprintln!("Warning: {warning}");
+    }
+    Ok(())
+}
+
 fn owner_config(config: Option<PathBuf>) -> io::Result<PathBuf> {
     config.map_or_else(|| operator_profile("owner-build.toml"), Ok)
 }
@@ -180,6 +196,9 @@ pub(super) fn run_words(
     input: Option<&Path>,
     output: Output,
 ) -> Result<(), Error> {
+    if config.is_none() && !packs.packs.is_empty() {
+        set_up(output)?;
+    }
     let config = owner_config(config)?;
     // What a published pack offers can only be read once it is here.
     packs.fetch(&config, output)?;
@@ -239,6 +258,9 @@ pub(super) fn run_image(
              {MAKE_IMAGE_BASE}"
         )
     };
+    if config.is_none() {
+        set_up(output)?;
+    }
     let config = owner_config(config).map_err(|error| no_base(error.to_string()))?;
     if !has_image_base(&read_bounded(&config, 64 * 1024)?)? {
         return Err(no_base(format!("{} has no base named image", config.display())).into());

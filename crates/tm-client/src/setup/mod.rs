@@ -352,6 +352,58 @@ fn remove_older(builder: &Path, new: &str, old: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Set this host up if `config` is missing or setup wrote it for other guest
+/// files. Returns a warning when `just builder` made it from older sources than
+/// this program's guest files. Does nothing before any guest file is pinned.
+///
+/// # Errors
+/// Refuses a host that cannot start a VM, before downloading anything, and
+/// whatever setup refuses. The configuration is then left as it was.
+pub fn ensure_set_up(
+    config: &Path,
+    announce: &mut dyn FnMut(&str, u64),
+) -> io::Result<Option<&'static str>> {
+    ensure(
+        local::chosen_home().as_deref(),
+        config,
+        include_str!("../../../../tools/pins.txt"),
+        &|| {
+            let ready = crate::Client::local().doctor(None);
+            ready.map(drop).map_err(io::Error::other)
+        },
+        &tm_runtime::fetch::download,
+        announce,
+    )
+}
+
+fn ensure(
+    home: Option<&Path>,
+    config: &Path,
+    pins: &str,
+    can_run: &dyn Fn() -> io::Result<()>,
+    download: Download,
+    announce: &mut dyn FnMut(&str, u64),
+) -> io::Result<Option<&'static str>> {
+    let linux = cfg!(target_os = "linux");
+    let Some(pins) = pins::guest_pins(pins, boot::LOCAL_GUEST_ARCH, linux)? else {
+        return Ok(None);
+    };
+    match state(config, &pins, guest_sources())? {
+        State::Current => {}
+        State::Theirs { builder_is_old } => {
+            return Ok(builder_is_old.then_some(
+                "the machine bases from `just builder` come from older guest sources than \
+                 this tinymachine; run `just builder` again to update them",
+            ));
+        }
+        State::Needed => {
+            can_run()?;
+            set_up(home, config, &pins, download, announce)?;
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,5 +727,56 @@ mod tests {
             scope.spawn(run);
         });
         assert_eq!(downloads.into_inner(), 7);
+    }
+
+    fn pin_lines() -> String {
+        let arch = tm_runtime::boot::LOCAL_GUEST_ARCH;
+        LINUX
+            .iter()
+            .map(|file| format!("guest/{file}-{arch} guest-1 sha256:{} 1\n", "0".repeat(64)))
+            .collect()
+    }
+
+    fn ensured(
+        home: &Home,
+        pins: &str,
+        can_run: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<Option<&'static str>> {
+        let download: Download = &|url, _, _| Err(io::Error::other(format!("downloaded {url}")));
+        ensure(
+            Some(&home.0),
+            &home.config(),
+            pins,
+            can_run,
+            download,
+            &mut |_, _| {},
+        )
+    }
+
+    #[test]
+    fn nothing_happens_without_pins_and_nothing_downloads_without_a_backend() {
+        let home = Home::new("ensure");
+        let unable = || Err(io::Error::other("no entitlement"));
+        // Nothing is published yet: runs behave as before.
+        assert_eq!(
+            ensured(&home, "linux 1 sha256:aa x\n", &unable).unwrap(),
+            None
+        );
+        let error = ensured(&home, &pin_lines(), &unable).unwrap_err();
+        assert_eq!(error.to_string(), "no entitlement");
+        assert!(!home.config().exists() && !home.0.join("builder").exists());
+        let error = ensured(&home, &pin_lines(), &|| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("downloaded https://"), "{error}");
+    }
+
+    #[test]
+    fn an_old_just_builder_configuration_is_warned_about_and_left() {
+        let home = Home::new("old-builder");
+        let marker = "# Written by `just builder`. It is replaced on the next run.\n";
+        fs::write(home.config(), marker).unwrap();
+        let checked = || panic!("checked the backend");
+        let warning = ensured(&home, &pin_lines(), &checked).unwrap().unwrap();
+        assert!(warning.contains("just builder"), "{warning}");
+        assert_eq!(home.text(), marker);
     }
 }
