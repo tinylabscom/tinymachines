@@ -779,4 +779,16 @@ mod tests {
         assert!(warning.contains("just builder"), "{warning}");
         assert_eq!(home.text(), marker);
     }
+
+    #[test]
+    fn the_builder_script_and_the_program_agree_on_the_sources() {
+        let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let script = ". \"$1/tools/seed/seal-lib.sh\"; guest_sources_digest \"$1\"";
+        let run = std::process::Command::new("bash")
+            .args(["-c", script, "-", repo])
+            .output()
+            .unwrap();
+        let printed = String::from_utf8(run.stdout).unwrap();
+        assert_eq!(printed.trim(), guest_sources().to_string());
+    }
 }

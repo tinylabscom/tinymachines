@@ -14,6 +14,15 @@ trust() {
 
 pin() { openssl dgst -sha384 -r "$1" | cut -d' ' -f1; }
 
+# guest_sources_digest REPO: of the sources a guest is built from, as
+# `guest_sources` in crates/tm-client/src/setup computes it.
+guest_sources_digest() {
+    local boot=$1/tools/boot-bundle
+    { cat "$boot/guest-init.c" "$boot/mailbox-app.h" "$boot/build-kernel.sh" \
+        "$boot/build-initramfs.sh"
+      grep '^linux ' "$1/tools/pins.txt"; } | openssl dgst -sha384 -r | cut -d' ' -f1
+}
+
 # seal_builder TOOLCHAIN OUTPUTS PAYLOAD BASE_DIR KEY: put the builder's parts in
 # this directory and sign their manifest.
 seal_builder() {
