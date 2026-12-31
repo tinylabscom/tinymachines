@@ -675,6 +675,8 @@ mod tests {
             assert!(read(raw.as_bytes()).is_err(), "{raw:?}");
         }
         assert_eq!(read(b"HTTP/1.1 404\r\n\r\n").unwrap().status, 404);
+        let long = format!("HTTP/1.1 200 OK\r\nx: {}\r\n\r\n", "y".repeat(60 << 10));
+        assert!(read(long.as_bytes()).is_ok());
         for flood in ["a: b\r\n".repeat(MAX_HEAD / 5), "x".repeat(MAX_HEAD + 1)] {
             let got = read(format!("HTTP/1.1 200 OK\r\n{flood}\r\n\r\n").as_bytes());
             assert!(matches!(got, Err(Error::BadResponse(_))));
@@ -716,6 +718,9 @@ mod tests {
             let text = refusal(&client, to, minute);
             assert!(text.contains("refusing to connect"), "{to}: {text}");
         }
+        // HTTPS is refused for where it leads, not as if it were plain HTTP.
+        let text = refusal(&client(None), "https://127.0.0.1/", minute);
+        assert!(text.contains("loopback"), "{text}");
         // Nothing listens on port 1.
         let text = refusal(&client(Some(here)), "http://127.0.0.1:1/", minute);
         assert!(text.contains("cannot download"), "{text}");
@@ -742,5 +747,44 @@ mod tests {
     fn tls_is_set_up_for_a_name_that_can_have_a_certificate() {
         assert!(tls("registry.example").is_ok());
         assert!(tls("not a name").is_err());
+    }
+
+    #[test]
+    fn a_damaged_answer_is_bounded() {
+        for seed in [
+            "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nabc",
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3;x\r\nabc\r\n0\r\nt: u\r\n\r\n",
+        ] {
+            crate::fuzz_support::fuzz(seed.as_bytes(), |bytes| {
+                let Ok(response) = read(bytes) else { return };
+                let mut got = 0;
+                let _ = response.body(64, &mut |part| {
+                    got += part.len();
+                    Ok(())
+                });
+                assert!(got <= 64, "{bytes:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_damaged_url_or_redirect_keeps_its_parts_clean() {
+        let base = url("https://a:5/b/c?d=/e");
+        for seed in ["https://u.example:8443/a/b?c=d#e", "//x/y", "/y?z", "../y"] {
+            crate::fuzz_support::fuzz(seed.as_bytes(), |bytes| {
+                let Ok(text) = std::str::from_utf8(bytes) else {
+                    return;
+                };
+                for url in [Url::parse(text), base.join(text)].into_iter().flatten() {
+                    // Both are written into the request as they stand.
+                    for part in [url.authority(), url.path] {
+                        assert!(
+                            !part.contains(|c: char| c.is_whitespace() || c.is_control()),
+                            "{text:?}"
+                        );
+                    }
+                }
+            });
+        }
     }
 }

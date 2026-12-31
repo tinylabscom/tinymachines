@@ -1498,4 +1498,178 @@ pub(crate) mod tests {
             owner: Owner::new(0, 0),
         }
     }
+
+    /// A tree that uses each thing the writer can lay out: two block groups,
+    /// a directory of several blocks, both kinds of symlink, hard links, and
+    /// ids and mode bits that need their high halves.
+    fn varied(spool: &Spool) -> Vec<Node> {
+        let large: Vec<u8> = (0..3 * super::BLOCK_SIZE_USIZE + 5)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let zeros = spool.0.join("zeros");
+        let len = 130 << 20;
+        std::fs::File::create(&zeros)
+            .and_then(|file| file.set_len(len))
+            .expect("sparse file");
+        let mut nodes = vec![
+            dir("/d".into()),
+            dir("/d/e".into()),
+            Node::Dir {
+                path: "/owned".into(),
+                mode: 0o1777,
+                owner: Owner::new(70_000, 80_000),
+            },
+            spool.file("/empty", b""),
+            spool.file("/large", &large),
+            host("/zeros", &zeros, len),
+            hardlink("/d/again", "/large"),
+            Node::Symlink {
+                path: "/short".into(),
+                target: "s".repeat(59),
+                owner: Owner::new(7, 8),
+            },
+            Node::Symlink {
+                path: "/long".into(),
+                target: "l".repeat(60),
+                owner: Owner::ROOT,
+            },
+        ];
+        // Names long enough that the directory takes more than one block.
+        nodes.extend((0..100).map(|i| dir(format!("/d/e/{i:03}{}", "n".repeat(90)))));
+        nodes
+    }
+
+    /// One file over five block groups: more extents than an inode holds, so it
+    /// needs a leaf block. The marks tell its first and last blocks from zeros.
+    fn fragmented(spool: &Spool) -> Vec<Node> {
+        use std::io::{Seek, Write};
+        let source = spool.0.join("big");
+        let len = 600 << 20;
+        let mut file = std::fs::File::create(&source).expect("file");
+        file.set_len(len).expect("sparse file");
+        file.write_all(b"first").expect("mark");
+        file.seek(std::io::SeekFrom::Start(len - 4)).expect("seek");
+        file.write_all(b"last").expect("mark");
+        vec![host("/big", &source, len)]
+    }
+
+    fn options() -> BuildOptions {
+        BuildOptions::default()
+            .with_uuid(*b"0123456789abcdef")
+            .with_volume_name(b"golden")
+    }
+
+    /// Every byte the writer puts out that is not in a run of zeros, and where.
+    /// A change here changes the disk that images are sealed from: check the new
+    /// one with `e2fsck` below, then update the digest.
+    fn digest_of(nodes: Vec<Node>) -> (u64, String) {
+        let mut written = Vec::new();
+        let len = emit_image(nodes, &options(), |offset, bytes| {
+            if bytes.iter().any(|&byte| byte != 0) {
+                written.extend_from_slice(&offset.to_le_bytes());
+                written.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                written.extend_from_slice(bytes);
+            }
+            Ok(())
+        })
+        .expect("image");
+        (len, crate::registry::sha256(&written))
+    }
+
+    /// Runs `e2fsck` on the disk for `nodes`, where it is installed.
+    fn checked(spool: &Spool, nodes: Vec<Node>) {
+        use std::io::{Seek, Write};
+        let path = spool.0.join("disk.ext4");
+        let mut disk = std::fs::File::create(&path).expect("disk");
+        let len = emit_image(nodes, &options(), |offset, bytes| {
+            // Holes read as zeros, so the large file takes no space here.
+            if bytes.iter().any(|&byte| byte != 0) {
+                disk.seek(std::io::SeekFrom::Start(offset))?;
+                disk.write_all(bytes)?;
+            }
+            Ok(())
+        })
+        .expect("image");
+        disk.set_len(len).expect("length");
+        drop(disk);
+        let run = [
+            "e2fsck",
+            "/sbin/e2fsck",
+            "/opt/homebrew/opt/e2fsprogs/sbin/e2fsck",
+        ]
+        .iter()
+        .find_map(|program| {
+            std::process::Command::new(program)
+                .args(["-fn"])
+                .arg(&path)
+                .output()
+                .ok()
+        });
+        let Some(output) = run else {
+            eprintln!("e2fsck is not installed");
+            return;
+        };
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    #[test]
+    fn a_directory_block_is_filled_to_its_last_byte() {
+        // After `.` and `..`: fifteen entries of 264 bytes, then 112 are left.
+        let size = |last: usize| {
+            let mut nodes = vec![dir("/d".into())];
+            nodes.extend((0..15).map(|i| dir(format!("/d/{i:0255}"))));
+            nodes.push(dir(format!("/d/{}", "z".repeat(last))));
+            digest_of(nodes).0
+        };
+        // 104 bytes of name take all 112; 100 leave four over.
+        assert_eq!(size(104), size(100));
+    }
+
+    #[test]
+    fn one_block_group_holds_thousands_of_inodes() {
+        let nodes = (0..5000)
+            .map(|i| Node::Symlink {
+                path: format!("/{i}"),
+                target: "t".into(),
+                owner: Owner::ROOT,
+            })
+            .collect();
+        assert!(digest_of(nodes).0 < 32768 * 4096);
+    }
+
+    #[test]
+    fn the_disk_for_a_varied_tree_does_not_change() {
+        let spool = Spool::new("golden");
+        assert_eq!(
+            digest_of(varied(&spool)),
+            (
+                136_835_072,
+                "sha256:87961521429b3bc6a8a6d83377deeb37a9d8a51ebd86e58c57eed3818d964767".into()
+            )
+        );
+    }
+
+    #[test]
+    fn the_disk_for_a_fragmented_file_does_not_change() {
+        let spool = Spool::new("golden-big");
+        assert_eq!(
+            digest_of(fragmented(&spool)),
+            (
+                629_256_192,
+                "sha256:48ba34e3ff528cc0bc7beac3d850a452e28bbc3c57db6292c8686e5c6cff96bc".into()
+            )
+        );
+    }
+
+    #[test]
+    fn e2fsck_accepts_the_disk_for_a_varied_tree() {
+        let spool = Spool::new("e2fsck");
+        checked(&spool, varied(&spool));
+    }
+
+    #[test]
+    fn e2fsck_accepts_the_disk_for_a_fragmented_file() {
+        let spool = Spool::new("e2fsck-big");
+        checked(&spool, fragmented(&spool));
+    }
 }

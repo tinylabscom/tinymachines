@@ -176,4 +176,23 @@ mod tests {
             assert_eq!(platform.is_linux(arch), matches, "{platform:?} for {arch}");
         }
     }
+
+    #[test]
+    fn a_damaged_manifest_does_not_panic() {
+        let layer = r#"{"mediaType":"a/b","digest":"sha256:00","size":1}"#;
+        for seed in [
+            format!(r#"{{"schemaVersion":2,"config":{layer},"layers":[{layer}]}}"#),
+            r#"{"schemaVersion":2,"manifests":[{"mediaType":"a/b","digest":"sha256:00","size":1,"platform":{"os":"linux","architecture":"arm64"}}]}"#.into(),
+        ] {
+            assert!(serde_json::from_str::<OciManifest>(&seed).is_ok(), "{seed}");
+            crate::fuzz_support::fuzz(seed.as_bytes(), |bytes| {
+                if let Ok(OciManifest::ImageIndex(index)) = serde_json::from_slice(bytes) {
+                    for entry in &index.manifests {
+                        let platform = entry.platform.as_ref();
+                        let _ = platform.map(|p| p.is_linux("arm64"));
+                    }
+                }
+            });
+        }
+    }
 }

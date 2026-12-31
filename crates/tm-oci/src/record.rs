@@ -184,7 +184,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{MAX_STRING, launch_record};
+    use super::launch_record;
     use crate::ext4::Node;
     use crate::ext4::tests::Spool;
     use crate::flatten::tests::Layer;
@@ -411,7 +411,7 @@ mod tests {
         // Repeats of one key count once.
         assert!(record(json!({ "Cmd": ["x"], "Env": vec!["A="; most + 1] })).is_ok());
         // One string, without its NUL.
-        for (len, fits) in [(MAX_STRING - 1, true), (MAX_STRING, false)] {
+        for (len, fits) in [(128 * 1024 - 1, true), (128 * 1024, false)] {
             let long = "a".repeat(len);
             assert_eq!(record(json!({ "Cmd": ["x", long] })).is_ok(), fits);
             assert_eq!(record(json!({ "Cmd": ["x"], "Env": [long] })).is_ok(), fits);
@@ -423,6 +423,17 @@ mod tests {
         empty[0] = "x";
         let full = record(json!({ "Cmd": empty, "Env": short })).expect("record");
         assert!(full.len() + 8 * 2 * most < 2 << 20);
+    }
+
+    #[test]
+    fn a_config_of_exactly_1_mib_is_read() {
+        let mut config = r#"{"config":{"Cmd":["x"]}}"#.to_owned();
+        config.push_str(&" ".repeat((1 << 20) - config.len()));
+        record_in(Layer::new(), config.as_bytes()).expect("1 MiB");
+        assert!(refused(record_in(
+            Layer::new(),
+            format!("{config} ").as_bytes()
+        )));
     }
 
     #[test]
@@ -516,5 +527,54 @@ mod tests {
         .concat();
         let got = record(json!({ "Cmd": ["/bin/sh", "-c", "true"] }));
         assert_eq!(got.expect("record"), want);
+    }
+
+    #[test]
+    fn a_damaged_config_or_passwd_gives_a_bounded_record() {
+        let seed = serde_json::to_vec(&json!({"config": {
+            "Entrypoint": ["/bin/a"], "Cmd": ["b"], "Env": ["A=1", "HOME=/h"],
+            "WorkingDir": "/w/x", "User": "app:staff",
+        }}))
+        .unwrap();
+        let passwd = "root:x:0:0::/root:/bin/sh\napp:x:7:8::/home/app:/bin/sh\n";
+        let group = "staff:x:9:app\n";
+        let spool = Spool::new("record-fuzz");
+        let layer = Layer::new()
+            .file("etc/passwd", passwd)
+            .file("etc/group", group)
+            .bytes();
+        let check = |tree: &mut Tree, config: &[u8]| {
+            if let Ok(record) = launch_record(config, tree) {
+                assert!(record.starts_with(b"TMIMAGE1"));
+            }
+        };
+        let fresh = |layer: &[u8]| {
+            for entry in std::fs::read_dir(&spool.0).unwrap() {
+                std::fs::remove_file(entry.unwrap().path()).unwrap();
+            }
+            let mut tree = Tree::new(&spool.0);
+            tree.apply(layer).unwrap();
+            tree
+        };
+        // A record may add its working directory to the tree, so each is new.
+        // Trees are files, so only every twentieth case is run.
+        let mut case = 0_u32;
+        crate::fuzz_support::fuzz(&seed, |config| {
+            case += 1;
+            if case.is_multiple_of(20) {
+                check(&mut fresh(&layer), config);
+            }
+        });
+        crate::fuzz_support::fuzz(passwd.as_bytes(), |bytes| {
+            case += 1;
+            if !case.is_multiple_of(20) {
+                return;
+            }
+            let damaged = Layer::new()
+                .file("etc/passwd", &String::from_utf8_lossy(bytes))
+                .file("etc/group", group)
+                .bytes();
+            check(&mut fresh(&damaged), &seed);
+        });
     }
 }
