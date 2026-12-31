@@ -330,10 +330,10 @@ mod tests {
         let image = home.image(1);
         let mut machine = home.seal(&image).unwrap().archive;
         let mut rebuilt = |what: &str, change: &dyn Fn(&Path)| {
-            let last = file(&machine);
             change(&machine);
+            // Each build signs anew, so its name is new. Linux reuses inodes.
             let next = home.seal(&image).unwrap().archive;
-            assert_ne!(file(&next), last, "{what}");
+            assert_ne!(next, machine, "{what}");
             machine = next;
         };
         let append = |path: &Path| {
