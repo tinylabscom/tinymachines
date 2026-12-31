@@ -141,6 +141,12 @@ mod tests {
     }
 
     #[test]
+    fn a_teredo_client_address_is_inverted_in_both_halves() {
+        let teredo = "2001:0:4136:e378:8000:63bf:f5ff:fefe".parse().unwrap();
+        assert_eq!(embedded_v4(teredo), Some(Ipv4Addr::new(10, 0, 1, 1)));
+    }
+
+    #[test]
     fn public_addresses_are_allowed() {
         for addr in [
             "1.1.1.1",

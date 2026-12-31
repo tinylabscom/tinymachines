@@ -350,6 +350,12 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_is_at_most_128_bytes() {
+        parse(&format!("a:{}", "t".repeat(128)));
+        refused(&format!("a:{}", "t".repeat(129)));
+    }
+
+    #[test]
     fn a_damaged_name_is_refused_or_stays_in_its_parts() {
         for seed in [
             "alpine",

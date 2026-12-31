@@ -142,7 +142,7 @@ impl Registry {
             &format!("blobs/{}", blob.digest),
             "*/*",
             size,
-            self.request + Duration::from_secs(size / MIN_BYTES_PER_SECOND),
+            blob_time(self.request, size),
             &mut |bytes| {
                 left -= bytes.len() as u64;
                 hash.update(bytes);
@@ -295,6 +295,11 @@ pub(crate) fn sha256(bytes: impl AsRef<[u8]>) -> String {
     let mut hash = Context::new(&SHA256);
     hash.update(bytes.as_ref());
     digest(hash)
+}
+
+/// How long a blob of `size` bytes may take.
+fn blob_time(request: Duration, size: u64) -> Duration {
+    request + Duration::from_secs(size / MIN_BYTES_PER_SECOND)
 }
 
 fn digest(hash: Context) -> String {
@@ -757,6 +762,55 @@ pub(crate) mod tests {
             let got = run(count, size);
             assert!(matches!(got, Err(Error::BadResponse(_))), "{got:?}");
         }
+    }
+
+    /// `json` with spaces after it, `len` bytes in all.
+    fn padded(json: String, len: usize) -> String {
+        let spaces = " ".repeat(len - json.len());
+        json + &spaces
+    }
+
+    #[test]
+    fn the_largest_manifest_config_and_token_are_taken() {
+        let digest = sha256("x");
+        let layer = format!(r#"{{"mediaType":"m","digest":"{digest}","size":1}}"#);
+        let config = |size: u64| {
+            let config = format!(r#"{{"mediaType":"m","digest":"{digest}","size":{size}}}"#);
+            format!(r#"{{"config":{config},"layers":[{layer}]}}"#)
+        };
+        let run = |body: String| {
+            let server = Server::answering(vec![("/latest".into(), ok(&body))]);
+            server.registry().manifest(&server.image("a/b"), "arm64")
+        };
+        run(padded(config(4 << 20), 4 << 20)).unwrap();
+        assert!(run(config((4 << 20) + 1)).is_err());
+
+        let image = ok(&config(1));
+        let token = padded(r#"{"token":"T0k"}"#.into(), 64 << 10);
+        let server = Server::start(move |head, stream| {
+            let host = head.split("host: ").nth(1).unwrap().lines().next().unwrap();
+            let answer = if head.starts_with("GET /token") {
+                ok(&token)
+            } else if head.contains("authorization: Bearer T0k") {
+                image.clone()
+            } else {
+                format!(
+                    "HTTP/1.1 401 No\r\nwww-authenticate: Bearer realm=\"http://{host}/token\"\r\n\r\n"
+                )
+            };
+            stream.write_all(answer.as_bytes())
+        });
+        server
+            .registry()
+            .manifest(&server.image("a/b"), "arm64")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_blob_gets_a_second_more_for_each_64_kib() {
+        let request = Duration::from_secs(60);
+        assert_eq!(blob_time(request, 1), request);
+        assert_eq!(blob_time(request, 128 << 10), Duration::from_secs(62));
     }
 
     #[test]

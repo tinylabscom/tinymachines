@@ -675,6 +675,8 @@ mod tests {
             assert!(read(raw.as_bytes()).is_err(), "{raw:?}");
         }
         assert_eq!(read(b"HTTP/1.1 404\r\n\r\n").unwrap().status, 404);
+        let long = format!("HTTP/1.1 200 OK\r\nx: {}\r\n\r\n", "y".repeat(60 << 10));
+        assert!(read(long.as_bytes()).is_ok());
         for flood in ["a: b\r\n".repeat(MAX_HEAD / 5), "x".repeat(MAX_HEAD + 1)] {
             let got = read(format!("HTTP/1.1 200 OK\r\n{flood}\r\n\r\n").as_bytes());
             assert!(matches!(got, Err(Error::BadResponse(_))));
@@ -716,6 +718,9 @@ mod tests {
             let text = refusal(&client, to, minute);
             assert!(text.contains("refusing to connect"), "{to}: {text}");
         }
+        // HTTPS is refused for where it leads, not as if it were plain HTTP.
+        let text = refusal(&client(None), "https://127.0.0.1/", minute);
+        assert!(text.contains("loopback"), "{text}");
         // Nothing listens on port 1.
         let text = refusal(&client(Some(here)), "http://127.0.0.1:1/", minute);
         assert!(text.contains("cannot download"), "{text}");

@@ -1336,6 +1336,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_record_needs_an_entry_and_a_size_that_fits() {
+        let gnu = |kind| Layer::new().add(kind, "././@LongLink", "", b"n\0", |_| {});
+        for layer in [
+            gnu(Kind::GNULongName),
+            gnu(Kind::GNULongLink),
+            Layer::new().pax(&[("path", b"a")]),
+        ] {
+            refused("lone-record", vec![layer]);
+        }
+        let target = "t".repeat(200);
+        let linked = Layer::new()
+            .add(
+                Kind::GNULongLink,
+                "././@LongLink",
+                "",
+                format!("{target}\0").as_bytes(),
+                |_| {},
+            )
+            .symlink("l", "short");
+        assert_eq!(
+            listing("gnu-link", vec![linked]),
+            [format!("l /l {target}")]
+        );
+        // A record of exactly 1 MiB: its length, `comment=`, the value, a newline.
+        for (len, ok) in [(1_048_559, true), (1_048_560, false)] {
+            let value = vec![b'c'; len];
+            let layer = Layer::new().pax(&[("comment", &value)]).file("f", "");
+            assert_eq!(tree("record-size", vec![layer]).1.is_ok(), ok, "{len}");
+        }
+        let grouped = Layer::new().pax(&[("gid", b"3000000000")]).file("f", "");
+        assert_eq!(
+            metadata("pax-group", vec![grouped])[0].2,
+            Owner::new(0, 3_000_000_000)
+        );
+    }
+
+    #[test]
+    fn a_path_is_resolved_up_to_the_limits_and_charged() {
+        let body = "x".repeat(1 << 20);
+        let base = Layer::new().dir("a/").dir("a/b/").file("f", &body);
+        let (_spool, tree) = tree("resolve-limits", vec![base]);
+        let mut tree = tree.expect("base");
+        assert_eq!(
+            tree.read("/f").expect("1 MiB").expect("file").len(),
+            1 << 20
+        );
+        // A stored directory costs its path once, not each step of it.
+        assert_eq!(tree.resolve("/a/b").expect("dir").1, 4);
+        assert!(tree.resolve(&"n".repeat(4094)).is_ok());
+        assert!(matches!(
+            tree.resolve(&"n".repeat(4095)),
+            Err(Error::PathTooLong { len: 4096 })
+        ));
+        let before = tree.bytes;
+        tree.make_dir("x").expect("made");
+        // 3 to resolve it, then the path and a block.
+        assert_eq!(tree.bytes - before, 3 + 2 + 4096);
+    }
+
+    #[test]
     fn a_truncated_or_corrupt_layer_is_refused() {
         let spool = Spool::new("flatten-truncated");
         let whole = Layer::new().file("f", &"x".repeat(2000)).bytes();

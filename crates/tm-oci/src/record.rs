@@ -184,7 +184,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{MAX_STRING, launch_record};
+    use super::launch_record;
     use crate::ext4::Node;
     use crate::ext4::tests::Spool;
     use crate::flatten::tests::Layer;
@@ -411,7 +411,7 @@ mod tests {
         // Repeats of one key count once.
         assert!(record(json!({ "Cmd": ["x"], "Env": vec!["A="; most + 1] })).is_ok());
         // One string, without its NUL.
-        for (len, fits) in [(MAX_STRING - 1, true), (MAX_STRING, false)] {
+        for (len, fits) in [(128 * 1024 - 1, true), (128 * 1024, false)] {
             let long = "a".repeat(len);
             assert_eq!(record(json!({ "Cmd": ["x", long] })).is_ok(), fits);
             assert_eq!(record(json!({ "Cmd": ["x"], "Env": [long] })).is_ok(), fits);
@@ -423,6 +423,17 @@ mod tests {
         empty[0] = "x";
         let full = record(json!({ "Cmd": empty, "Env": short })).expect("record");
         assert!(full.len() + 8 * 2 * most < 2 << 20);
+    }
+
+    #[test]
+    fn a_config_of_exactly_1_mib_is_read() {
+        let mut config = r#"{"config":{"Cmd":["x"]}}"#.to_owned();
+        config.push_str(&" ".repeat((1 << 20) - config.len()));
+        record_in(Layer::new(), config.as_bytes()).expect("1 MiB");
+        assert!(refused(record_in(
+            Layer::new(),
+            format!("{config} ").as_bytes()
+        )));
     }
 
     #[test]
