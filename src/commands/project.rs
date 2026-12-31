@@ -3,14 +3,14 @@
 //! admission as a file.
 
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, IsTerminal as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use tm_client::{
     BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalBackend, LocalPolicy, LocalRun,
-    MAX_KEY_BYTES, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
+    MAX_KEY_BYTES, MachineFile, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
     ProgramSelection, SealedMachine, TrustSource, add_pack, add_published_pack, choose_word,
     claimed_applications, pack_names, read_bounded,
 };
@@ -19,8 +19,7 @@ use super::reply::read_input;
 use super::run::{launch, piped_input};
 use crate::local::run_config;
 use crate::local::{
-    Evidence, app_signing_key, developer_dir, enroll_developer, images_dir, operator_profile,
-    publish_with,
+    Evidence, app_signing_key, developer_dir, enroll_developer, images_dir, keep, operator_profile,
 };
 use crate::{
     error::{Error, WithFields},
@@ -135,7 +134,7 @@ pub(super) fn run(
         },
     )?;
     launch_built(
-        built.machine,
+        |dir| kept(built.machine, dir),
         built.model_credential,
         &config,
         input,
@@ -170,7 +169,7 @@ pub(super) fn run_words(
             ..ProgramSelection::default()
         },
     )?;
-    launch_built(built, None, &config, input, output)
+    launch_built(|dir| kept(built, dir), None, &config, input, output)
 }
 
 /// Refuse a mistyped command before any pack is installed or publisher trusted.
@@ -235,8 +234,14 @@ pub(super) fn run_image(
             eprintln!("It is what the registry names, but no publisher's signature was checked.");
         }
     }
-    let built = Client::local().seal_image(&image, &config)?;
-    launch_built(built, None, &config, input, output)
+    let (machine, in_use) = Client::local().seal_image(&image, &config)?;
+    launch_built(
+        |_| Ok((machine, Some(in_use))),
+        None,
+        &config,
+        input,
+        output,
+    )
 }
 
 /// `error`, and where it means that `name` is no image, that it is no file either.
@@ -256,9 +261,26 @@ fn not_an_image(name: &str, error: tm_oci::Error) -> Error {
     }
 }
 
-/// Sign with this machine's trust, keep the archive, and launch it.
+/// Keep `built` in `dir`, in use while the returned file is open.
+fn kept(mut built: SealedMachine, dir: &Path) -> Result<(MachineFile, Option<File>), Error> {
+    // This digest covers the base, and so an image's disk too.
+    let archive = dir.join(format!("{}.tinymachine", built.application));
+    let in_use = keep(dir, &archive, |file| built.write_archive(file).map(drop))?;
+    let machine = MachineFile {
+        memory_mib: built.launch_memory_mib(),
+        archive,
+        application: built.application,
+        base: built.base,
+        input_base: built.input_base,
+        base_trust: built.base_trust,
+        pack_trust: built.pack_trust,
+    };
+    Ok((machine, Some(in_use)))
+}
+
+/// Sign with this machine's trust and launch the machine.
 fn launch_built(
-    mut built: SealedMachine,
+    machine: impl FnOnce(&Path) -> Result<(MachineFile, Option<File>), Error>,
     model_credential: Option<PathBuf>,
     config: &Path,
     input: Option<Vec<u8>>,
@@ -284,36 +306,34 @@ fn launch_built(
             None => piped_input()?,
         };
         let dir = developer_dir()?;
-        // This digest covers the base, and so an image's disk too.
-        let archive = dir.join(format!("{}.tinymachine", built.application));
-        let _in_use = keep(&dir, &archive, |file| built.write_archive(file).map(drop))?;
+        let (machine, _in_use) = machine(&dir)?;
         let evidence = Evidence::open()?;
         let model = model_credential
             .as_deref()
             .map(ModelGrant::anthropic)
             .transpose()?;
-        let packs: Vec<_> = built.pack_trust.iter().map(source).collect();
+        let packs: Vec<_> = machine.pack_trust.iter().map(source).collect();
         launch(
             &LaunchRequest {
-                application: &archive,
+                application: &machine.archive,
                 boot_bundle: None,
             },
             &LocalRun {
                 trust: LaunchTrust {
                     packs: &packs,
-                    expected_application: built.application,
-                    expected_boot_bundle: Some(built.base),
+                    expected_application: machine.application,
+                    expected_boot_bundle: Some(machine.base),
                     application: TrustSource {
                         snapshot: &trust,
                         publisher: "fixture",
                         minimum_generation: 1,
                     },
-                    boot_bundle: source(&built.base_trust),
+                    boot_bundle: source(&machine.base_trust),
                 },
                 policy: LocalPolicy {
                     digest: PackageDigest::of(&owner),
                     max_vcpus: 1,
-                    max_memory_mib: built.launch_memory_mib(),
+                    max_memory_mib: machine.memory_mib,
                     backend,
                 },
                 evidence_root: &evidence.root,
@@ -335,35 +355,6 @@ fn launch_built(
             error
         }
     })
-}
-
-/// Write `archive` into `dir` and remove the others there, except those another
-/// run is using. This one counts as in use while the returned file is open.
-fn keep(
-    dir: &Path,
-    archive: &Path,
-    write: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<File> {
-    // One run at a time gets past this, so a pending file is a killed run's.
-    let turn = File::create(dir.join("lock"))?;
-    turn.lock()?;
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        let ours = path.extension() == Some("tinymachine".as_ref())
-            || path
-                .file_name()
-                .is_some_and(|name| name.as_encoded_bytes().starts_with(b".pending-"));
-        if ours && path != archive && File::open(&path)?.try_lock().is_ok() {
-            fs::remove_file(path)?;
-        }
-    }
-    match publish_with(archive, write) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        written => written?,
-    }
-    let kept = File::open(archive)?;
-    kept.lock_shared()?;
-    Ok(kept)
 }
 
 fn source(trust: &OperatorTrust) -> TrustSource<'_> {
@@ -401,6 +392,7 @@ fn owner_backend(config: &[u8], root: &Path) -> Result<LocalBackend, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tm_client::FirecrackerSandbox;
 
     #[test]
@@ -424,33 +416,6 @@ mod tests {
             "`just run`"
         };
         assert!(error.contains(command), "{error}");
-    }
-
-    #[test]
-    fn only_the_newest_archive_and_those_in_use_are_kept() {
-        use std::io::Write as _;
-        let dir = std::env::temp_dir().join(format!("tm-keep-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let names = || {
-            let mut names: Vec<_> = fs::read_dir(&dir)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                .collect();
-            names.sort();
-            names
-        };
-        let run = |name: &str| keep(&dir, &dir.join(name), |file| file.write_all(b"x")).unwrap();
-        fs::write(dir.join(".pending-0"), "a killed run's").unwrap();
-        fs::write(dir.join("other"), "not an archive").unwrap();
-        let first = run("a.tinymachine");
-        // The same machine twice at once.
-        let again = run("a.tinymachine");
-        drop(run("b.tinymachine"));
-        assert_eq!(names(), ["a.tinymachine", "b.tinymachine", "lock", "other"]);
-        drop((first, again));
-        drop(run("c.tinymachine"));
-        assert_eq!(names(), ["c.tinymachine", "lock", "other"]);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

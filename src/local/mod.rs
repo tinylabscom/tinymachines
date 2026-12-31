@@ -9,7 +9,7 @@ pub(crate) mod run_config;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) use tm_client::local::warm_root;
 pub(crate) use tm_client::local::{
-    Evidence, LocalTree, app_signing_key, create_output_dir, has_sender_key, launch_signer,
+    Evidence, LocalTree, app_signing_key, create_output_dir, has_sender_key, keep, launch_signer,
     local_root, publish, publish_with, unused_output,
 };
 #[cfg(unix)]

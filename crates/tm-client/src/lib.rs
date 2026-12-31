@@ -84,6 +84,25 @@ pub use warm::{WarmError, WarmReady};
 mod error;
 pub use error::Error;
 
+/// A signed machine kept on disk, and what launching it needs to know.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MachineFile {
+    /// The `.tinymachine` file.
+    pub archive: std::path::PathBuf,
+    /// Its application archive digest.
+    pub application: PackageDigest,
+    /// Its signed workload base digest.
+    pub base: PackageDigest,
+    /// The parent base selected before any pack contribution.
+    pub input_base: PackageDigest,
+    /// Memory to launch it with.
+    pub memory_mib: u32,
+    /// The operator trust that verifies its base.
+    pub base_trust: OperatorTrust,
+    /// The operator trust that verifies each pack, in composition order.
+    pub pack_trust: Vec<OperatorTrust>,
+}
+
 /// Product entry point; delegates each operation to its authority.
 #[derive(Debug, Default)]
 pub struct Client {
