@@ -56,7 +56,7 @@ impl Publisher {
 
     fn manifest(&self, head: &str, abi: &str, tail: &str) -> String {
         format!(
-            "{head}\npublic_key = '{}'\ncontribution_digest = '{}'\n{tail}\n[publisher]\nname = 'official'\n\
+            "{head}\npack_version = '1'\npublic_key = '{}'\ncontribution_digest = '{}'\n{tail}\n[publisher]\nname = 'official'\n\
              key_id = '{}'\n[target]\narch = 'aarch64'\nabi = '{abi}'\n",
             self.public_hex(),
             PackageDigest::of(b"abc"),
@@ -354,7 +354,7 @@ fn checks_original_statement_payload_target_and_current_trust() -> Result<(), Er
     let snapshot = TrustEvidence::parse(trust.as_bytes())?;
     let manifest = format!(
         "version = 1\nsuite = '{SUITE}'\nname = 'tools'\n\
-         public_key = '{hex}'\ncontribution_len = 3\ncontribution_digest = '{}'\n\
+         pack_version = '1'\npublic_key = '{hex}'\ncontribution_len = 3\ncontribution_digest = '{}'\n\
          [publisher]\nname = 'official'\nkey_id = '{}'\n\
          [target]\narch = 'aarch64'\nabi = 'linux-mailbox-v1'\n",
         PackageDigest::of(b"abc"),
@@ -550,20 +550,6 @@ fn a_key_that_is_not_the_signers_is_refused() {
     );
 }
 
-#[test]
-fn a_pack_without_a_key_says_to_seal_it_again() {
-    let publisher = Publisher::new();
-    let manifest = publisher
-        .manifest(&head(3), "linux-mailbox-v1", "")
-        .replace(&format!("public_key = '{}'\n", publisher.public_hex()), "");
-    let error = evidence_of(&manifest, &SIGNATURE).claims().unwrap_err();
-    assert_eq!(error, Error::PackWithoutKey);
-    assert_eq!(
-        error.to_string(),
-        "this pack was sealed by an older tinymachine; seal it again"
-    );
-}
-
 /// Its claims are printed before anything is verified.
 #[test]
 fn a_target_that_could_drive_a_terminal_is_refused() {
@@ -667,6 +653,7 @@ fn declare(
         resources: PackResources::default(),
         mailbox: None,
         applications,
+        version: "1",
     }
     .sign(key.as_ref());
     (signed, publisher)
@@ -752,4 +739,139 @@ fn unusable_applications_are_refused() {
     let rootfs = Contribution::rootfs(b"abc");
     let refused = declare(&[good()], rootfs).0.map(|_| ()).unwrap_err();
     assert_eq!(refused, Error::Manifest);
+}
+
+/// Sign a one-disk pack under `version`.
+fn versioned(version: &str) -> (Result<SignedPack, Error>, Publisher) {
+    let publisher = Publisher::new();
+    let key = publisher.key.to_pkcs8v1().unwrap();
+    let signed = PackDeclaration {
+        name: "tools",
+        publisher: "official",
+        target: GuestTarget::fixture(GuestArch::Aarch64),
+        contribution: disk(),
+        resources: PackResources::default(),
+        mailbox: None,
+        applications: &[],
+        version,
+    }
+    .sign(key.as_ref());
+    (signed, publisher)
+}
+
+#[test]
+fn a_version_is_signed_and_verified() {
+    for version in ["3.14.11-r2", &"a".repeat(64)] {
+        let (signed, publisher) = versioned(version);
+        let signed = signed.unwrap();
+        let manifest = manifest_of(&signed);
+        let line = format!("pack_version = \"{version}\"");
+        assert!(std::str::from_utf8(manifest).unwrap().contains(&line));
+        publisher
+            .verify(manifest, &GuestTarget::fixture(GuestArch::Aarch64))
+            .unwrap();
+    }
+}
+
+#[test]
+fn unusable_versions_are_refused() {
+    for version in ["", ".1", "-r1", "R2", "1 2", "1/2", "1\n2", &"a".repeat(65)] {
+        assert_eq!(
+            versioned(version).0.err(),
+            Some(Error::Manifest),
+            "{version:?}"
+        );
+    }
+}
+
+#[test]
+fn a_pack_must_state_its_key_and_version() {
+    let publisher = Publisher::new();
+    let manifest = publisher.manifest(&head(3), "linux-mailbox-v1", "");
+    let target = GuestTarget::fixture(GuestArch::Aarch64);
+    for line in [
+        format!("public_key = '{}'\n", publisher.public_hex()),
+        "pack_version = '1'\n".into(),
+    ] {
+        let without = manifest.replace(&line, "");
+        assert_ne!(without, manifest);
+        assert_eq!(
+            publisher.verify(without.as_bytes(), &target).err(),
+            Some(Error::Manifest)
+        );
+        assert_eq!(
+            evidence_of(&without, &SIGNATURE).claims().err(),
+            Some(Error::Manifest)
+        );
+    }
+}
+
+#[test]
+fn claims_refuse_an_unprintable_version() {
+    let publisher = Publisher::new();
+    let manifest = publisher
+        .manifest(&head(3), "linux-mailbox-v1", "")
+        .replace("pack_version = '1'", "pack_version = \"1\\u001b\"");
+    assert_eq!(
+        evidence_of(&manifest, &SIGNATURE).claims().err(),
+        Some(Error::Manifest)
+    );
+}
+
+#[test]
+fn a_signed_pack_needs_valid_names_and_enough_default_memory() {
+    let publisher = Publisher::new();
+    let key = publisher.key.to_pkcs8v1().unwrap();
+    let sign = |name, who, default, minimum| {
+        PackDeclaration {
+            name,
+            publisher: who,
+            target: GuestTarget::fixture(GuestArch::Aarch64),
+            contribution: disk(),
+            resources: PackResources {
+                default_memory_mib: NonZeroU32::new(default),
+                minimum_memory_mib: NonZeroU32::new(minimum),
+            },
+            mailbox: None,
+            applications: &[],
+            version: "1",
+        }
+        .sign(key.as_ref())
+        .map(drop)
+    };
+    assert_eq!(sign("tools", "official", 64, 64), Ok(()));
+    assert_eq!(sign("tools", "official", 0, 64), Ok(()));
+    assert_eq!(sign("to ols", "official", 0, 0), Err(Error::Manifest));
+    assert_eq!(sign("tools", "off icial", 0, 0), Err(Error::Manifest));
+    assert_eq!(sign("tools", "official", 32, 64), Err(Error::Manifest));
+}
+
+#[test]
+fn a_verified_software_disk_is_named_and_sized() {
+    let (signed, publisher) = declare(&[], disk());
+    let signed = signed.unwrap();
+    let verified = publisher
+        .verify(
+            manifest_of(&signed),
+            &GuestTarget::fixture(GuestArch::Aarch64),
+        )
+        .unwrap();
+    let disk = verified.pack_disk().unwrap();
+    assert_eq!((disk.name.as_str(), disk.len.get()), ("tools", 4096));
+}
+
+#[test]
+fn a_trust_snapshot_reports_its_position_and_key() {
+    let publisher = Publisher::new();
+    let digest = PackageDigest::of(b"revoked");
+    let trust = publisher.trust.replace(
+        "revoked_manifests = []",
+        &format!("revoked_manifests = ['{digest}']"),
+    );
+    let snapshot = TrustEvidence::parse(trust.as_bytes()).unwrap();
+    let position = snapshot.position("official").unwrap();
+    assert_eq!(position.generation(), 2);
+    assert_eq!(position.revoked().collect::<Vec<_>>(), [digest]);
+    let public = publisher.key.public_key();
+    assert_eq!(snapshot.key_id(), Some(PackageDigest::of(public.as_ref())));
 }

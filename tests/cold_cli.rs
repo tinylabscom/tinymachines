@@ -302,7 +302,7 @@ fn native_sealed_software_fixture(
         for (name, disk, _, software) in &disks {
             let public_key = hex(&public);
             let manifest = format!(
-                "version = 1\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = '{name}'\n\
+                "version = 1\npack_version = '1'\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = '{name}'\n\
                  contribution_kind = 'software_disk'\ncontribution_len = {}\n\
                  contribution_digest = '{}'\npublic_key = '{public_key}'\n[publisher]\nname = '{publisher}'\nkey_id = '{}'\n\
                  [target]\narch = 'aarch64'\nabi = '{}'\n\
@@ -1404,7 +1404,7 @@ fn native_pack_contribution_returns_one_mailbox_reply() -> Result<(), Box<dyn st
     let contribution = pack_contribution("opt/tinymachine/pack-witness.txt");
     let public_key: String = pack_id.iter().map(|byte| format!("{byte:02x}")).collect();
     let manifest = format!(
-        "version = 1\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = 'tools'\n\
+        "version = 1\npack_version = '1'\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = 'tools'\n\
          contribution_len = {}\ncontribution_digest = '{}'\n\
          public_key = '{public_key}'\n[publisher]\nname = 'tools-fixture'\nkey_id = '{}'\n\
          [target]\narch = 'aarch64'\nabi = 'linux-mailbox-v1'\n\
@@ -2491,7 +2491,10 @@ fn native_dev_loop_shows_an_edited_reply() -> Result<(), Box<dyn std::error::Err
     eprintln!("edit to reply: {:?}", start.elapsed());
     assert_eq!(said["stdout"], "goodbye\n", "{said}");
     assert_eq!(said["status"], "confirmed_stop", "{said}");
-    let archives = fs::read_dir(home.join("state/dev"))?.count();
+    let mut archives = 0;
+    for entry in fs::read_dir(home.join("state/dev"))? {
+        archives += usize::from(entry?.path().extension() == Some("tinymachine".as_ref()));
+    }
     assert_eq!(archives, 1, "only the newest build is kept");
     Ok(())
 }

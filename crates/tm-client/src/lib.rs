@@ -14,12 +14,14 @@ pub use tm_audit::{
 pub use tm_build::rootfs::{MAX_ROOTFS_BYTES, PreparedRootfs};
 pub use tm_build::{
     BuildEvidenceError, BuildOverrides, BuilderSeal, BuiltApplication, BuiltBase, BuiltInit,
-    OperatorTrust, PackContents, PackSeal, Program, ProgramSelection, SealedBuilder, SealedMachine,
-    SealedPack, choose_word,
+    ImageRoot, OperatorTrust, PackContents, PackSeal, Program, ProgramSelection, SealedBuilder,
+    SealedMachine, SealedPack, choose_word,
 };
 pub use tm_keys::{
     Error as KeyError, MAX_KEY_BYTES, PUBLIC_KEY_LEN, Signer, generate as generate_key,
 };
+#[cfg(unix)]
+mod image;
 #[cfg(unix)]
 mod ipc;
 pub mod local;
@@ -81,6 +83,25 @@ pub use warm::{WarmError, WarmReady};
 
 mod error;
 pub use error::Error;
+
+/// A signed machine kept on disk, and what launching it needs to know.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MachineFile {
+    /// The `.tinymachine` file.
+    pub archive: std::path::PathBuf,
+    /// Its application archive digest.
+    pub application: PackageDigest,
+    /// Its signed workload base digest.
+    pub base: PackageDigest,
+    /// The parent base selected before any pack contribution.
+    pub input_base: PackageDigest,
+    /// Memory to launch it with.
+    pub memory_mib: u32,
+    /// The operator trust that verifies its base.
+    pub base_trust: OperatorTrust,
+    /// The operator trust that verifies each pack, in composition order.
+    pub pack_trust: Vec<OperatorTrust>,
+}
 
 /// Product entry point; delegates each operation to its authority.
 #[derive(Debug, Default)]
@@ -243,7 +264,10 @@ impl Client {
         owner_config: &Path,
         selection: ProgramSelection<'_>,
     ) -> Result<SealedMachine, BuildEvidenceError> {
-        let sealed = tm_build::seal_program(program, owner_config, selection)?;
+        self.sealed(tm_build::seal_program(program, owner_config, selection)?)
+    }
+
+    fn sealed(&self, sealed: SealedMachine) -> Result<SealedMachine, BuildEvidenceError> {
         self.record(Operation::MachineBuilt {
             application: sealed.application.to_string(),
             base: sealed.base.to_string(),

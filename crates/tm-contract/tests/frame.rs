@@ -127,3 +127,19 @@ fn a_carrier_chooses_its_own_message_limit() -> Result<(), Error> {
     assert_eq!(decode_within(&frame, MAX_MESSAGE_LEN), Err(Error::TooLarge));
     Ok(())
 }
+
+#[test]
+fn an_incompressible_message_over_the_frame_allowance_is_refused() {
+    // Deflate adds a few bytes to every block of noise, past 1 KiB at this size.
+    let max = 8 << 20;
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let noise: Vec<u8> = (0..max)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    assert!(tm_contract::frame::encode_within(&noise, max).is_err());
+}

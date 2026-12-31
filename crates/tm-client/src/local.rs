@@ -42,7 +42,7 @@ pub(crate) fn chosen_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn root_in(chosen: Option<&Path>, tree: LocalTree) -> io::Result<PathBuf> {
+pub(crate) fn root_in(chosen: Option<&Path>, tree: LocalTree) -> io::Result<PathBuf> {
     fn absolute_env(variable: &str) -> Option<PathBuf> {
         std::env::var_os(variable)
             .map(PathBuf::from)
@@ -176,13 +176,22 @@ impl Evidence {
 
 /// This user's application signing key, made and recorded on first use.
 pub fn app_signing_key() -> io::Result<Vec<u8>> {
-    let state = local_root(LocalTree::State)?;
-    private_root(&state)?;
+    Ok(own_key(chosen_home().as_deref(), "app")?.1)
+}
+
+/// This user's signing key for `role` under `home`, made and recorded on first
+/// use: the directory of keys, its stored form and its signer.
+pub(crate) fn own_key(
+    home: Option<&Path>,
+    role: &str,
+) -> io::Result<(PathBuf, Vec<u8>, crate::Signer)> {
+    let state = root_in(home, LocalTree::State)?;
+    private_root_in(&state, home.is_some())?;
     let keys = state.join("keys");
     private_dir(&keys)?;
-    let (key, _, _) = signing_identity(&keys, "app", |_, created| record(created))?;
+    let (key, _, signer) = signing_identity(&keys, role, |_, created| record_in(home, created))?;
     sync_directory(&keys)?;
-    Ok(key)
+    Ok((keys, key, signer))
 }
 
 /// This user's sender key, which signs what is sent from here. A machine
@@ -303,24 +312,29 @@ pub fn create_key(secret: &Path, public: &Path) -> io::Result<(PackageDigest, &'
 /// that trust file and whether this call wrote it.
 #[cfg(unix)]
 pub fn enroll_developer() -> io::Result<(PathBuf, bool)> {
-    let keys = keys_dir()?;
-    let (key, _, _) = signing_identity(&keys, "app", |_, created| record(created))?;
-    sync_directory(&keys)?;
+    let home = chosen_home();
+    let (keys, _, signer) = own_key(home.as_deref(), "app")?;
     let trust = keys.join("app.trust");
-    if fs::symlink_metadata(&trust).is_ok() {
-        private_file(&trust)?;
-        return Ok((trust, false));
+    let written = enroll_own(home.as_deref(), &trust, "fixture", &signer)?;
+    Ok((trust, written))
+}
+
+/// Trust `signer`, a key [`own_key`] made, as `publisher` in the file `trust`,
+/// unless the file is there. Returns whether this call wrote it.
+#[cfg(unix)]
+pub(crate) fn enroll_own(
+    home: Option<&Path>,
+    trust: &Path,
+    publisher: &str,
+    signer: &crate::Signer,
+) -> io::Result<bool> {
+    if fs::symlink_metadata(trust).is_ok() {
+        private_file(trust)?;
+        return Ok(false);
     }
-    let signer = crate::Signer::load(&key).map_err(|_| invalid("invalid local app signer"))?;
     // `check` accepts anything: this machine made the key.
-    enroll(
-        chosen_home().as_deref(),
-        &trust,
-        "fixture",
-        signer.public_key().as_slice(),
-        |_| Ok(()),
-    )?;
-    Ok((trust, true))
+    enroll(home, trust, publisher, signer.public_key(), |_| Ok(()))?;
+    Ok(true)
 }
 
 /// Write a trust file at `trust` for the holder of `public_key` as `publisher`,
@@ -371,7 +385,7 @@ pub(crate) fn enroll(
     publish_if_missing(trust, snapshot.unwrap_or_default().as_bytes())
 }
 
-/// Private directory for the newest archive built from a run folder.
+/// Private directory for the newest archive that `run` built.
 #[cfg(unix)]
 pub fn developer_dir() -> io::Result<PathBuf> {
     let state = local_root(LocalTree::State)?;
@@ -381,13 +395,12 @@ pub fn developer_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Where this user's pulled images are kept. The first pull makes it.
 #[cfg(unix)]
-fn keys_dir() -> io::Result<PathBuf> {
+pub fn images_dir() -> io::Result<PathBuf> {
     let state = local_root(LocalTree::State)?;
     private_root(&state)?;
-    let keys = state.join("keys");
-    private_dir(&keys)?;
-    Ok(keys)
+    Ok(state.join("images"))
 }
 
 /// Load or create a local signer, returned with its stored form and, when
@@ -571,6 +584,39 @@ pub fn publish_with<T>(
     publish_through(path, write, std::fs::File::sync_all, crate::sync_directory)
 }
 
+/// Write `archive` into `dir` and remove the others there, except those another
+/// run is using. This one counts as in use while the returned file is open.
+pub fn keep(
+    dir: &std::path::Path,
+    archive: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<std::fs::File> {
+    use std::{fs, fs::File, io};
+    // One run at a time gets past this, so a pending file is a killed run's.
+    let turn = File::create(dir.join("lock"))?;
+    turn.lock()?;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let ours = path.extension() == Some("tinymachine".as_ref())
+            || path
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b".pending-"));
+        if ours && path != archive && File::open(&path)?.try_lock().is_ok() {
+            fs::remove_file(path)?;
+        }
+    }
+    // Publishing never replaces a file, so writing one that is there is wasted.
+    if archive.symlink_metadata().is_err() {
+        match publish_with(archive, write) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            written => written?,
+        }
+    }
+    let kept = File::open(archive)?;
+    kept.lock_shared()?;
+    Ok(kept)
+}
+
 /// Publish with the given ways to settle the file, then its directory entry.
 fn publish_through<T>(
     path: &std::path::Path,
@@ -670,4 +716,45 @@ pub fn publication_parent(path: &std::path::Path) -> std::io::Result<&std::path:
         return Err(io::Error::other("output parent is not a directory"));
     }
     Ok(parent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep;
+    use std::fs;
+
+    #[test]
+    fn only_the_newest_archive_and_those_in_use_are_kept() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("tm-keep-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let names = || {
+            let mut names: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let run = |name: &str| keep(&dir, &dir.join(name), |file| file.write_all(b"x")).unwrap();
+        // A machine already there is not written again.
+        drop(run("z.tinymachine"));
+        drop(
+            keep(&dir, &dir.join("z.tinymachine"), |_| {
+                panic!("written again")
+            })
+            .unwrap(),
+        );
+        fs::write(dir.join(".pending-0"), "a killed run's").unwrap();
+        fs::write(dir.join("other"), "not an archive").unwrap();
+        let first = run("a.tinymachine");
+        // The same machine twice at once.
+        let again = run("a.tinymachine");
+        drop(run("b.tinymachine"));
+        assert_eq!(names(), ["a.tinymachine", "b.tinymachine", "lock", "other"]);
+        drop((first, again));
+        drop(run("c.tinymachine"));
+        assert_eq!(names(), ["c.tinymachine", "lock", "other"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

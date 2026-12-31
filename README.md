@@ -114,7 +114,10 @@ old one is ignored. Update absolute paths in any `run.toml` after moving.
 
 Every command below has a passing and a refusing scenario in
 [`tests/features`](tests/features), and each of its options a passing one; a
-command without these, or missing from this list, fails the tests. CI runs only the scenarios that need no VM, to keep merges
+command without these, or missing from this list, fails the tests. So does a
+shell command or `just` recipe anywhere in this file that no scenario runs
+([`readme.feature`](tests/features/readme.feature)); those that take hours run
+only with `TM_BDD_SLOW=1`, which `just release-check` sets. CI runs only the scenarios that need no VM, to keep merges
 fast. `just bdd` runs them all, first updating its fixtures on Apple Silicon (on x86_64 Linux with KVM it builds Firecracker fixtures and lists what it skips), and `just release-check` runs them with every
 other gate before a release.
 [examples/config](examples/config/README.md) has an example of each configuration file.
@@ -124,7 +127,7 @@ other gate before a release.
 | --- | --- |
 | `tinymachine init` | Create a starter project, or this host's evidence signer |
 | `tinymachine build` | Build a project into one signed `.tinymachine` file |
-| `tinymachine machine run` | Run a project folder or a signed file; `--detach` keeps a file running |
+| `tinymachine machine run` | Run a project folder, a signed file or a public image; `--detach` keeps a file running |
 | `tinymachine machine warm` | Keep a VM ready, so that `run` starts a signed file faster |
 | `tinymachine machine ps` | List background machines; `--all` adds the ended ones |
 | `tinymachine machine call` | Send input to a background machine and print its reply |
@@ -192,6 +195,38 @@ tinymachine machine run ./checker.tinymachine --input artifact
   for `run --detach` and `call`, not for this. Machines built before this need
   rebuilding.
 
+## Run a public image
+
+On an Apple Silicon Mac after `just builder`, or on Linux with KVM after `just run`
+(then set `TINYMACHINES_HOME` to its `.fixtures/run`):
+
+```sh
+echo 'cat /etc/alpine-release' | tinymachine machine run alpine:3.21
+echo 'print(6 * 7)' | tinymachine machine run python:3.12-slim
+```
+
+This downloads the image for this machine's architecture, makes it one disk, signs
+that with a key of this machine, and runs the image's own command in a VM. The disk
+and the built machine are kept in `state/images`, so later runs of that name use no
+network and only verify and boot. The machine is built again when the image, the
+build configuration or a file it names, a signing key or `tinymachine` changes. A kept machine
+whose base is no longer trusted, for example because its trust expired, is refused.
+`--pull` asks the registry what the name leads to now. Nothing removes old images:
+delete `state/images` to free the space. An existing file or folder of that name, and
+anything written as a path, such as `./alpine`, is never taken for an image.
+
+- **The image is not verified as anyone's.** It is checked against the digest the
+  registry gives, not a publisher's signature. Name a digest (`alpine@sha256:…`) to
+  get exactly that image.
+- The command takes no arguments and no `--env` yet, only standard input, and the
+  guest has no network. What it writes is gone when it stops.
+- On a Mac the guest's clock starts at 1970, as in every machine that is not warm.
+- The image must fit a 512 MiB disk, and its registry must need no login.
+- `--detach`, `--require-warm` and `--pack` do not take an image.
+
+`just images` runs the scenarios in
+[`images.feature`](tests/features/images.feature) against Docker Hub.
+
 ## Local cold-launch development fixture
 
 ### Build and run a self-contained machine
@@ -251,6 +286,9 @@ accepts. Arguments and values are stored in the machine, where anyone holding it
 can read them, so never pass a credential. A publisher declares applications with
 `package seal-pack --applications FILE`, a TOML list of `[[application]]`
 tables. The published `python` pack declares `python`.
+
+Every pack is sealed with `--pack-version VERSION`. Another version of an
+installed pack is refused until its `[pack_sources]` entry is removed.
 
 It adds the pack, seals the script with it, signs the machine with this
 machine's key and runs it.

@@ -101,7 +101,8 @@ release-check:
     just check
     # Builds or renews the fixtures that `bdd` needs.
     just coverage-check
-    just bdd
+    # Also runs the README's recipes.
+    TM_BDD_SLOW=1 just bdd
 
 # Run every command scenario. On Apple Silicon and x86_64 Linux this boots VMs and times launches.
 bdd:
@@ -130,6 +131,23 @@ bdd:
     cargo test --release --locked --test bdd --no-run
     sync
     cargo test --release --locked --test bdd -- --nocapture
+
+# Pull public images and run them in VMs, on the base `just builder` made on a Mac or `just run` on Linux.
+images:
+    #!/bin/sh
+    set -eu
+    if [ "$(uname -s)" = Darwin ]; then
+        home="${TINYMACHINES_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/tinymachines}" make='just builder'
+    else
+        home="${TM_COVERAGE_FIXTURES:-$PWD/.fixtures}/run" make='just run'
+    fi
+    if [ ! -r "$home/owner-build.toml" ]; then
+        printf 'No build configuration in %s. Run `%s` first.\n' "$home" "$make" >&2
+        exit 1
+    fi
+    # Only the configuration is used from there: each scenario has a home of its own.
+    TM_BDD_IMAGES="$home/owner-build.toml" TM_BDD_ONLY='public image:' \
+        cargo test --release --locked --test bdd every_command -- --nocapture
 
 # Boot guests in each Linux sandbox. Needs x86_64 Linux with KVM.
 sandbox-vms *flags:

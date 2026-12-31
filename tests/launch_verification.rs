@@ -401,7 +401,7 @@ fn software_pack_custody_binds_publisher_bytes_to_the_prepared_disk() -> Result<
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let manifest = format!(
-        "version = 1\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = 'tools'\n\
+        "version = 1\npack_version = '1'\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = 'tools'\n\
          contribution_kind = 'software_disk'\ncontribution_len = 4096\ncontribution_digest = '{}'\n\
          public_key = '{public_key}'\n[publisher]\nname = 'tools-publisher'\nkey_id = '{}'\n\
          [target]\narch = 'aarch64'\nabi = 'linux-mailbox-v1'\n",
@@ -587,7 +587,7 @@ fn machine_requires_independent_current_pack_trust() -> Result<(), Box<dyn Error
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let manifest = format!(
-        "version = 1\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = 'tools'\n\
+        "version = 1\npack_version = '1'\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = 'tools'\n\
          contribution_len = 3\ncontribution_digest = '{}'\n\
          public_key = '{public_key}'\n[publisher]\nname = 'tools-publisher'\nkey_id = '{}'\n\
          [target]\narch = 'aarch64'\nabi = 'linux-mailbox-v1'\n",
@@ -1157,7 +1157,7 @@ fn composed_packs_need_an_embedded_base_current_trust_and_their_memory_minimum()
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let manifest = format!(
-        "version = 1\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = 'tools'\n\
+        "version = 1\npack_version = '1'\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = 'tools'\n\
          contribution_len = 3\ncontribution_digest = '{}'\n\
          public_key = '{public_key}'\n[publisher]\nname = 'tools-publisher'\nkey_id = '{}'\n\
          [target]\narch = 'aarch64'\nabi = 'linux-mailbox-v1'\n\

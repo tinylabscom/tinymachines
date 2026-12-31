@@ -114,6 +114,11 @@ pub fn manifest_length(header: &[u8; HEADER_BYTES]) -> Result<usize, Error> {
     }
 }
 
+/// An identifier that may also hold dots, as upstream versions do.
+fn version(value: &str) -> bool {
+    !value.starts_with('.') && identifier(&value.replace('.', "_"))
+}
+
 /// A program a software-disk pack offers by name.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -238,8 +243,9 @@ struct Manifest {
     suite: String,
     publisher: PublisherIdentity,
     name: String,
-    // Optional only so that an older pack gets a refusal that says what to do.
-    public_key: Option<String>,
+    public_key: String,
+    // `version` above is this manifest's format.
+    pack_version: String,
     target: GuestTarget,
     #[serde(default)]
     contribution_kind: ContributionKind,
@@ -254,8 +260,16 @@ struct Manifest {
 }
 
 impl Manifest {
-    /// Names are printed from unverified claims, so this also guards those.
-    fn check_applications(&self) -> Result<(), Error> {
+    fn software_disk(&self) -> Option<SoftwareDisk> {
+        (self.contribution_kind == ContributionKind::SoftwareDisk).then_some(SoftwareDisk {
+            len: self.contribution_len,
+            digest: self.contribution_digest,
+        })
+    }
+
+    /// The version and names are printed from unverified claims, so this also
+    /// guards those.
+    fn check_printed(&self) -> Result<(), Error> {
         let unique = |index: usize, name: &str| {
             !self.applications[..index]
                 .iter()
@@ -267,7 +281,8 @@ impl Manifest {
             .enumerate()
             .all(|(index, app)| app.usable() && unique(index, &app.name));
         let on_a_disk = self.contribution_kind == ContributionKind::SoftwareDisk;
-        if usable && (on_a_disk || self.applications.is_empty()) {
+        let versioned = version(&self.pack_version);
+        if versioned && usable && (on_a_disk || self.applications.is_empty()) {
             Ok(())
         } else {
             Err(Error::Manifest)
@@ -276,7 +291,7 @@ impl Manifest {
 
     /// Declarations every pack must satisfy, whoever signed it.
     fn check(&self) -> Result<(), Error> {
-        self.check_applications()?;
+        self.check_printed()?;
         if self.mailbox.is_some()
             && !crate::GuestArch::ALL
                 .iter()
@@ -333,6 +348,8 @@ pub struct PackDeclaration<'a> {
     pub mailbox: Option<MailboxContract>,
     /// Programs offered by name; software disks only.
     pub applications: &'a [Application],
+    /// The publisher's version of this pack.
+    pub version: &'a str,
 }
 
 /// Signed evidence, framed so that only the contribution has to follow it.
@@ -380,13 +397,11 @@ impl PackDeclaration<'_> {
                 key_id,
             },
             name: self.name.into(),
-            public_key: Some(
-                signer
-                    .public_key()
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect(),
-            ),
+            public_key: signer
+                .public_key()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
             target: self.target,
             contribution_kind,
             contribution_len,
@@ -394,6 +409,7 @@ impl PackDeclaration<'_> {
             resources: self.resources,
             mailbox: self.mailbox,
             applications: self.applications.to_vec(),
+            pack_version: self.version.into(),
         };
         manifest.check()?;
         let manifest = toml::to_string(&manifest).map_err(|_| Error::Manifest)?;
@@ -490,12 +506,14 @@ impl PackResources {
 pub struct PackClaims {
     /// Pack name.
     pub name: String,
+    /// The version it says it is.
+    pub version: String,
     /// Who it says signed it.
     pub publisher: PublisherIdentity,
     /// The key it says signed it, which has the publisher's key ID.
     pub public_key: Vec<u8>,
-    /// Whether it says it holds a software disk.
-    pub software_disk: bool,
+    /// The software disk it says it holds, if any.
+    pub software_disk: Option<SoftwareDisk>,
     /// The guest it says it was made for.
     pub target: GuestTarget,
     /// The programs it says it offers.
@@ -525,12 +543,7 @@ impl VerifiedPack {
 
     /// Signed disk identity when this contribution is a raw software image.
     pub fn software_disk(&self) -> Option<SoftwareDisk> {
-        (self.manifest.contribution_kind == ContributionKind::SoftwareDisk).then_some(
-            SoftwareDisk {
-                len: self.manifest.contribution_len,
-                digest: self.manifest.contribution_digest,
-            },
-        )
+        self.manifest.software_disk()
     }
 
     /// Read the authenticated Call contract, when present.
@@ -635,11 +648,13 @@ impl PackEvidence<'_> {
         if !identifier(&manifest.publisher.name) {
             return Err(Error::Manifest);
         }
-        manifest.check_applications()?;
+        manifest.check_printed()?;
         Ok(PackClaims {
+            software_disk: manifest.software_disk(),
             name: manifest.name,
+            // `parse` refused a manifest without one.
+            version: manifest.pack_version,
             public_key,
-            software_disk: manifest.contribution_kind == ContributionKind::SoftwareDisk,
             publisher: manifest.publisher,
             target: manifest.target,
             applications: manifest.applications,
@@ -662,11 +677,7 @@ impl PackEvidence<'_> {
         {
             return Err(Error::Manifest);
         }
-        let public_key = manifest
-            .public_key
-            .as_deref()
-            .ok_or(Error::PackWithoutKey)?;
-        let public_key = crate::decode_hex::<{ tm_keys::PUBLIC_KEY_LEN }>(public_key)
+        let public_key = crate::decode_hex::<{ tm_keys::PUBLIC_KEY_LEN }>(&manifest.public_key)
             .filter(|key| PackageDigest::of(key) == manifest.publisher.key_id)
             .ok_or(Error::Manifest)?;
         Ok((manifest, public_key.to_vec()))

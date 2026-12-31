@@ -242,7 +242,7 @@ impl Owner {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         let manifest = format!(
-            "version = 1\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = '{name}'\n\
+            "version = 1\npack_version = '1'\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = '{name}'\n\
              contribution_kind = '{kind}'\ncontribution_len = {}\ncontribution_digest = '{}'\n\
              public_key = '{public_key}'\n[publisher]\nname = 'tools-fixture'\nkey_id = '{}'\n\
              [target]\narch = 'aarch64'\nabi = '{}'\n{extra}",
@@ -966,6 +966,122 @@ fn an_image_record_needs_the_image_base_and_a_disk_signed_as_root() {
     // A pack without a disk has nothing to mount.
     owner.pack("root", "rootfs", &contribution("opt/tinymachine/tool"), "");
     assert!(seal(&config(&["root"]), None, &["root"]).is_err());
+}
+
+/// The owner's configuration names no pack; the caller brings the one disk.
+#[test]
+fn an_image_root_is_the_only_pack_and_is_verified_like_one() {
+    let owner = Owner::new("image-root");
+    owner.mounting_parent();
+    owner.pack("root", "software_disk", &disk(2), "");
+    owner.pack("tools", "software_disk", &disk(2), "");
+    let config = format!(
+        "{}[custom_bases.image]\narchive = 'parent.boot'\npin = '{}'\n{}",
+        owner.config(&["tools"]),
+        owner.base_pin(),
+        Owner::trust("custom_bases.image.trust", "base", "boot-fixture"),
+    );
+    owner.write("owner.toml", config.as_bytes());
+    owner.write("record", b"TMIMAGE1rest");
+    owner.write("script", b"#!/bin/sh");
+    let (archive, trust) = (owner.path("root.tinypack"), owner.path("pack.toml"));
+    let good = tm_build::ImageRoot {
+        archive: &archive,
+        pin: owner.pin("root.tinypack"),
+        trust: &trust,
+        publisher: "tools-fixture",
+    };
+    let seal = |program: &str, root, packs: &[String]| {
+        tm_build::seal_program(
+            tm_build::Program::File(&owner.path(program)),
+            &owner.path("owner.toml"),
+            tm_build::ProgramSelection {
+                image_root: Some(root),
+                packs,
+                ..Default::default()
+            },
+        )
+    };
+    let sealed = seal("record", good, &[]).expect("sealed");
+    assert_eq!(sealed.pack_trust.len(), 1);
+    assert_eq!(sealed.pack_trust[0].snapshot, trust);
+
+    for (program, packs) in [("record", &["tools".to_owned()][..]), ("script", &[])] {
+        assert_refused!(seal(program, good, packs).unwrap_err(), Error::ImageRoot);
+    }
+    let pin = PackageDigest::of(b"other");
+    assert_refused!(
+        seal("record", tm_build::ImageRoot { pin, ..good }, &[]).unwrap_err(),
+        Error::Digest
+    );
+    let trust = owner.path("base.toml");
+    for other in [
+        tm_build::ImageRoot {
+            publisher: "someone",
+            ..good
+        },
+        tm_build::ImageRoot {
+            trust: &trust,
+            ..good
+        },
+    ] {
+        assert_refused!(
+            seal("record", other, &[]).unwrap_err(),
+            Error::ArtifactTrust(_)
+        );
+    }
+    // Its key may be neither the application's nor the base's.
+    let archive = owner.path("overlap.tinypack");
+    let trusts = ["app.toml", "base.toml"].map(|name| owner.path(name));
+    for (key, publisher, trust) in [
+        ("app", "fixture", &trusts[0]),
+        ("base", "boot-fixture", &trusts[1]),
+    ] {
+        owner.write("root.ext4", &disk(2));
+        let mut bytes = Vec::new();
+        tm_build::seal_pack(
+            &tm_build::PackSeal {
+                name: "root",
+                publisher,
+                version: "1",
+                arch: GuestArch::Aarch64,
+                contents: tm_build::PackContents::SoftwareDisk(&owner.path("root.ext4")),
+                resources: Default::default(),
+                mailbox: None,
+                applications: &[],
+            },
+            &owner.read(&format!("{key}.der")),
+        )
+        .expect("signed")
+        .write(&mut bytes)
+        .expect("written");
+        owner.write("overlap.tinypack", &bytes);
+        let overlap = tm_build::ImageRoot {
+            archive: &archive,
+            pin: PackageDigest::of(&bytes),
+            trust,
+            publisher,
+        };
+        assert_refused!(
+            seal("record", overlap, &[]).unwrap_err(),
+            Error::SignerOverlap
+        );
+    }
+    let archive = owner.path("tools.tinypack");
+    let pin = owner.pin("tools.tinypack");
+    assert_refused!(
+        seal(
+            "record",
+            tm_build::ImageRoot {
+                archive: &archive,
+                pin,
+                ..good
+            },
+            &[]
+        )
+        .unwrap_err(),
+        Error::ImageRoot
+    );
 }
 
 /// A script has nowhere else to ask for memory.

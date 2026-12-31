@@ -15,6 +15,8 @@ use crate::{PackageDigest, TrustSource};
 pub struct InstalledPack {
     /// The name to select it by.
     pub name: String,
+    /// The publisher's version of it.
+    pub version: String,
     /// Who signed it.
     pub publisher: String,
     /// The guest architecture it was made for.
@@ -27,6 +29,8 @@ pub struct InstalledPack {
 pub struct PackPublisher {
     /// The pack's name.
     pub pack: String,
+    /// The version, as the pack states it.
+    pub version: String,
     /// The publisher's name, as the pack states it.
     pub publisher: String,
     /// Digest of the publisher's public key.
@@ -52,16 +56,16 @@ const PUBLISHED: [Published<'static>; 2] = [
     Published {
         name: "python",
         arch: "aarch64",
-        url: "https://github.com/tinylabscom/tinymachines-packs/releases/download/python/3.14.11-r2/python-aarch64.tinypack",
-        size: 67_119_290,
-        pin: "2e3ec391af0bd21661dd64c4ec18294d99ec07615dec38efe43774bd884403812657f4b951bca15fcb2a7f9e16179117",
+        url: "https://github.com/tinylabscom/tinymachines-packs/releases/download/python/3.14.11-r3/python-aarch64.tinypack",
+        size: 67_119_318,
+        pin: "25e4a7d2d56dbf0fe79dcd23a9c9fc96dbfe4567b33ab8bb225a32d2dbdddc0feb22c358f8ab01b5fefed104e8d20fba",
     },
     Published {
         name: "python",
         arch: "x86_64",
-        url: "https://github.com/tinylabscom/tinymachines-packs/releases/download/python/3.14.11-r2/python-x86_64.tinypack",
-        size: 67_119_289,
-        pin: "8ac37a862e02f936d404d5ffe660cbb71a4eb0db4300c4ba3df8d93f259fe0eee2e62249843ddcd162f23e2c08b367f6",
+        url: "https://github.com/tinylabscom/tinymachines-packs/releases/download/python/3.14.11-r3/python-x86_64.tinypack",
+        size: 67_119_317,
+        pin: "dab1922864737d8c564fd4862c93c61ca9d35ea6420199cd786aed01058b3822659c9da685d86e798dd6ae84abebd397",
     },
 ];
 
@@ -295,6 +299,7 @@ fn add(
     } else if !keys.iter().any(|key| PackageDigest::of(key) == key_id) {
         let asked = PackPublisher {
             pack: name.clone(),
+            version: claims.version.clone(),
             publisher: publisher.clone(),
             key_id,
         };
@@ -396,6 +401,7 @@ fn install(
         return if checked == Some(installed) {
             Ok(InstalledPack {
                 name,
+                version: claims.version,
                 publisher,
                 arch: claims.target.arch,
                 archive_pin: pin,
@@ -465,6 +471,7 @@ fn install(
     }
     Ok(InstalledPack {
         name,
+        version: claims.version,
         publisher,
         arch: claims.target.arch,
         archive_pin: pin,
@@ -472,7 +479,7 @@ fn install(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use tm_build::{PackContents, PackSeal};
@@ -513,7 +520,12 @@ mod tests {
             body: &[u8],
         ) -> (PathBuf, Vec<u8>) {
             let rootfs = self.0.join("rootfs.cpio");
-            fs::write(&rootfs, cpio(body)).unwrap();
+            let files = [
+                ("opt", 0o040_755, &[][..]),
+                ("opt/tinymachine", 0o040_755, &[]),
+                ("opt/tinymachine/tool", 0o100_755, body),
+            ];
+            fs::write(&rootfs, cpio(&files)).unwrap();
             let mut sealed = tm_build::seal_pack(
                 &PackSeal {
                     applications: &[],
@@ -523,6 +535,7 @@ mod tests {
                     contents: PackContents::Rootfs(&rootfs),
                     resources: Default::default(),
                     mailbox: None,
+                    version: "1",
                 },
                 key,
             )
@@ -556,7 +569,8 @@ mod tests {
                 pack,
                 &self.config(),
                 keys,
-                &mut |_| {
+                &mut |publisher| {
+                    assert_eq!(publisher.version, "1");
                     asked += 1;
                     Ok(yes)
                 },
@@ -588,17 +602,12 @@ mod tests {
         )
     }
 
-    fn cpio(body: &[u8]) -> Vec<u8> {
+    pub(crate) fn cpio(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
         let mut output = Vec::new();
-        for (name, mode, data) in [
-            ("opt", 0o040_755, &[][..]),
-            ("opt/tinymachine", 0o040_755, &[]),
-            ("opt/tinymachine/tool", 0o100_755, body),
-            ("TRAILER!!!", 0, &[]),
-        ] {
+        for (name, mode, data) in entries.iter().chain(&[("TRAILER!!!", 0, &[][..])]) {
             let mut header = String::from("070701");
             let (size, name_len) = (data.len() as u32, name.len() as u32 + 1);
-            for field in [0, mode, 0, 0, 1, 0, size, 0, 0, 0, 0, name_len, 0] {
+            for field in [0, *mode, 0, 0, 1, 0, size, 0, 0, 0, 0, name_len, 0] {
                 header.push_str(&format!("{field:08x}"));
             }
             output.extend(header.bytes().chain(name.bytes()).chain([0]));
@@ -932,6 +941,7 @@ mod tests {
                 resources: Default::default(),
                 mailbox: None,
                 applications: std::slice::from_ref(&show),
+                version: "1",
             },
             &key,
         )

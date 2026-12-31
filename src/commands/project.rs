@@ -1,15 +1,16 @@
-//! Running a project folder: build it, sign it with this machine's own key,
-//! and launch it through the same verification and admission as a file.
+//! Running a project folder, a script or a public image: build or seal it, sign it
+//! with this machine's own key, and launch it through the same verification and
+//! admission as a file.
 
 use std::ffi::OsString;
-use std::fs;
+use std::fs::File;
 use std::io::{self, IsTerminal as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use tm_client::{
     BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalBackend, LocalPolicy, LocalRun,
-    MAX_KEY_BYTES, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
+    MAX_KEY_BYTES, MachineFile, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
     ProgramSelection, SealedMachine, TrustSource, add_pack, add_published_pack, choose_word,
     claimed_applications, pack_names, read_bounded,
 };
@@ -18,7 +19,7 @@ use super::reply::read_input;
 use super::run::{launch, piped_input};
 use crate::local::run_config;
 use crate::local::{
-    Evidence, app_signing_key, developer_dir, enroll_developer, operator_profile, publish_with,
+    Evidence, app_signing_key, developer_dir, enroll_developer, images_dir, keep, operator_profile,
 };
 use crate::{
     error::{Error, WithFields},
@@ -75,6 +76,7 @@ fn downloading(pack: &str, url: &str, size: u64, output: Output) {
 fn ask(asked: &PackPublisher, output: Output) -> io::Result<bool> {
     let PackPublisher {
         pack,
+        version,
         publisher,
         key_id,
     } = asked;
@@ -85,7 +87,9 @@ fn ask(asked: &PackPublisher, output: Output) -> io::Result<bool> {
              pass --key with its public key file"
         )));
     }
-    eprint!("New publisher {publisher:?}, pack {pack}\nkey SHA-384: {key_id}\nTrust it? [y/N] ");
+    eprint!(
+        "New publisher {publisher:?}, pack {pack} {version}\nkey SHA-384: {key_id}\nTrust it? [y/N] "
+    );
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
@@ -130,7 +134,7 @@ pub(super) fn run(
         },
     )?;
     launch_built(
-        built.machine,
+        |dir| kept(built.machine, dir),
         built.model_credential,
         &config,
         input,
@@ -165,7 +169,7 @@ pub(super) fn run_words(
             ..ProgramSelection::default()
         },
     )?;
-    launch_built(built, None, &config, input, output)
+    launch_built(|dir| kept(built, dir), None, &config, input, output)
 }
 
 /// Refuse a mistyped command before any pack is installed or publisher trusted.
@@ -180,9 +184,103 @@ fn refuse_early(
     Ok(())
 }
 
-/// Sign with this machine's trust, keep the archive, and launch it.
+/// What writes a build configuration with the base that images run on.
+const MAKE_IMAGE_BASE: &str = if cfg!(target_os = "macos") {
+    "`just builder` in a TinyMachines checkout makes one"
+} else {
+    "`just run` in a TinyMachines checkout makes one, in .fixtures/run: set TINYMACHINES_HOME to it"
+};
+
+/// Run the own command of the public image `name`. What an earlier run pulled is
+/// used without the network, unless `fresh`.
+pub(super) fn run_image(
+    name: &str,
+    fresh: bool,
+    config: Option<PathBuf>,
+    input: Option<&Path>,
+    output: Output,
+) -> Result<(), Error> {
+    if let Err(error) = tm_oci::ImageReference::parse(name) {
+        return Err(not_an_image(name, error));
+    }
+    // Ahead of the download and of any new key.
+    let no_base = |why: String| {
+        format!(
+            "no file or folder is named {name}, and it cannot run as an image: {why}; \
+             {MAKE_IMAGE_BASE}"
+        )
+    };
+    let config = owner_config(config).map_err(|error| no_base(error.to_string()))?;
+    if !has_image_base(&read_bounded(&config, 64 * 1024)?)? {
+        return Err(no_base(format!("{} has no base named image", config.display())).into());
+    }
+    let input = input.map(read_input).transpose()?;
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        arch => return Err(format!("images do not run on {arch}").into()),
+    };
+    let mut asked = false;
+    let image = tm_oci::pull(name, arch, &images_dir()?, fresh, || {
+        asked = true;
+        if matches!(output, Output::Text) {
+            eprintln!("Pulling {name} for {arch}");
+        }
+    })
+    .map_err(|error| not_an_image(name, error))?;
+    if matches!(output, Output::Text) {
+        eprintln!("Running image {name} ({})", image.digest);
+        if asked {
+            eprintln!("It is what the registry names, but no publisher's signature was checked.");
+        }
+    }
+    let (machine, in_use) = Client::local().seal_image(&image, &config)?;
+    launch_built(
+        |_| Ok((machine, Some(in_use))),
+        None,
+        &config,
+        input,
+        output,
+    )
+}
+
+/// `error`, and where it means that `name` is no image, that it is no file either.
+fn not_an_image(name: &str, error: tm_oci::Error) -> Error {
+    match error {
+        tm_oci::Error::InvalidReference(_)
+        | tm_oci::Error::Status {
+            code: 401 | 403 | 404,
+            ..
+        } => {
+            format!("{name:?} is neither a file or folder here nor a public image: {error}").into()
+        }
+        tm_oci::Error::Status { code: 429, .. } => {
+            format!("{error}: the registry limits anonymous downloads; try again later").into()
+        }
+        error => error.into(),
+    }
+}
+
+/// Keep `built` in `dir`, in use while the returned file is open.
+fn kept(mut built: SealedMachine, dir: &Path) -> Result<(MachineFile, Option<File>), Error> {
+    // This digest covers the base, and so an image's disk too.
+    let archive = dir.join(format!("{}.tinymachine", built.application));
+    let in_use = keep(dir, &archive, |file| built.write_archive(file).map(drop))?;
+    let machine = MachineFile {
+        memory_mib: built.launch_memory_mib(),
+        archive,
+        application: built.application,
+        base: built.base,
+        input_base: built.input_base,
+        base_trust: built.base_trust,
+        pack_trust: built.pack_trust,
+    };
+    Ok((machine, Some(in_use)))
+}
+
+/// Sign with this machine's trust and launch the machine.
 fn launch_built(
-    mut built: SealedMachine,
+    machine: impl FnOnce(&Path) -> Result<(MachineFile, Option<File>), Error>,
     model_credential: Option<PathBuf>,
     config: &Path,
     input: Option<Vec<u8>>,
@@ -199,7 +297,7 @@ fn launch_built(
     // Only after the build succeeds: a failed one must not change what is trusted.
     let (trust, enrolled) = enroll_developer()?;
     if enrolled && matches!(output, Output::Text) {
-        eprintln!("This machine now trusts its own signer for the folders you run.");
+        eprintln!("This machine now trusts its own signer for the machines it builds.");
     }
     // The trust change stands even if the run then fails, so both reports say it.
     let ran = || -> Result<(), Error> {
@@ -208,47 +306,34 @@ fn launch_built(
             None => piped_input()?,
         };
         let dir = developer_dir()?;
-        let archive = dir.join(format!("{}.tinymachine", built.application));
-        // Only the newest build is kept.
-        for entry in fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path != archive && path.extension() == Some("tinymachine".as_ref()) {
-                fs::remove_file(path)?;
-            }
-        }
-        match publish_with(&archive, |file| built.write_archive(file)) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            written => {
-                written?;
-            }
-        }
+        let (machine, _in_use) = machine(&dir)?;
         let evidence = Evidence::open()?;
         let model = model_credential
             .as_deref()
             .map(ModelGrant::anthropic)
             .transpose()?;
-        let packs: Vec<_> = built.pack_trust.iter().map(source).collect();
+        let packs: Vec<_> = machine.pack_trust.iter().map(source).collect();
         launch(
             &LaunchRequest {
-                application: &archive,
+                application: &machine.archive,
                 boot_bundle: None,
             },
             &LocalRun {
                 trust: LaunchTrust {
                     packs: &packs,
-                    expected_application: built.application,
-                    expected_boot_bundle: Some(built.base),
+                    expected_application: machine.application,
+                    expected_boot_bundle: Some(machine.base),
                     application: TrustSource {
                         snapshot: &trust,
                         publisher: "fixture",
                         minimum_generation: 1,
                     },
-                    boot_bundle: source(&built.base_trust),
+                    boot_bundle: source(&machine.base_trust),
                 },
                 policy: LocalPolicy {
                     digest: PackageDigest::of(&owner),
                     max_vcpus: 1,
-                    max_memory_mib: built.launch_memory_mib(),
+                    max_memory_mib: machine.memory_mib,
                     backend,
                 },
                 evidence_root: &evidence.root,
@@ -280,6 +365,18 @@ fn source(trust: &OperatorTrust) -> TrustSource<'_> {
     }
 }
 
+/// Whether that file names the base that images run on. Sealing checks the rest.
+fn has_image_base(config: &[u8]) -> Result<bool, Error> {
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        #[serde(default)]
+        custom_bases: toml::Table,
+    }
+    let owner: Owner = toml::from_str(std::str::from_utf8(config)?)
+        .map_err(|_| "invalid [custom_bases] in the build configuration")?;
+    Ok(owner.custom_bases.contains_key("image"))
+}
+
 /// The backend for what `owner-build.toml` seals: its `[firecracker]` pin on
 /// Linux, else HVF. The rest of that file is the builder's to check.
 fn owner_backend(config: &[u8], root: &Path) -> Result<LocalBackend, Error> {
@@ -295,7 +392,51 @@ fn owner_backend(config: &[u8], root: &Path) -> Result<LocalBackend, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tm_client::FirecrackerSandbox;
+
+    #[test]
+    fn no_image_base_names_the_command_to_run() {
+        let dir = std::env::temp_dir().join(format!("tm-no-image-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let config = dir.join("owner-build.toml");
+        fs::write(
+            &config,
+            "workload_base = 'base'\n[custom_bases.disk-packs]\n",
+        )
+        .unwrap();
+        // A registry that cannot exist: asking it would fail in another way.
+        let error = run_image("no.invalid/a", false, Some(config), None, Output::Json);
+        fs::remove_dir_all(&dir).unwrap();
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("no base named image"), "{error}");
+        let command = if cfg!(target_os = "macos") {
+            "`just builder`"
+        } else {
+            "`just run`"
+        };
+        assert!(error.contains(command), "{error}");
+    }
+
+    #[test]
+    fn unknown_name_says_neither_file_nor_image() {
+        let error = run_image("No Such", false, None, None, Output::Json).unwrap_err();
+        assert!(error.to_string().contains("neither a file or folder"));
+        let answered = |code| {
+            let host = "registry".into();
+            not_an_image("absent", tm_oci::Error::Status { host, code }).to_string()
+        };
+        for code in [401, 403, 404] {
+            let error = answered(code);
+            assert!(error.contains("neither a file or folder"), "{error}");
+            assert!(error.contains(&code.to_string()), "{error}");
+        }
+        // The registry's own trouble says nothing about the name.
+        assert!(!answered(500).contains("neither"));
+        let limited = answered(429);
+        assert!(limited.contains("429"), "{limited}");
+        assert!(limited.contains("try again later"), "{limited}");
+    }
 
     #[test]
     fn a_download_is_announced_in_either_output() {
