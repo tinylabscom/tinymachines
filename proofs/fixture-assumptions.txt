@@ -123,9 +123,13 @@ tm_audit.private_dir_builder
 tm_audit.receipt.ExecutionReceipt
 tm_audit.sync_ordered
 tm_audit.valid_attempt_id
+tm_audit.wire.Chain
+tm_audit.wire.Chain.Insts.CoreDefaultDefault.default
+tm_audit.wire.Chain.push
 tm_audit.wire.Record
 tm_audit.wire.Signer.adopt
 tm_audit.wire.Signer.public_key
+tm_audit.wire.field
 tm_audit.wire.sha384
 tm_keys.Error
 tm_keys.Signer
