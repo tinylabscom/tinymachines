@@ -3,11 +3,16 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <fcntl.h>
+#include <net/if.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
 #include <sys/reboot.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <linux/vm_sockets.h>
@@ -55,6 +60,31 @@ int __wrap_accept4(int fd, struct sockaddr *addr, socklen_t *len, int flags)
     assert(*len == sizeof(peer));
     *(struct sockaddr_vm *)addr = peer;
     return __real_accept4(fd, NULL, NULL, flags);
+}
+
+/* PID 1 opens up /tmp and brings up loopback before it listens. Only root may
+   do either, so stand in for both and check what was asked for. */
+int __real_chmod(const char *, mode_t);
+int __wrap_chmod(const char *path, mode_t mode)
+{
+    if (strcmp(path, "/tmp") != 0)
+        return __real_chmod(path, mode);
+    assert(mode == 01777);
+    return 0;
+}
+
+int __real_ioctl(int, unsigned long, ...);
+int __wrap_ioctl(int fd, unsigned long request, ...)
+{
+    va_list arguments;
+    va_start(arguments, request);
+    void *argument = va_arg(arguments, void *);
+    va_end(arguments);
+    if (request != SIOCSIFFLAGS)
+        return __real_ioctl(fd, request, argument);
+    const struct ifreq *link = argument;
+    assert(strcmp(link->ifr_name, "lo") == 0 && (link->ifr_flags & IFF_UP));
+    return 0;
 }
 
 int __wrap_reboot(int cmd)

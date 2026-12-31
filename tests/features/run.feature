@@ -31,6 +31,12 @@ Scenario: with no --input the program runs on empty input and prints its output
   Then it succeeds
   And the output contains "filtered 0 bytes"
 
+Scenario: a program has a /tmp and loopback without any pack
+  Given a built machine from the "local" project
+  When I run "machine run owner/app.tinymachine"
+  Then it succeeds
+  And the output contains "tmp and loopback work"
+
 Scenario: the program's own status is the command's
   Given a built machine from the "filter" project
   And a file "input" containing "x"

@@ -2531,6 +2531,8 @@ The guest startup change comes first, because the rest depends on it.
   state uses [Slice 7](#7-volumes-checkpoints-and-warm-launch) volumes: a pack
   declares that it needs a named volume, the operator attaches one at boot, the
   signed request names it, and neither the data nor the grant is in the archive.
+  `/tmp` and loopback are done in the guest, and passed on Apple Silicon and on
+  Firecracker (x86_64, arm64); open until the bases are signed.
 
 Next after 6b: a pack's service can instead be a background program in the same
 machine, reached on the same loopback port. The guest starts it, waits for it,
