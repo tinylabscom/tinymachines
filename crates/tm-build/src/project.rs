@@ -1397,6 +1397,44 @@ fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, BuildEvid
     parse_toml(&read_named(path, MAX_MANIFEST)?)
 }
 
+/// The trust `owner_config` names for the base and for each pack that `application`
+/// was sealed with. A pack whose publisher it does not name is left out, so a launch
+/// refuses for want of it.
+///
+/// # Errors
+/// Refuses a configuration no build would accept.
+pub fn launch_trust(
+    owner_config: &Path,
+    application: Option<&tm_package::VerifiedPackage>,
+) -> Result<(OperatorTrust, Vec<OperatorTrust>), BuildEvidenceError> {
+    let root = owner_config.parent().ok_or(BuildEvidenceError::Manifest)?;
+    let owner: OwnerConfig = read_toml(owner_config)?;
+    let packs: Vec<_> = application
+        .into_iter()
+        .flat_map(tm_package::VerifiedPackage::pack_evidence)
+        .collect();
+    let base = if packs.is_empty() {
+        application.and_then(|application| {
+            let pin = application.manifest().base_digest;
+            let mut bases = owner.custom_bases.values();
+            bases.find(|base| base.pin == pin).map(|base| &base.trust)
+        })
+    } else {
+        // Sealing with packs signs a new base.
+        owner.prepared_base_trust.as_ref()
+    };
+    let packs = packs.iter().filter_map(|pack| {
+        let publisher = pack.claims().ok()?.publisher.name;
+        let mut sources = owner.pack_sources.values();
+        let source = sources.find(|source| source.trust.publisher == publisher)?;
+        Some(source.trust.resolved(root))
+    });
+    Ok((
+        base.unwrap_or(&owner.workload_base_trust).resolved(root),
+        packs.collect(),
+    ))
+}
+
 /// The archive `owner_config` holds for the pack `name`, as written there.
 ///
 /// # Errors

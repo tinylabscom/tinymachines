@@ -8,13 +8,14 @@ pub(crate) mod run_config;
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) use tm_client::local::warm_root;
+#[cfg(unix)]
+pub(crate) use tm_client::local::{
+    DEVELOPER, developer_dir, enroll_developer, images_dir, installed_profile, operator_profile,
+    runs_root, sender, trusted_file,
+};
 pub(crate) use tm_client::local::{
     Evidence, LocalTree, app_signing_key, create_output_dir, has_sender_key, keep, launch_signer,
     local_root, publish, publish_with, unused_output,
-};
-#[cfg(unix)]
-pub(crate) use tm_client::local::{
-    developer_dir, enroll_developer, images_dir, operator_profile, runs_root, sender, trusted_file,
 };
 
 /// Where the host that keeps `machine` warm, if there is one, can be found.

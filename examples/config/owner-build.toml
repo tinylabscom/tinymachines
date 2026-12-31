@@ -4,7 +4,8 @@
 
 workload_base = "mailbox.boot"
 workload_base_pin = "<digest `base seal-fixture` prints, 96 hex digits>"
-# Used by `build`. `run <folder>` signs with your own developer key instead.
+# Signs what `build` and `package seal` make. Leave it out to sign with this machine's
+# own key, as `run <folder>` always does; those files then run here with no run.toml.
 app_signing_key = "app.der"
 # Needed to build bases and to compose packs.
 boot_signing_key = "boot.der"

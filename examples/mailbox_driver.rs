@@ -252,7 +252,17 @@ fn run(_command: Command, _json: bool) -> Result<(), Error> {
 
 #[cfg(unix)]
 fn run(command: Command, json: bool) -> Result<(), Error> {
-    use run_config::with_run_config;
+    use run_config::{Config, Settings};
+
+    fn with_run_config<T>(
+        application: &Path,
+        config: &Path,
+        run: impl FnOnce(tm_client::LaunchRequest<'_>, tm_client::LocalRun<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        Settings::default()
+            .resolve(application, Some(Config::load(config)?))?
+            .launch(application, Default::default(), Default::default(), run)
+    }
 
     let client = Client::local();
     match command {

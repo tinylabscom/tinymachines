@@ -61,7 +61,6 @@ kept=$(sed -n '/^\[pack_sources\./,$p' owner-build.toml 2>/dev/null || true)
 cat > owner-build.toml <<CONFIG
 workload_base = "mailbox.boot"
 workload_base_pin = "$base"
-app_signing_key = "state/keys/app.pkcs8"
 boot_signing_key = "base/state/keys/app.pkcs8"
 
 [workload_base_trust]
@@ -89,10 +88,5 @@ $vmm
 $kept
 CONFIG
 cc -static -Os -o app "$project/app.c"
-application=$("$cli" package seal --program app app.tinymachine | sed -n 's/^application: sha384://p')
-{
-    sed -e "s/<SHA-384 of the application.*>/$application/" -e 's|\.\./state/|state/|' \
-        -e 's|"app-trust.toml"|"state/keys/app.trust"|' "$repo/examples/config/run.toml"
-    printf '\n[firecracker]\n%s\n' "$vmm"
-} > run.toml
-exec "$cli" machine run app.tinymachine --config "$PWD/run.toml"
+"$cli" package seal --program app app.tinymachine >&2
+exec "$cli" machine run app.tinymachine

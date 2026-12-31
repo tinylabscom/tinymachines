@@ -25,8 +25,9 @@ mkdir -p "$home/builder"
 work=$(mktemp -d "$home/builder/new.XXXXXX")
 trap 'rm -rf "${work:?}"' EXIT
 cd "$home/builder"
-# KEY PUBLISHER: three separate signers, each made with its trust on first use.
-for pair in boot:boot-fixture app:fixture builder:builder-fixture; do
+# KEY PUBLISHER: two separate signers, each made with its trust on first use. The
+# CLI makes the third, which signs applications.
+for pair in boot:boot-fixture builder:builder-fixture; do
     name=${pair%:*}
     [[ -f $name.der ]] || openssl genpkey -algorithm ML-DSA-87 -outform DER -out "$name.der"
     # No expiry: deleting the file withdraws the trust.

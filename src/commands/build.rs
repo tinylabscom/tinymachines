@@ -48,6 +48,10 @@ impl Args {
             #[cfg(not(unix))]
             None => return Err("managed builds require Apple Silicon macOS".into()),
         };
+        #[cfg(unix)]
+        let key = super::project::default_signing_key(&config)?;
+        #[cfg(not(unix))]
+        let key: Option<Vec<u8>> = None;
         let built = Client::local().build_with(
             &self.project,
             &config,
@@ -56,7 +60,7 @@ impl Args {
                 memory_mib: self.memory_mib,
                 base: self.base.as_deref(),
                 packs: (!self.packs.is_empty()).then_some(self.packs.as_slice()),
-                app_signing_key: None,
+                app_signing_key: key.as_deref(),
             },
         )?;
         let tm_client::BuiltApplication {
@@ -64,6 +68,10 @@ impl Args {
             provenance,
             ..
         } = built;
+        #[cfg(unix)]
+        let enrolled = key.is_some() && super::project::enroll(output)?.1;
+        #[cfg(not(unix))]
+        let enrolled = false;
         let machine = publish_with(&path, |file| built.write_archive(file))?;
         let builder = provenance.builder.as_str();
         let source = hex(&provenance.source);
@@ -75,7 +83,8 @@ impl Args {
         output.summary(format_args!(
             "built {} using {builder}\nmachine: sha384:{}\napplication: sha384:{}\ninput base: sha384:{}\nbase: sha384:{}\nentrypoint: sha384:{}\nsource: sha384:{source}\nlock: sha384:{lock}\ntoolchain: sha384:{toolchain}\nmemory request: {memory}",
             path.display(), machine, built.application, built.input_base, built.base, built.entrypoint,
-        ), || json!({
+        ), || {
+            let mut report = json!({
             "status": "built", "path": path.display().to_string(), "builder": builder,
             "application": format!("sha384:{}", built.application), "base": format!("sha384:{}", built.base),
             "machine": format!("sha384:{machine}"),
@@ -83,7 +92,12 @@ impl Args {
             "lock": format!("sha384:{lock}"), "toolchain": format!("sha384:{toolchain}"),
             "memory_mib": built.memory_mib,
             "input_base": format!("sha384:{}", built.input_base),
-        }))
+            });
+            if enrolled {
+                report["signer_enrolled"] = true.into();
+            }
+            report
+        })
     }
 }
 

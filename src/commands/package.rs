@@ -138,6 +138,10 @@ impl SealArgs {
             },
             Program::File,
         );
+        #[cfg(unix)]
+        let key = super::project::default_signing_key(&config)?;
+        #[cfg(not(unix))]
+        let key: Option<Vec<u8>> = None;
         let mut sealed = Client::local().seal_program(
             program,
             &config,
@@ -145,10 +149,14 @@ impl SealArgs {
                 memory_mib: self.memory_mib,
                 base: self.base.as_deref(),
                 packs: &self.packs,
-                app_signing_key: None,
+                app_signing_key: key.as_deref(),
                 image_root: None,
             },
         )?;
+        #[cfg(unix)]
+        let enrolled = key.is_some() && super::project::enroll(format)?.1;
+        #[cfg(not(unix))]
+        let enrolled = false;
         let machine = local::publish_with(&self.output, |file| sealed.write_archive(file))?;
         let arch = sealed.arch.as_str();
         let memory = sealed
@@ -164,7 +172,7 @@ impl SealArgs {
                 sealed.entrypoint,
             ),
             || {
-                json!({
+                let mut report = json!({
                     "status": "sealed", "artifact": "machine", "arch": arch,
                     "path": self.output.display().to_string(),
                     "machine": format!("sha384:{machine}"),
@@ -173,7 +181,11 @@ impl SealArgs {
                     "base": format!("sha384:{}", sealed.base),
                     "program": format!("sha384:{}", sealed.entrypoint),
                     "memory_mib": sealed.memory_mib,
-                })
+                });
+                if enrolled {
+                    report["signer_enrolled"] = true.into();
+                }
+                report
             },
         )
     }
@@ -554,11 +566,14 @@ impl InspectArgs {
             return Ok((verified, None, unpacked));
         }
         #[cfg(unix)]
-        return local::installed::with_publisher_trust(|app, packs| {
+        {
+            let resolved = local::run_config::Settings::default()
+                .resolve(&self.archive, local::installed::load()?)?;
+            let (app, packs) = resolved.publishers()?;
             let (verified, mailbox) =
-                Client::local().inspect_application(&self.archive, app, packs)?;
+                Client::local().inspect_application(&self.archive, app, &packs)?;
             Ok((verified, mailbox, true))
-        });
+        }
         #[cfg(not(unix))]
         Err("pass --trust, --publisher, --arch, --abi and --minimum-generation".into())
     }

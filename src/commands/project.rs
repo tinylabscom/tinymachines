@@ -9,17 +9,18 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use tm_client::{
-    BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalBackend, LocalPolicy, LocalRun,
-    MAX_KEY_BYTES, MachineFile, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
+    BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalPolicy, LocalRun, MAX_KEY_BYTES,
+    MachineFile, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
     ProgramSelection, SealedMachine, TrustSource, add_pack, add_published_pack, choose_word,
     claimed_applications, pack_names, read_bounded,
 };
 
 use super::reply::read_input;
 use super::run::{launch, piped_input};
-use crate::local::run_config;
+use crate::local::run_config::{backend, owner_firecracker};
 use crate::local::{
-    Evidence, app_signing_key, developer_dir, enroll_developer, images_dir, keep, operator_profile,
+    DEVELOPER, Evidence, app_signing_key, developer_dir, enroll_developer, images_dir, keep,
+    operator_profile,
 };
 use crate::{
     error::{Error, WithFields},
@@ -93,6 +94,34 @@ fn ask(asked: &PackPublisher, output: Output) -> io::Result<bool> {
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
+/// This machine's key for `build` and `package seal` to sign with, unless the build
+/// configuration names one. A configuration that cannot be read is theirs to report.
+pub(super) fn default_signing_key(config: &Path) -> Result<Option<Vec<u8>>, Error> {
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        app_signing_key: Option<PathBuf>,
+    }
+    let owner = read_bounded(config, 64 * 1024)
+        .ok()
+        .and_then(|raw| toml::from_slice::<Owner>(&raw).ok());
+    match owner {
+        Some(Owner {
+            app_signing_key: None,
+        }) => Ok(Some(app_signing_key()?)),
+        _ => Ok(None),
+    }
+}
+
+/// Trust this machine's own signer, and say so the first time. Returns the trust file
+/// and whether this call wrote it.
+pub(super) fn enroll(output: Output) -> io::Result<(PathBuf, bool)> {
+    let (trust, enrolled) = enroll_developer()?;
+    if enrolled && matches!(output, Output::Text) {
+        eprintln!("This machine now trusts its own signer for the machines it builds.");
+    }
+    Ok((trust, enrolled))
 }
 
 fn owner_config(config: Option<PathBuf>) -> io::Result<PathBuf> {
@@ -291,14 +320,11 @@ fn launch_built(
     let root = config
         .parent()
         .ok_or("the build configuration has no directory")?;
-    let backend = owner_backend(&owner, root)?;
+    let backend = backend(owner_firecracker(&owner)?.as_ref(), root);
     #[cfg(target_os = "linux")]
     tm_client::use_fast_cores();
     // Only after the build succeeds: a failed one must not change what is trusted.
-    let (trust, enrolled) = enroll_developer()?;
-    if enrolled && matches!(output, Output::Text) {
-        eprintln!("This machine now trusts its own signer for the machines it builds.");
-    }
+    let (trust, enrolled) = enroll(output)?;
     // The trust change stands even if the run then fails, so both reports say it.
     let ran = || -> Result<(), Error> {
         let input = match input {
@@ -325,7 +351,7 @@ fn launch_built(
                     expected_boot_bundle: Some(machine.base),
                     application: TrustSource {
                         snapshot: &trust,
-                        publisher: "fixture",
+                        publisher: DEVELOPER,
                         minimum_generation: 1,
                     },
                     boot_bundle: source(&machine.base_trust),
@@ -377,23 +403,11 @@ fn has_image_base(config: &[u8]) -> Result<bool, Error> {
     Ok(owner.custom_bases.contains_key("image"))
 }
 
-/// The backend for what `owner-build.toml` seals: its `[firecracker]` pin on
-/// Linux, else HVF. The rest of that file is the builder's to check.
-fn owner_backend(config: &[u8], root: &Path) -> Result<LocalBackend, Error> {
-    #[derive(serde::Deserialize)]
-    struct Owner {
-        firecracker: Option<run_config::Firecracker>,
-    }
-    let owner: Owner = toml::from_str(std::str::from_utf8(config)?)
-        .map_err(|_| "invalid [firecracker] in the build configuration")?;
-    Ok(run_config::backend(owner.firecracker.as_ref(), root))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use tm_client::FirecrackerSandbox;
+    use tm_client::{FirecrackerSandbox, LocalBackend};
 
     #[test]
     fn no_image_base_names_the_command_to_run() {
@@ -449,14 +463,17 @@ mod tests {
     fn the_owner_config_pins_the_vmm_for_what_it_builds() {
         let root = Path::new("/operator");
         let owner = "workload_base = 'base'\n[builder.trust]\nsnapshot = 'x'\n";
-        assert_eq!(
-            owner_backend(owner.as_bytes(), root).unwrap(),
-            LocalBackend::Hvf
-        );
+        let owner_backend = |config: &str| -> Result<LocalBackend, Error> {
+            Ok(backend(
+                owner_firecracker(config.as_bytes())?.as_ref(),
+                root,
+            ))
+        };
+        assert_eq!(owner_backend(owner).unwrap(), LocalBackend::Hvf);
         let pin = PackageDigest::of(b"firecracker");
         let pinned = format!("{owner}[firecracker]\nprogram = 'bin/fc'\nsha384 = '{pin}'\n");
         assert_eq!(
-            owner_backend(pinned.as_bytes(), root).unwrap(),
+            owner_backend(&pinned).unwrap(),
             LocalBackend::Firecracker {
                 program: root.join("bin/fc"),
                 digest: pin,
@@ -464,6 +481,6 @@ mod tests {
             }
         );
         let unpinned = format!("{owner}[firecracker]\nprogram = 'bin/fc'\n");
-        assert!(owner_backend(unpinned.as_bytes(), root).is_err());
+        assert!(owner_backend(&unpinned).is_err());
     }
 }

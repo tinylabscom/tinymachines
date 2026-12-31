@@ -119,6 +119,22 @@ pub fn operator_profile(name: &str) -> io::Result<PathBuf> {
         .map_err(|error| invalid(format!("{}: {error}", unavailable())))
 }
 
+/// [`operator_profile`], or `None` when there is no such file.
+///
+/// # Errors
+/// Refuses a root that others can write to, whether or not the file is there.
+#[cfg(unix)]
+pub fn installed_profile(name: &str) -> io::Result<Option<PathBuf>> {
+    let root = local_root(LocalTree::Config)?;
+    if fs::symlink_metadata(&root).is_ok() {
+        check_root(&root, chosen_home().is_some())?;
+    }
+    match fs::symlink_metadata(root.join(name)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        _ => operator_profile(name).map(Some),
+    }
+}
+
 /// The file `name` beside the operator's profile, if others cannot write it.
 #[cfg(unix)]
 pub fn trusted_file(root: &Path, name: &Path) -> io::Result<PathBuf> {
@@ -308,6 +324,32 @@ pub fn create_key(secret: &Path, public: &Path) -> io::Result<(PackageDigest, &'
     Ok((id, signer.storage()))
 }
 
+/// The publisher name this machine signs its own applications as.
+pub const DEVELOPER: &str = "fixture";
+
+/// The trust file [`enroll_developer`] wrote. Never writes one.
+///
+/// # Errors
+/// Refuses when this machine has not signed an application yet, and a directory on
+/// the way to the file that others can write to.
+pub fn developer_trust() -> io::Result<PathBuf> {
+    let state = local_root(LocalTree::State)?;
+    let keys = state.join("keys");
+    let trust = keys.join("app.trust");
+    match private_file(&trust) {
+        Ok(_) => {
+            private_root(&state)?;
+            private_dir(&keys)?;
+            Ok(trust)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(invalid(
+            "this machine has signed no application, so it trusts no publisher; name the \
+             application's publisher with --app-trust or app_trust in the --config file",
+        )),
+        Err(error) => Err(error),
+    }
+}
+
 /// Trust this machine's own application signer for development. Returns
 /// that trust file and whether this call wrote it.
 #[cfg(unix)]
@@ -315,7 +357,7 @@ pub fn enroll_developer() -> io::Result<(PathBuf, bool)> {
     let home = chosen_home();
     let (keys, _, signer) = own_key(home.as_deref(), "app")?;
     let trust = keys.join("app.trust");
-    let written = enroll_own(home.as_deref(), &trust, "fixture", &signer)?;
+    let written = enroll_own(home.as_deref(), &trust, DEVELOPER, &signer)?;
     Ok((trust, written))
 }
 

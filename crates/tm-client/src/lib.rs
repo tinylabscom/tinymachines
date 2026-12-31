@@ -15,7 +15,7 @@ pub use tm_build::rootfs::{MAX_ROOTFS_BYTES, PreparedRootfs};
 pub use tm_build::{
     BuildEvidenceError, BuildOverrides, BuilderSeal, BuiltApplication, BuiltBase, BuiltInit,
     ImageRoot, OperatorTrust, PackContents, PackSeal, Program, ProgramSelection, SealedBuilder,
-    SealedMachine, SealedPack, choose_word,
+    SealedMachine, SealedPack, choose_word, launch_trust,
 };
 pub use tm_keys::{
     Error as KeyError, MAX_KEY_BYTES, PUBLIC_KEY_LEN, Signer, generate as generate_key,
@@ -58,7 +58,7 @@ pub use tm_runtime::input::read_bounded;
 pub use tm_runtime::launch::{
     BackendProfile, ColdRun, ColdRunError, ExecutionPlan, FirecrackerSandbox, LaunchRequest,
     LaunchTrust, LocalBackend, LocalPolicy, LocalRun, ReadAhead, Readiness, ReadinessRefusal,
-    RunMessage, RunMessages, TrustSource, VerifyLaunchError, WarmStart,
+    RunMessage, RunMessages, SOFTWARE_MEMORY_MIB, TrustSource, VerifyLaunchError, WarmStart,
 };
 pub use tm_runtime::launch::{WARM_JANITOR_ARG, enroll_key, reset_clock, run_warm_janitor};
 pub use tm_runtime::mailbox::{
@@ -465,10 +465,30 @@ impl Client {
         )?)
     }
 
+    /// Verify an application for whichever supported architecture its publisher signed.
+    /// Neither its packs nor its base are checked.
+    ///
+    /// # Errors
+    /// Refuses the same inputs as [`Client::verify_application`].
+    pub fn verify_publisher(
+        &self,
+        archive: &Path,
+        trust: TrustSource<'_>,
+    ) -> Result<(GuestTarget, VerifiedPackage), Error> {
+        // Every target the publisher could have signed; only the exact one verifies.
+        let mut targets = GuestArch::ALL.into_iter().map(GuestTarget::fixture);
+        loop {
+            let target = targets.next().ok_or(tm_package::Error::Target)?;
+            match self.verify_application(archive, copy(&trust), &target) {
+                Err(Error::Package(tm_package::Error::Target)) => {}
+                verified => break Ok((target, verified?)),
+            }
+        }
+    }
+
     /// Verify an application and its composed packs for display, not admission.
     ///
-    /// The guest architecture is whichever supported one the publisher signed. Returns the
-    /// packs' merged Call contract. The pinned base is not opened.
+    /// Returns the packs' merged Call contract. The pinned base is not opened.
     ///
     /// # Errors
     /// Refuses the same application inputs as [`Client::verify_application`], and
@@ -479,15 +499,7 @@ impl Client {
         trust: TrustSource<'_>,
         packs: &[TrustSource<'_>],
     ) -> Result<(VerifiedPackage, Option<MailboxContract>), Error> {
-        // Every target the publisher could have signed; only the exact one verifies.
-        let mut targets = GuestArch::ALL.into_iter().map(GuestTarget::fixture);
-        let (target, verified) = loop {
-            let target = targets.next().ok_or(tm_package::Error::Target)?;
-            match self.verify_application(archive, copy(&trust), &target) {
-                Err(Error::Package(tm_package::Error::Target)) => {}
-                verified => break (target, verified?),
-            }
-        };
+        let (target, verified) = self.verify_publisher(archive, trust)?;
         // Inspection grants nothing, so it records no trust position.
         let (mailbox, _) =
             launch::verify_packs(&verified, packs, &target, trust_time()?, |_, _| Ok(()))?;

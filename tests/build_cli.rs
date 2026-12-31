@@ -131,7 +131,7 @@ fn enrolling_a_developer_is_explicit_idempotent_and_recorded()
         let posing = home.join("posing.tinymachine");
         fs::create_dir_all(&posing)?;
         let (ok, refused) = cli(&["machine", "run", posing.to_str().ok_or("path")?])?;
-        // The refusal is the signed-file path's: it wants a run configuration,
+        // The refusal is the signed-file path's: it wants a publisher to trust,
         // or a host that can launch an installed machine at all.
         let file_refusal = if cfg!(any(
             all(target_os = "macos", target_arch = "aarch64"),
@@ -140,7 +140,7 @@ fn enrolling_a_developer_is_explicit_idempotent_and_recorded()
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         )) {
-            "installed.toml"
+            "signed no application"
         } else {
             "installed launch requires"
         };
