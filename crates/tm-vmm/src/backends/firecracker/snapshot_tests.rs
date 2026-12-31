@@ -165,7 +165,7 @@ fn a_program_that_is_no_vmm_neither_saves_nor_restores_a_guest() -> std::io::Res
     assert!(vmm.save(inputs, &file, hash).is_err());
     assert_eq!(file.metadata()?.len(), 0, "something was saved");
     // All of a small guest's memory, and one byte of device state.
-    file.set_len(u64::from(MEMORY_MIB) * 1024 * 1024 + 1)?;
+    file.set_len(128 * 1024 * 1024 + 1)?;
     let snapshot = Snapshot {
         file: &file,
         digest: &HASHED,
