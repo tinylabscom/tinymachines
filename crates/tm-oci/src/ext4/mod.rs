@@ -1549,6 +1549,16 @@ pub(crate) mod tests {
     /// that images are sealed from: check the new one with `e2fsck` below, then
     /// update the digest.
     #[test]
+    fn bytes_that_cross_a_block_are_written_and_read_whole() {
+        let mut image = super::Image::new(3);
+        let bytes: Vec<u8> = (0..6000).map(|at| (at % 251) as u8).collect();
+        image.put_bytes(1000, &bytes);
+        assert_eq!(image.read_bytes(1000, bytes.len()), bytes);
+        // Read from one block into the next, not only where the write began.
+        assert_eq!(image.read_bytes(4090, 12), bytes[3090..3102]);
+    }
+
+    #[test]
     fn the_disk_for_a_varied_tree_does_not_change() {
         let spool = Spool::new("golden");
         let mut written = Vec::new();
