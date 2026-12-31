@@ -171,7 +171,7 @@ change how the guest connects at boot, so this says nothing about them.
 - **Level:** `native`
 - **Missing:** a power-loss test. Durability on macOS rests on how the system documents its write barrier.
 
-### A receipt of any size accounts for every stream chunk
+### A receipt of any size accounts for every stream chunk in its log
 
 A receipt's log has no limit on records or chunks. Verification reads it as a stream
 and states the chunks and bytes of each stream and sender. After a crash the receipt
@@ -181,7 +181,7 @@ also states how many of the last chunks no signature had reached.
 - **Accepts:** `crates/tm-audit/tests/receipts.rs::a_receipt_totals_each_stream`, `crates/tm-audit/tests/receipts.rs::a_receipt_of_a_hundred_thousand_chunks_verifies`, `crates/tm-audit/tests/receipts.rs::more_than_thirty_two_signed_records_are_sealed`, `crates/tm-audit/tests/receipts.rs::a_receipt_says_how_far_a_signature_reached_before_a_crash`
 - **Refuses:** `crates/tm-audit/tests/receipts.rs::a_truncated_or_altered_stream_receipt_is_refused`, `crates/tm-audit/tests/receipts.rs::only_the_chain_signature_catches_a_relinked_change`, `crates/tm-audit/tests/receipts.rs::a_known_checkpoint_must_be_a_prefix`, `crates/tm-audit/tests/receipts.rs::a_log_changed_before_it_is_sealed_gets_no_receipt`
 - **Level:** `fixture`
-- **Missing:** no command records stream chunks yet, so only the audit library's tests exercise them. The totals are what the host recorded, not what a program read. Verification keeps the signed records in memory, but not the chunks. A log whose last commit was cut short cannot be sealed.
+- **Missing:** no command records stream chunks yet, so only the audit library's tests exercise them. The totals are what the host recorded, not what a program read. Verification keeps the signed records in memory, but not the chunks. A log whose last commit was cut short cannot be sealed, nor can one whose sealing was interrupted by a crash or a full disk; sealing takes longer and needs more disk as the log grows.
 
 ### Mailbox delivery keeps Erlang's guarantees
 

@@ -125,7 +125,8 @@ impl VerifiedReceipt {
 
     /// The chunks and bytes of each stream that had any: input by sender, then output.
     ///
-    /// It counts what the host recorded, not what the program read.
+    /// It counts what the host recorded, not what the program read, and includes
+    /// unsigned chunks: see [`Self::unsigned_tail`].
     pub fn streams(&self) -> &[StreamTotal] {
         &self.streams
     }

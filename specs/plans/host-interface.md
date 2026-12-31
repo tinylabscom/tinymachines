@@ -207,6 +207,9 @@ Use consistency proofs between independently trusted earlier and later signed
 roots to prove append-only extension; one signed root alone does not establish
 freshness or rule out a withheld tail.
 
+Receipts written now (version 2) attach the whole log and recompute its root,
+so they carry no inclusion or consistency proofs; earlier receipts still do.
+
 Attach the **full, compressed audit log for the declared attempt or run scope**
 to the receipt. The attachment may stream or be stored beside the signed
 metadata in the same evidence bundle; it must be part of the offline-verifiable

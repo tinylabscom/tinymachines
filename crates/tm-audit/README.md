@@ -40,8 +40,10 @@ between the crash and recovery could have:
   covered them. **Nothing shows this**, so an interrupted attempt with no unsigned
   chunks may still have lost some.
 
-No signed record, nor anything before one that is still there, can be changed. A power cut can also undo the
-newest renewal of `chain.root`, which leaves more entries unsigned.
+No signed record, nor anything before one that is still there, can be changed. A
+power cut can also undo the newest renewal of `chain.root`, which leaves more
+entries unsigned. A checkpoint counts records and chunk entries together;
+`audit verify` counts signed records only.
 
 ## The log on disk
 

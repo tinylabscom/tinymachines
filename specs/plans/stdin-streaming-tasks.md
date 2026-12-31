@@ -1,7 +1,5 @@
 # Chained Audit Log Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Measure input reaching a running guest, then give the audit log any number of records, with small unsigned chunk entries covered by periodic signatures.
 
 **Architecture:** Signed records stay as they are. A chunk entry is a fixed binary record in the same hash chain; the next signature covers it. A new streaming receipt replaces the bounded one for writing; earlier receipts still verify.
