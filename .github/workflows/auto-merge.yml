@@ -1,7 +1,9 @@
 name: Auto-merge
 
+# pull_request_target runs main's copy of this file, so a branch cannot change what
+# sees the token. Safe only while no step checks out or runs pull request code.
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, reopened, ready_for_review, synchronize]
 
 permissions: {}
@@ -16,6 +18,10 @@ jobs:
       !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # Holds AUTOMERGE_TOKEN and admits only main, so a pushed branch cannot read it.
+    environment:
+      name: automerge
+      deployment: false
     steps:
       - name: Queue the pull request once its checks pass
         env:

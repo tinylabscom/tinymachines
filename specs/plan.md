@@ -3118,9 +3118,9 @@ in `specs/` refer to it.
   other people will merge. Merges go through the merge queue.
 - Auto-merge is switched on for every pull request from a branch in this
   repository, unless it is a draft or a bot's (`auto-merge.yml`, owner). It needs
-  the `AUTOMERGE_TOKEN` secret: a fine-grained token for this repository with
-  Contents and Pull requests write. The built-in token would not start the
-  queue's checks.
+  the `AUTOMERGE_TOKEN` secret of the `automerge` environment, which admits only
+  `main`: a fine-grained token for this repository with Contents and Pull
+  requests write. The built-in token would not start the queue's checks.
 - `fixture-sources` holds `source-*.tar` for every GPL, LGPL and MPL Alpine
   package, and `publish-sources.sh` adds them for new pins. The demo kernel's
   source is in `kernel-source-1e0d5d967b1b`.
