@@ -3121,6 +3121,9 @@ in `specs/` refer to it.
   the `AUTOMERGE_TOKEN` secret of the `automerge` environment, which admits only
   `main`: a fine-grained token for this repository with Contents and Pull
   requests write. The built-in token would not start the queue's checks.
+  It runs on `pull_request_target`, which GitHub blocks on public repositories;
+  an Actions policy allows it for `auto-merge.yml` alone. Without the policy the
+  workflow fails at startup.
 - `fixture-sources` holds `source-*.tar` for every GPL, LGPL and MPL Alpine
   package, and `publish-sources.sh` adds them for new pins. The demo kernel's
   source is in `kernel-source-1e0d5d967b1b`.
