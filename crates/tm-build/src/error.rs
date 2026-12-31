@@ -20,6 +20,8 @@ pub enum BuildEvidenceError {
     DiskFilesystem,
     /// The selected base does not have an operator-provisioned entry.
     BaseUnavailable,
+    /// The build configuration names no builder, and this work needs one.
+    NoBuilder,
     /// A selected pack holds a disk and no base here can mount one.
     DiskPackBase,
     /// An image launch record was selected with another base, or none is provisioned.
@@ -94,6 +96,10 @@ impl fmt::Display for BuildEvidenceError {
                 "a software disk must be ext4 with 4096-byte blocks (mke2fs -t ext4 -b 4096)"
             }
             Self::BaseUnavailable => "selected workload base is unavailable; no fallback",
+            Self::NoBuilder => {
+                "the build configuration has no builder; `just builder` in a TinyMachines \
+                 checkout adds one"
+            }
             Self::DiskPackBase => {
                 "a pack with a disk needs a base named disk-packs; `just builder` writes one"
             }

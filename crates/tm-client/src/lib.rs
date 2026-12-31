@@ -33,6 +33,8 @@ mod names;
 mod packs;
 #[cfg(unix)]
 mod senders;
+#[cfg(unix)]
+mod setup;
 mod transient;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod warm;
@@ -45,6 +47,8 @@ pub use packs::{
 };
 #[cfg(unix)]
 pub use senders::SenderList;
+#[cfg(unix)]
+pub use setup::ensure_set_up;
 pub use tm_package::pack::{Application, MailboxBodyType, MailboxContract, PackResources};
 pub use tm_package::{
     Encoding, GuestArch, GuestTarget, MAX_MEMBER_BYTES, PackageDigest, Role, VerifiedPackage,
