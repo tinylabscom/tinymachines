@@ -797,7 +797,8 @@ fn private_worker_rejects_bad_commands_and_closes_on_eof(cli: &Path, fixture: &P
                 .stdout(Stdio::from(output))
                 .spawn()?,
         ));
-        host.write_all(b"TMWORK07\x01\0")?; // Mailbox protocol, no software disk.
+        // Mailbox protocol, no software disk, 128 MiB.
+        host.write_all(b"TMWORK07\x01\0\0\0\0\x80")?;
         host.write_all(app_digest.as_ref())?;
         for (image, bytes) in [(true, &kernel), (true, &initramfs), (false, &app)] {
             if image {
