@@ -243,10 +243,9 @@ struct Manifest {
     suite: String,
     publisher: PublisherIdentity,
     name: String,
-    // Optional only so that an older pack gets a refusal that says what to do.
-    public_key: Option<String>,
-    // Optional for the same reason. `version` above is this manifest's format.
-    pack_version: Option<String>,
+    public_key: String,
+    // `version` above is this manifest's format.
+    pack_version: String,
     target: GuestTarget,
     #[serde(default)]
     contribution_kind: ContributionKind,
@@ -282,7 +281,7 @@ impl Manifest {
             .enumerate()
             .all(|(index, app)| app.usable() && unique(index, &app.name));
         let on_a_disk = self.contribution_kind == ContributionKind::SoftwareDisk;
-        let versioned = self.pack_version.as_deref().is_some_and(version);
+        let versioned = version(&self.pack_version);
         if versioned && usable && (on_a_disk || self.applications.is_empty()) {
             Ok(())
         } else {
@@ -398,13 +397,11 @@ impl PackDeclaration<'_> {
                 key_id,
             },
             name: self.name.into(),
-            public_key: Some(
-                signer
-                    .public_key()
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect(),
-            ),
+            public_key: signer
+                .public_key()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
             target: self.target,
             contribution_kind,
             contribution_len,
@@ -412,7 +409,7 @@ impl PackDeclaration<'_> {
             resources: self.resources,
             mailbox: self.mailbox,
             applications: self.applications.to_vec(),
-            pack_version: Some(self.version.into()),
+            pack_version: self.version.into(),
         };
         manifest.check()?;
         let manifest = toml::to_string(&manifest).map_err(|_| Error::Manifest)?;
@@ -656,7 +653,7 @@ impl PackEvidence<'_> {
             software_disk: manifest.software_disk(),
             name: manifest.name,
             // `parse` refused a manifest without one.
-            version: manifest.pack_version.unwrap_or_default(),
+            version: manifest.pack_version,
             public_key,
             publisher: manifest.publisher,
             target: manifest.target,
@@ -680,11 +677,7 @@ impl PackEvidence<'_> {
         {
             return Err(Error::Manifest);
         }
-        let public_key = manifest.public_key.as_deref().ok_or(Error::OlderPack)?;
-        if manifest.pack_version.is_none() {
-            return Err(Error::OlderPack);
-        }
-        let public_key = crate::decode_hex::<{ tm_keys::PUBLIC_KEY_LEN }>(public_key)
+        let public_key = crate::decode_hex::<{ tm_keys::PUBLIC_KEY_LEN }>(&manifest.public_key)
             .filter(|key| PackageDigest::of(key) == manifest.publisher.key_id)
             .ok_or(Error::Manifest)?;
         Ok((manifest, public_key.to_vec()))

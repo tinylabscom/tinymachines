@@ -8,6 +8,8 @@
 //! `@images` pulls public images and boots them on the base `image` of the build
 //! configuration `TM_BDD_IMAGES` names; only `just images` sets it.
 //! `TM_BDD_ONLY=text` runs the scenarios whose name contains the text.
+//! `@slow` scenarios run the README's recipes and take hours; `TM_BDD_SLOW` runs them.
+//! A README command that no scenario runs fails the tests.
 //! `TM_BDD_LAUNCH_TRACE=1` prints CLI phase timings for the cold-launch scenario.
 //! Run it separately from `TM_BDD_TIMING` qualification.
 //! `TM_BDD_LAUNCH_BUDGET_MS` accepts only the approved test budgets 300 (default)
@@ -25,6 +27,10 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tm_package::PackageDigest;
+
+#[path = "support/readme.rs"]
+mod readme;
+use readme::Readme;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -155,6 +161,8 @@ struct World {
     disk: bool,
     /// The program is a script, and that disk has its interpreter.
     script: bool,
+    /// What the README's placeholders stand for in this scenario.
+    means: Vec<(String, String)>,
 }
 
 impl Drop for World {
@@ -186,6 +194,64 @@ impl World {
         command
     }
 
+    /// The README's text with this scenario's values for its placeholders.
+    fn filled(&self, text: &str) -> String {
+        self.means
+            .iter()
+            .fold(text.to_string(), |text, (from, to)| text.replace(from, to))
+    }
+
+    /// README text as a shell script, run as a reader would run it.
+    fn shell(&self, text: &str) -> Result<Command> {
+        let script = self.filled(text);
+        let path = std::env::join_paths(
+            std::iter::once(self.binary.parent().ok_or("no parent directory")?.into()).chain(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+            ),
+        )?;
+        let mut command = Command::new("/bin/sh");
+        // Recipes and Cargo run from the checkout; the rest in the scenario's folder.
+        let checkout = script
+            .split_whitespace()
+            .any(|word| word == "just" || word == "cargo");
+        command
+            .args(["-euc", &script])
+            .current_dir(if checkout { Path::new(ROOT) } else { &self.dir })
+            .env("PATH", path)
+            .env("TINYMACHINES_HOME", self.dir.join("home"))
+            .stdin(Stdio::null());
+        // What a command starts must not repeat this run.
+        for name in [
+            "TM_BDD_SLOW",
+            "TM_BDD_ONLY",
+            "TM_BDD_TIMING",
+            "TM_BDD_REQUIRE_VM",
+        ] {
+            command.env_remove(name);
+        }
+        if !script.contains("TM_BDD_") {
+            command.env_remove("TM_BDD_FIXTURES");
+        }
+        Ok(command)
+    }
+
+    fn readme_works(&mut self, scripts: &[String]) -> Result {
+        if scripts.is_empty() {
+            return Err("README.md has no such command".into());
+        }
+        for script in scripts {
+            let started = Instant::now();
+            let output = self.shell(script)?.output()?;
+            self.took = started.elapsed();
+            let ok = output.status.success();
+            self.last = Some(output);
+            if !ok {
+                return Err(format!("README command failed: {script}").into());
+            }
+        }
+        Ok(())
+    }
+
     fn expand(&self, text: &str) -> Result<String> {
         let mut text = text.to_string();
         for (name, value) in &self.vars {
@@ -207,7 +273,7 @@ impl World {
 
     fn run(&mut self, args: &[String]) -> Result {
         let mut command = self.command(args);
-        if self.trace_launch && args.first().is_some_and(|arg| arg == "run") {
+        if self.trace_launch && args.starts_with(&["machine".into(), "run".into()]) {
             command
                 .env("RUST_LOG", "off,tm_telemetry=debug")
                 .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT");
@@ -620,6 +686,20 @@ impl World {
         Ok(pid.to_owned())
     }
 
+    /// Wait until the newest background command has printed `text` `times` times.
+    fn wait_for_output(&mut self, text: &str, times: usize) -> Result {
+        let (child, log, _) = self.background.last_mut().ok_or("nothing is running")?;
+        // No time limit, as for a file that should appear.
+        while fs::read_to_string(&log)?.matches(text).count() < times {
+            if let Some(status) = child.try_wait()? {
+                let error = fs::read_to_string(log.with_extension("err"))?;
+                return Err(format!("command exited ({status}): {error}").into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
     fn step(&mut self, step: &str) -> Result {
         let (shape, values) = quoted(step);
         let expanded = values
@@ -628,6 +708,58 @@ impl World {
             .collect::<Result<Vec<_>>>()?;
         let value = |i: usize| -> Result<String> { Ok(expanded[i].clone()) };
         match shape.as_str() {
+            "the README's \"\" works" => {
+                let lines = readme()?.select(&values[0]);
+                self.readme_works(&lines)?;
+            }
+            "the README block with \"\" works" => {
+                let readme = readme()?;
+                let blocks: Vec<String> = readme
+                    .blocks_with(&values[0])
+                    .iter()
+                    .map(|block| block.text.clone())
+                    .collect();
+                self.readme_works(&blocks)?;
+            }
+            "the README's \"\" is started" => {
+                let lines = readme()?.select(&values[0]);
+                let [line] = lines.as_slice() else {
+                    return Err(format!("not one README command: {lines:?}").into());
+                };
+                let log = self
+                    .dir
+                    .join(format!("background-{}", self.background.len()));
+                // `exec`, so that stopping the shell stops the command.
+                let child = self
+                    .shell(&format!("exec {line}"))?
+                    .stdout(fs::File::create(&log)?)
+                    .stderr(fs::File::create(log.with_extension("err"))?)
+                    .spawn()?;
+                self.background.push((child, log, Instant::now()));
+            }
+            "in the README \"\" means \"\"" => {
+                let pair = (values[0].clone(), value(1)?);
+                self.means.push(pair);
+            }
+            "the README configuration with \"\" is saved as \"\"" => {
+                let readme = readme()?;
+                let block = readme
+                    .blocks
+                    .iter()
+                    .find(|block| block.language == "toml" && block.text.contains(&values[0]))
+                    .ok_or("README.md has no such configuration")?;
+                self.write(&value(1)?, self.filled(&block.text).as_bytes(), 0o600)?;
+            }
+            "the boot builder's outputs" => {
+                let from = PathBuf::from(
+                    std::env::var_os("TM_BDD_FIXTURES").ok_or("TM_BDD_FIXTURES is unset")?,
+                )
+                .join("mailbox");
+                for name in ["Image", "initramfs.cpio", "boot.provenance", "fixture-app"] {
+                    fs::copy(from.join(name), self.dir.join(name))?;
+                }
+            }
+            "the run configurations are written for what was built" => self.install(0)?,
             "a developer machine" => self.developer_machine()?,
             "a built machine" => {
                 self.developer_machine()?;
@@ -807,23 +939,17 @@ impl World {
                 let child = command.spawn()?;
                 self.background.push((child, log, started));
             }
+            "it prints \"\" \"\" times" => {
+                self.wait_for_output(&value(0)?, value(1)?.parse()?)?;
+            }
             "the background command is refused" => {
                 if self.join_background()? {
                     return Err("expected the background command to be refused".into());
                 }
             }
             "it reports \"\" \"\" times" => {
-                let (status, times) = (format!("\"status\":\"{}\"", value(0)?), value(1)?);
-                let times: usize = times.parse()?;
-                let (child, log, _) = self.background.last_mut().ok_or("nothing is running")?;
-                // No time limit, as for a file that should appear.
-                while fs::read_to_string(&log)?.matches(&status).count() < times {
-                    if let Some(status) = child.try_wait()? {
-                        let error = fs::read_to_string(log.with_extension("err"))?;
-                        return Err(format!("command exited ({status}): {error}").into());
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                let status = format!("\"status\":\"{}\"", value(0)?);
+                self.wait_for_output(&status, value(1)?.parse()?)?;
             }
             "I kill it" => {
                 let (child, _, _) = self.background.last_mut().ok_or("nothing is running")?;
@@ -955,6 +1081,12 @@ impl World {
         }
         Ok(())
     }
+}
+
+fn readme() -> Result<Readme> {
+    Ok(Readme::parse(&fs::read_to_string(format!(
+        "{ROOT}/README.md"
+    ))?))
 }
 
 fn kill(pids: &[String]) -> Result {
@@ -1126,6 +1258,20 @@ fn run_all(base: &Path) -> Result {
     let covered = covered(&scenarios, &commands_found);
     let readme = fs::read_to_string(format!("{ROOT}/README.md"))?;
     let mut problems = Vec::new();
+    let (mut lines, mut blocks) = (Vec::new(), Vec::new());
+    for step in scenarios.iter().flat_map(|scenario| &scenario.steps) {
+        let (shape, mut values) = quoted(step);
+        match shape.as_str() {
+            "the README's \"\" works" | "the README's \"\" is started" => {
+                lines.append(&mut values);
+            }
+            "the README block with \"\" works" => blocks.append(&mut values),
+            _ => {}
+        }
+    }
+    for command in Readme::parse(&readme).unrun(&lines, &blocks) {
+        problems.push(format!("no scenario runs README.md's `{command}`"));
+    }
     for (command, options) in &commands_found {
         for (success, kind) in [(true, "succeeding"), (false, "refused")] {
             if !covered.contains(&(command.clone(), success)) {
@@ -1160,6 +1306,8 @@ fn run_all(base: &Path) -> Result {
         let tagged = |tag: &str| scenario.tags.iter().any(|t| t == tag);
         let reason = if !scenario.name.contains(&only) {
             Some("filtered by TM_BDD_ONLY")
+        } else if tagged("@slow") && std::env::var_os("TM_BDD_SLOW").is_none() {
+            Some("takes hours; TM_BDD_SLOW is unset")
         } else if tagged("@vm") && !vm {
             Some("boots a VM; no fixtures for this host")
         } else if tagged("@images") && image_config.is_none() {
@@ -1183,7 +1331,8 @@ fn run_all(base: &Path) -> Result {
         let dir = base.join(number.to_string());
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let mut world = World {
-            dir,
+            means: Vec::new(),
+            dir: dir.clone(),
             binary: binary.clone(),
             vars: BTreeMap::from([
                 ("launch_budget_ms".into(), launch_budget_ms.to_string()),
@@ -1191,6 +1340,12 @@ fn run_all(base: &Path) -> Result {
                 (
                     "image_config".into(),
                     image_config.clone().unwrap_or_default(),
+                ),
+                ("root".into(), ROOT.into()),
+                ("dir".into(), dir.display().to_string()),
+                (
+                    "fixtures".into(),
+                    std::env::var("TM_BDD_FIXTURES").unwrap_or_default(),
                 ),
             ]),
             last: None,
@@ -1253,6 +1408,7 @@ mod harness_tests {
             background: Vec::new(),
             disk: false,
             script: false,
+            means: Vec::new(),
         })
     }
 

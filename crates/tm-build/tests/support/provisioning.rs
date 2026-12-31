@@ -226,11 +226,6 @@ impl Owner {
 
     /// Write a signed pack; `extra` is appended to its manifest.
     fn pack(&self, name: &str, kind: &str, body: &[u8], extra: &str) {
-        self.pack_stating("pack_version = '1'\n", name, kind, body, extra);
-    }
-
-    /// [`Self::pack`], with `version` as its manifest's version line.
-    fn pack_stating(&self, version: &str, name: &str, kind: &str, body: &[u8], extra: &str) {
         // A software disk is signed by the root of its block hashes, a rootfs by its digest.
         let digest = if kind == "software_disk" {
             tm_runtime::disk::Tree::of(body, body.len() as u64)
@@ -247,7 +242,7 @@ impl Owner {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         let manifest = format!(
-            "version = 1\n{version}suite = 'tm-dev-mldsa87-sha384-v1'\nname = '{name}'\n\
+            "version = 1\npack_version = '1'\nsuite = 'tm-dev-mldsa87-sha384-v1'\nname = '{name}'\n\
              contribution_kind = '{kind}'\ncontribution_len = {}\ncontribution_digest = '{}'\n\
              public_key = '{public_key}'\n[publisher]\nname = 'tools-fixture'\nkey_id = '{}'\n\
              [target]\narch = 'aarch64'\nabi = '{}'\n{extra}",
@@ -694,24 +689,6 @@ fn packs_are_verified_composed_and_sealed_by_a_distinct_authority() {
     assert_refused!(
         owner.refusal_with(&owner.config(&["tools"]), &["tools"]),
         Error::Rootfs(RootfsError::BaseLayout)
-    );
-}
-
-/// An operator who installed it earlier has to be told what to do.
-#[test]
-fn an_installed_pack_without_a_version_asks_to_be_sealed_again() {
-    let owner = Owner::new("unversioned");
-    owner.parent(&[("init", 0o100755, b"init")]);
-    owner.pack_stating(
-        "",
-        "old",
-        "rootfs",
-        &contribution("opt/tinymachine/old"),
-        "",
-    );
-    assert_refused!(
-        owner.refusal_with(&owner.config(&["old"]), &["old"]),
-        Error::ArtifactTrust(tm_package::Error::OlderPack)
     );
 }
 

@@ -8,11 +8,14 @@ use tm_oci::Image;
 use tm_runtime::disk::Tree;
 use tm_runtime::input::{check_pack, pack_claims};
 
-use crate::local::{LocalTree, chosen_home, enroll_own, invalid, own_key, publish_with, root_in};
+use crate::local::{LocalTree, chosen_home, enroll_own, invalid, keep, own_key, root_in};
 use crate::{
-    BuildEvidenceError, Client, GuestArch, GuestTarget, ImageRoot, PackContents, PackSeal,
-    PackageDigest, Program, ProgramSelection, SealedMachine, TrustSource,
+    BuildEvidenceError, Client, GuestArch, GuestTarget, ImageRoot, MachineFile, PackContents,
+    PackSeal, PackageDigest, Program, ProgramSelection, TrustSource,
 };
+use record::{Kept, replace};
+
+mod record;
 
 /// The publisher name of the images this user pulled.
 const PUBLISHER: &str = "local-image";
@@ -28,8 +31,10 @@ impl Client {
     /// `owner_config`.
     ///
     /// The disk is signed with this user's image key and the machine with this
-    /// user's application key, both made on first use. The signed disk is kept
-    /// beside the image's own as `root.tinypack` and used again.
+    /// user's application key, both made on first use. The signed disk and the
+    /// machine are kept beside the image's own disk. The machine is used again
+    /// until something it was made from changes, and is in use while the returned
+    /// file is open. Launching it verifies it.
     ///
     /// # Errors
     /// Refuses what [`Client::seal_program`] does, and cached files that changed
@@ -38,7 +43,7 @@ impl Client {
         &self,
         image: &Image,
         owner_config: &Path,
-    ) -> Result<SealedMachine, BuildEvidenceError> {
+    ) -> Result<(MachineFile, File), BuildEvidenceError> {
         let home = self.home.clone().or_else(chosen_home);
         let home = home.as_deref();
         key_not_lost(home).map_err(BuildEvidenceError::Image)?;
@@ -47,12 +52,27 @@ impl Client {
         enroll_own(home, &trust, PUBLISHER, &signer).map_err(BuildEvidenceError::Image)?;
         let (_, app_key, _) = own_key(home, "app").map_err(BuildEvidenceError::Image)?;
 
-        let archive = image.disk.with_file_name("root.tinypack");
+        // Another run of this image waits here, then finds what this one made.
+        let turn = File::open(&image.disk).map_err(BuildEvidenceError::Image)?;
+        turn.lock().map_err(BuildEvidenceError::Image)?;
+        let kept = Kept::beside(&image.disk);
+        // The record keeps paths, which the next run may read from elsewhere.
+        let owner_config = fs::canonicalize(owner_config).map_err(BuildEvidenceError::Io)?;
+        // Read before building, so that a change made meanwhile builds again.
+        let inputs = record::inputs(image, &owner_config, [&key, &app_key])
+            .map_err(BuildEvidenceError::Io)?;
+        if let Some(machine) = kept.reuse(inputs) {
+            tm_build::check_image_base(&owner_config)?;
+            let in_use = File::open(&machine.archive).map_err(BuildEvidenceError::Image)?;
+            in_use.lock_shared().map_err(BuildEvidenceError::Image)?;
+            return Ok((machine, in_use));
+        }
+        let archive = kept.pack.clone();
         let key_id = PackageDigest::of(signer.public_key().as_slice());
         let pin = self.signed_disk(&image.disk, &archive, &key, key_id)?;
         let sealed = tm_build::seal_program(
             Program::Bytes(&image.record),
-            owner_config,
+            &owner_config,
             ProgramSelection {
                 image_root: Some(ImageRoot {
                     archive: &archive,
@@ -65,7 +85,23 @@ impl Client {
             },
         )
         .map_err(|error| blame(error, &archive, &trust))?;
-        self.sealed(sealed)
+        let mut sealed = self.sealed(sealed)?;
+        let dir = image.disk.parent().unwrap_or(Path::new("."));
+        let path = dir.join(format!("{}.tinymachine", sealed.application));
+        let in_use = keep(dir, &path, |file| sealed.write_archive(file).map(drop))
+            .map_err(BuildEvidenceError::Image)?;
+        let machine = MachineFile {
+            memory_mib: sealed.launch_memory_mib(),
+            archive: path,
+            application: sealed.application,
+            base: sealed.base,
+            input_base: sealed.input_base,
+            base_trust: sealed.base_trust,
+            pack_trust: sealed.pack_trust,
+        };
+        // Only saves the next run the work, so failing to is no reason to stop.
+        let _ = kept.remember(inputs, &machine);
+        Ok((machine, in_use))
     }
 
     /// The digest of the pack at `archive`, which holds `disk` and says that the
@@ -80,8 +116,6 @@ impl Client {
     ) -> Result<PackageDigest, BuildEvidenceError> {
         let host = host()?;
         let file = File::open(disk).map_err(BuildEvidenceError::Image)?;
-        // Another run of this image waits here, then finds the pack.
-        file.lock().map_err(BuildEvidenceError::Image)?;
         if let Ok((claims, pin)) = pack_claims(archive)
             && claims.publisher.key_id == key_id
             && claims.publisher.name == PUBLISHER
@@ -116,11 +150,7 @@ impl Client {
             },
             key,
         )?;
-        match fs::remove_file(archive) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => publish_with(archive, |file| sealed.write(file)),
-        }
-        .map_err(BuildEvidenceError::Image)
+        replace(archive, |file| sealed.write(file)).map_err(BuildEvidenceError::Image)
     }
 }
 
@@ -264,8 +294,9 @@ mod tests {
             }
         }
 
-        fn seal(&self, image: &Image) -> Result<SealedMachine, BuildEvidenceError> {
-            Client::at(&self.0).seal_image(image, &self.0.join("owner.toml"))
+        fn seal(&self, image: &Image) -> Result<MachineFile, BuildEvidenceError> {
+            let (machine, _) = Client::at(&self.0).seal_image(image, &self.0.join("owner.toml"))?;
+            Ok(machine)
         }
 
         fn refused(&self, image: &Image) {
@@ -274,6 +305,110 @@ mod tests {
             let entry = image.disk.parent().unwrap().to_str().unwrap();
             assert!(error.to_string().contains(entry), "{error}");
         }
+    }
+
+    /// Which file is at `path` now.
+    fn file(path: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(path).unwrap().ino()
+    }
+
+    #[test]
+    fn an_unchanged_image_reuses_its_machine() {
+        let home = Home::new("reuse");
+        let image = home.image(1);
+        let first = home.seal(&image).unwrap();
+        let written = file(&first.archive);
+        let again = home.seal(&image).unwrap();
+        assert_eq!(again, first);
+        assert_eq!(file(&again.archive), written);
+    }
+
+    #[test]
+    fn a_change_to_anything_it_was_made_from_builds_the_machine_again() {
+        let home = Home::new("rebuild");
+        let image = home.image(1);
+        let mut machine = home.seal(&image).unwrap().archive;
+        let mut rebuilt = |what: &str, change: &dyn Fn(&Path)| {
+            change(&machine);
+            // Each build signs anew, so its name is new. Linux reuses inodes.
+            let next = home.seal(&image).unwrap().archive;
+            assert_ne!(next, machine, "{what}");
+            machine = next;
+        };
+        let append = |path: &Path| {
+            let mut bytes = fs::read(path).unwrap();
+            bytes.push(b'\n');
+            fs::write(path, bytes).unwrap();
+        };
+        let record = |machine: &Path| machine.with_file_name("machine.json");
+        rebuilt("the configuration", &|_| append(&home.0.join("owner.toml")));
+        rebuilt("a file the configuration names", &|_| {
+            append(&home.0.join("boot.trust"));
+        });
+        rebuilt("the machine itself", &append);
+        rebuilt("its record", &|machine| {
+            fs::remove_file(record(machine)).unwrap()
+        });
+        rebuilt("an unreadable record", &|machine| {
+            fs::write(record(machine), "no record").unwrap()
+        });
+    }
+
+    // Expiry changes no file, so a kept machine must still have its base checked.
+    #[test]
+    fn a_kept_machine_is_refused_once_its_base_is_no_longer_trusted() {
+        let home = Home::new("expired");
+        let image = home.image(1);
+        let first = home.seal(&image).unwrap();
+        let trust = home.0.join("boot.trust");
+        let text = fs::read_to_string(&trust).unwrap();
+        let expired: String = text
+            .lines()
+            .map(|line| match line.split_once(" = ") {
+                Some(("valid_until", _)) => "valid_until = 1\n".to_owned(),
+                _ => format!("{line}\n"),
+            })
+            .collect();
+        assert_ne!(expired, text);
+        fs::write(&trust, expired).unwrap();
+        // As if time had passed: the record matches every file as it is now.
+        let keys = ["image", "app"]
+            .map(|name| fs::read(home.0.join(format!("state/keys/{name}.pkcs8"))).unwrap());
+        let config = fs::canonicalize(home.0.join("owner.toml")).unwrap();
+        let inputs = record::inputs(&image, &config, [&keys[0], &keys[1]]).unwrap();
+        let path = first.archive.with_file_name("machine.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["inputs"] = inputs.to_string().into();
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let error = home.seal(&image).unwrap_err();
+        assert!(
+            matches!(error, BuildEvidenceError::ArtifactTrust(_)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_machine_in_use_outlives_the_next_build() {
+        let home = Home::new("in-use");
+        let image = home.image(1);
+        let other = |command: &str| Image {
+            record: format!("TMIMAGE1 {command}").into_bytes(),
+            ..image.clone()
+        };
+        let client = Client::at(&home.0);
+        let config = home.0.join("owner.toml");
+        let (first, in_use) = client.seal_image(&image, &config).unwrap();
+        let pending = first.archive.with_file_name(".pending-0");
+        fs::write(&pending, "a killed run's").unwrap();
+        let second = home.seal(&other("second")).unwrap();
+        assert_ne!(second.archive, first.archive);
+        assert!(first.archive.exists() && !pending.exists());
+        drop(in_use);
+        let third = home.seal(&other("third")).unwrap();
+        assert!(third.archive.exists());
+        assert!(!first.archive.exists() && !second.archive.exists());
     }
 
     fn pack(image: &Image) -> PathBuf {
@@ -293,18 +428,16 @@ mod tests {
         let home = Home::new("seals");
         let config = fs::read(home.0.join("owner.toml")).unwrap();
         let image = home.image(1);
-        let mut sealed = home.seal(&image).unwrap();
+        let sealed = home.seal(&image).unwrap();
         assert_eq!(sealed.input_base, home.1);
-        assert_eq!(sealed.arch, host().unwrap());
-        assert_eq!(sealed.launch_memory_mib(), 512);
+        assert_eq!(sealed.memory_mib, 512);
         assert_eq!(sealed.pack_trust.len(), 1);
         assert_eq!(sealed.pack_trust[0].publisher, "local-image");
         assert_eq!(
             sealed.pack_trust[0].snapshot,
             home.0.join("state/keys/image.trust")
         );
-        let mut machine = Vec::new();
-        sealed.write_archive(&mut machine).unwrap();
+        let machine = fs::read(&sealed.archive).unwrap();
         let disk = fs::read(&image.disk).unwrap();
         assert!(machine.windows(disk.len()).any(|at| at == disk));
 

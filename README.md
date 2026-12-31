@@ -114,7 +114,10 @@ old one is ignored. Update absolute paths in any `run.toml` after moving.
 
 Every command below has a passing and a refusing scenario in
 [`tests/features`](tests/features), and each of its options a passing one; a
-command without these, or missing from this list, fails the tests. CI runs only the scenarios that need no VM, to keep merges
+command without these, or missing from this list, fails the tests. So does a
+shell command or `just` recipe anywhere in this file that no scenario runs
+([`readme.feature`](tests/features/readme.feature)); those that take hours run
+only with `TM_BDD_SLOW=1`, which `just release-check` sets. CI runs only the scenarios that need no VM, to keep merges
 fast. `just bdd` runs them all, first updating its fixtures on Apple Silicon (on x86_64 Linux with KVM it builds Firecracker fixtures and lists what it skips), and `just release-check` runs them with every
 other gate before a release.
 [examples/config](examples/config/README.md) has an example of each configuration file.
@@ -204,7 +207,10 @@ echo 'print(6 * 7)' | tinymachine machine run python:3.12-slim
 
 This downloads the image for this machine's architecture, makes it one disk, signs
 that with a key of this machine, and runs the image's own command in a VM. The disk
-is kept in `state/images`, so later runs of that name use no network;
+and the built machine are kept in `state/images`, so later runs of that name use no
+network and only verify and boot. The machine is built again when the image, the
+build configuration or a file it names, a signing key or `tinymachine` changes. A kept machine
+whose base is no longer trusted, for example because its trust expired, is refused.
 `--pull` asks the registry what the name leads to now. Nothing removes old images:
 delete `state/images` to free the space. An existing file or folder of that name, and
 anything written as a path, such as `./alpine`, is never taken for an image.

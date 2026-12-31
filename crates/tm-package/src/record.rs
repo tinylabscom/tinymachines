@@ -70,6 +70,7 @@ mod tests {
         assert_eq!(encode(&[program], &[b"K=\0"]), Err(Error::Format));
 
         // What Linux passes to a program, and no other limit.
+        assert_eq!((MAX_STRING, MAX_TOTAL), (131_072, 2_097_152));
         let wide = vec![b'a'; MAX_STRING];
         assert!(encode(&[program, &wide[1..]], &[]).is_ok());
         assert_eq!(encode(&[program, &wide], &[]), Err(Error::ArgumentsTooLong));

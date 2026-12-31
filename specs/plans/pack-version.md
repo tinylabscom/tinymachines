@@ -30,9 +30,7 @@ Versions are compared only for equality. The rule sits with the other
 declarations in `crates/tm-package/src/pack.rs`, so sealing, verifying and
 unverified claims share it.
 
-A pack without the field is refused with the message an older pack gets today:
-"this pack was sealed by an older tinymachine; seal it again". There is no
-compatibility path.
+A pack without the field is an invalid manifest. There is no compatibility path.
 
 ## Commands
 
