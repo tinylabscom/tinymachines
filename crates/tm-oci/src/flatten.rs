@@ -1336,6 +1336,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_record_needs_an_entry_and_a_size_that_fits() {
+        let gnu = |kind| Layer::new().add(kind, "././@LongLink", "", b"n\0", |_| {});
+        for layer in [
+            gnu(Kind::GNULongName),
+            gnu(Kind::GNULongLink),
+            Layer::new().pax(&[("path", b"a")]),
+        ] {
+            refused("lone-record", vec![layer]);
+        }
+        let target = "t".repeat(200);
+        let linked = Layer::new()
+            .add(
+                Kind::GNULongLink,
+                "././@LongLink",
+                "",
+                format!("{target}\0").as_bytes(),
+                |_| {},
+            )
+            .symlink("l", "short");
+        assert_eq!(
+            listing("gnu-link", vec![linked]),
+            [format!("l /l {target}")]
+        );
+        // A record of exactly 1 MiB: its length, `comment=`, the value, a newline.
+        for (len, ok) in [(1_048_559, true), (1_048_560, false)] {
+            let value = vec![b'c'; len];
+            let layer = Layer::new().pax(&[("comment", &value)]).file("f", "");
+            assert_eq!(tree("record-size", vec![layer]).1.is_ok(), ok, "{len}");
+        }
+        let grouped = Layer::new().pax(&[("gid", b"3000000000")]).file("f", "");
+        assert_eq!(
+            metadata("pax-group", vec![grouped])[0].2,
+            Owner::new(0, 3_000_000_000)
+        );
+    }
+
+    #[test]
+    fn a_path_is_resolved_up_to_the_limits_and_charged() {
+        let body = "x".repeat(1 << 20);
+        let base = Layer::new().dir("a/").dir("a/b/").file("f", &body);
+        let (_spool, tree) = tree("resolve-limits", vec![base]);
+        let mut tree = tree.expect("base");
+        assert_eq!(
+            tree.read("/f").expect("1 MiB").expect("file").len(),
+            1 << 20
+        );
+        // A stored directory costs its path once, not each step of it.
+        assert_eq!(tree.resolve("/a/b").expect("dir").1, 4);
+        assert!(tree.resolve(&"n".repeat(4094)).is_ok());
+        assert!(matches!(
+            tree.resolve(&"n".repeat(4095)),
+            Err(Error::PathTooLong { len: 4096 })
+        ));
+        let before = tree.bytes;
+        tree.make_dir("x").expect("made");
+        // 3 to resolve it, then the path and a block.
+        assert_eq!(tree.bytes - before, 3 + 2 + 4096);
+    }
+
+    #[test]
     fn a_truncated_or_corrupt_layer_is_refused() {
         let spool = Spool::new("flatten-truncated");
         let whole = Layer::new().file("f", &"x".repeat(2000)).bytes();
@@ -1694,5 +1754,83 @@ pub(crate) mod tests {
         let old = Layer::new().file("old", "1");
         let opaque = Layer::new().file(".wh..wh..opq", "");
         assert!(listing("aufs-opaque", vec![old, opaque]).is_empty());
+    }
+
+    /// Gives each header its right checksum again, so that damage to the other
+    /// fields reaches the code that reads them.
+    fn seal(layer: &mut [u8]) {
+        for header in layer.as_chunks_mut::<512>().0 {
+            if &header[257..262] == b"ustar" {
+                header[148..156].fill(b' ');
+                let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+                header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_layer_is_refused_or_makes_a_disk() {
+        let under = Layer::new()
+            .dir("etc")
+            .file("etc/passwd", "root:x:0:0::/root:/bin/sh\n")
+            .dir("a")
+            .file("a/b", "1")
+            .symlink("l", "a")
+            .bytes();
+        let long = "n".repeat(120);
+        let over = Layer::new()
+            .file("a/.wh.b", "")
+            .file("a/.wh..wh..opq", "")
+            .file("l/c", "2")
+            .hardlink("h", "a/c")
+            .pax(&[("path", b"p/q"), ("linkpath", b"a"), ("uid", b"7")])
+            .symlink("s", "t")
+            .add(
+                Kind::GNULongName,
+                "././@LongLink",
+                "",
+                long.as_bytes(),
+                |_| {},
+            )
+            .dir("x")
+            .bytes();
+        let spool = Spool::new("flatten-fuzz");
+        // Trees are files, so only every twentieth case is run.
+        let mut case = 0_u32;
+        let mut check = |layer: &[u8]| {
+            case += 1;
+            if !case.is_multiple_of(20) {
+                return;
+            }
+            let mut tree = Tree::new(&spool.0);
+            tree.apply(under.as_slice()).unwrap();
+            if tree.apply(layer).is_ok() {
+                // What the merge accepts, the writer must take or refuse.
+                let _ = emit_image(tree.into_nodes(), &BuildOptions::default(), |_, _| Ok(()));
+            }
+            for entry in std::fs::read_dir(&spool.0).unwrap() {
+                std::fs::remove_file(entry.unwrap().path()).unwrap();
+            }
+        };
+        let mut layer = Vec::new();
+        crate::fuzz_support::fuzz(&over, |bytes| {
+            layer.clear();
+            layer.extend_from_slice(bytes);
+            seal(&mut layer);
+            check(&layer);
+        });
+        let gzipped = {
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+            std::io::Write::write_all(&mut gzip, &over).unwrap();
+            gzip.finish().unwrap()
+        };
+        crate::fuzz_support::fuzz(&gzipped, |bytes| {
+            layer.clear();
+            let limit = 1 << 20;
+            let mut decoder = std::io::Read::take(flate2::read::MultiGzDecoder::new(bytes), limit);
+            if std::io::Read::read_to_end(&mut decoder, &mut layer).is_ok() {
+                check(&layer);
+            }
+        });
     }
 }

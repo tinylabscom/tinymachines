@@ -236,6 +236,10 @@ impl From<std::io::Error> for Error {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/fuzz.rs"]
+mod fuzz_support;
+
+#[cfg(test)]
 mod tests {
     use super::Error;
 

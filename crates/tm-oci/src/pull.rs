@@ -676,6 +676,15 @@ mod tests {
     }
 
     #[test]
+    fn only_a_missing_directory_is_nothing_to_remove() {
+        let spool = Spool::new("pull-remove");
+        super::remove(&spool.0.join("gone")).unwrap();
+        let file = spool.0.join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(super::remove(&file).is_err());
+    }
+
+    #[test]
     fn too_many_bytes_names_the_disk_limit_too() {
         let text = Error::TooManyBytes { limit: 1 << 30 }.to_string();
         assert!(
