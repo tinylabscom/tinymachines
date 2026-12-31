@@ -129,6 +129,10 @@ Only the newest signature from each signer is kept: it covers the whole chain
 before it, so an older one adds nothing. Keeping them all would add about 800 MB
 a day to a busy stream. Nothing is signed while nothing new arrives.
 
+A reader cannot tell that the newest signature was removed. After a crash,
+someone who can write the evidence folder can delete it and alter anything after
+the last signed record, so the receipt states how far a signature had reached.
+
 Records since the last signature are linked but not signed. After a crash the run
 is `unknown`, and someone who can write the evidence folder could alter that
 tail. Between a sender's signatures, who sent a chunk rests on the host's word.
