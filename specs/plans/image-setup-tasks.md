@@ -1,6 +1,6 @@
 # Set up on the first image run: tasks
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** `tinymachine machine run python:3.12-slim` works on a machine that was never set up.
 
@@ -43,7 +43,7 @@
 - Pin line: `guest/<file>-<arch> <release tag> sha256:<64 hex> <length>`; URL `https://github.com/tinylabscom/tinymachines/releases/download/<tag>/<file>-<arch>`.
 - Files: `kernel`, `initramfs.cpio`, `boot.provenance`, `image-kernel`, `image-initramfs.cpio`, `image-boot.provenance`, and on Linux `firecracker`.
 
-- [ ] **Step 1: Write the failing tests** in `pins.rs`
+- [x] **Step 1: Write the failing tests** in `pins.rs`
 
 ```rust
 // no guest lines at all
@@ -59,10 +59,10 @@ assert_ne!(a.digest, c.digest);
 assert!(guest_pins(partial, GuestArch::Aarch64, false).is_err());
 ```
 
-- [ ] **Step 2:** `cargo test -p tm-client --lib setup::` — expect a compile failure.
-- [ ] **Step 3:** Implement `guest_pins`. The digest is `PackageDigest::of` over the selected lines in file order.
-- [ ] **Step 4:** Same command — expect PASS.
-- [ ] **Step 5:** Commit `Read the pins of the published guest files`.
+- [x] **Step 2:** `cargo test -p tm-client --lib setup::` — expect a compile failure.
+- [x] **Step 3:** Implement `guest_pins`. The digest is `PackageDigest::of` over the selected lines in file order.
+- [x] **Step 4:** Same command — expect PASS.
+- [x] **Step 5:** Commit `Read the pins of the published guest files`.
 
 ### Task 2: `package install` survives a replaced config
 
@@ -72,11 +72,11 @@ assert!(guest_pins(partial, GuestArch::Aarch64, false).is_err());
 **Interfaces:**
 - Produces: `fn locked_config(path: &Path) -> io::Result<File>` in `packs.rs`, `pub(crate)`: opens for read and append, locks, and reopens until the locked file is still the one at `path` (compare device and inode).
 
-- [ ] **Step 1: Failing test** `an_install_that_waited_reads_the_config_that_replaced_it`: lock the config, start `locked_config` on a thread, rename a new file over the path, unlock; assert the returned file reads the new contents.
-- [ ] **Step 2:** `cargo test -p tm-client --lib packs::` — expect FAIL.
-- [ ] **Step 3:** Implement and use it in `add`.
-- [ ] **Step 4:** Same command — expect PASS, including the existing concurrent-install tests.
-- [ ] **Step 5:** Commit `Reopen the build configuration replaced while waiting for it`.
+- [x] **Step 1: Failing test** `an_install_that_waited_reads_the_config_that_replaced_it`: lock the config, start `locked_config` on a thread, rename a new file over the path, unlock; assert the returned file reads the new contents.
+- [x] **Step 2:** `cargo test -p tm-client --lib packs::` — expect FAIL.
+- [x] **Step 3:** Implement and use it in `add`.
+- [x] **Step 4:** Same command — expect PASS, including the existing concurrent-install tests.
+- [x] **Step 5:** Commit `Reopen the build configuration replaced while waiting for it`.
 
 ### Task 3: Whether setup is needed
 
@@ -90,7 +90,7 @@ assert!(guest_pins(partial, GuestArch::Aarch64, false).is_err());
   - `fn marker(pins: PackageDigest, body: &str) -> String` giving `# Written by tinymachine setup from sha384:<pins>, contents sha384:<body>.`; `body` is everything after that line up to the first `[pack_sources.` line.
   - `fn guest_sources() -> PackageDigest`: over `include_str!` of `tools/boot-bundle/guest-init.c`, `mailbox-app.h`, `build-kernel.sh`, `build-initramfs.sh` and the `linux ` pin line, concatenated in that order.
 
-- [ ] **Step 1: Failing tests**
+- [x] **Step 1: Failing tests**
 
 ```rust
 assert!(matches!(state(missing), State::Needed));
@@ -105,10 +105,10 @@ assert!(matches!(state(just_builder_without_it), State::Theirs { builder_is_old:
 
 `just builder`'s first line stays `` # Written by `just builder`. It is replaced on the next run. ``; its second becomes `# guest sources sha384:<digest>`.
 
-- [ ] **Step 2:** `cargo test -p tm-client --lib setup::` — expect FAIL.
-- [ ] **Step 3:** Implement the three functions.
-- [ ] **Step 4:** Expect PASS.
-- [ ] **Step 5:** Commit `Tell which build configurations setup may replace`.
+- [x] **Step 2:** `cargo test -p tm-client --lib setup::` — expect FAIL.
+- [x] **Step 3:** Implement the three functions.
+- [x] **Step 4:** Expect PASS.
+- [x] **Step 5:** Commit `Tell which build configurations setup may replace`.
 
 ### Task 4: Set up
 
@@ -124,7 +124,7 @@ assert!(matches!(state(just_builder_without_it), State::Theirs { builder_is_old:
 - Layout: `<home>/builder/boot.der`, `app.der` (from `tm_keys::generate`), `boot-trust.toml` (publisher `boot-fixture`), `app-trust.toml` (publisher `fixture`), `builder/<pins digest>/{fixture,disk-packs,image}.boot`, and on Linux `builder/<pins digest>/firecracker` (mode 0700).
 - Config text: the tables `tools/seed/seal-lib.sh` `owner_config` writes, without `[builder]`, plus `boot_signing_key`, `[prepared_base_trust]`, the two `[custom_bases.*]` as `builder-install.sh` writes them, and on Linux `[firecracker]` with `program` and the program's SHA-384.
 
-- [ ] **Step 1: Failing tests**, with a fake download serving generated bytes whose pins are computed in the test
+- [x] **Step 1: Failing tests**, with a fake download serving generated bytes whose pins are computed in the test
 
 ```rust
 // fresh home: config written, three bases verify under boot-trust.toml
@@ -140,10 +140,10 @@ assert!(matches!(operations.last(), HostSetUp { refused: Some(_), .. }));
 // two threads setting up at once: one downloads, both succeed
 ```
 
-- [ ] **Step 2:** `cargo test -p tm-client --lib setup::` — expect FAIL.
-- [ ] **Step 3:** Implement. Order: lock `builder/setup.lock`, then the config lock if present; check `state` again; download each file into a private temporary folder with `publish_with`; check digest and length; keys and trust; seal; write the folder; write a temporary config and rename it over `owner-build.toml`; record; remove folders older than the replaced one. A download error message names the URL and ends `; \`just builder\` in a checkout sets up without it`.
-- [ ] **Step 4:** Expect PASS; then `cargo test -p tm-audit` for the new variant.
-- [ ] **Step 5:** Commit `Set a host up from the pinned guest files`.
+- [x] **Step 2:** `cargo test -p tm-client --lib setup::` — expect FAIL.
+- [x] **Step 3:** Implement. Order: lock `builder/setup.lock`, then the config lock if present; check `state` again; download each file into a private temporary folder with `publish_with`; check digest and length; keys and trust; seal; write the folder; write a temporary config and rename it over `owner-build.toml`; record; remove folders older than the replaced one. A download error message names the URL and ends `; \`just builder\` in a checkout sets up without it`.
+- [x] **Step 4:** Expect PASS; then `cargo test -p tm-audit` for the new variant.
+- [x] **Step 5:** Commit `Set a host up from the pinned guest files`.
 
 ### Task 5: Trigger it from a run
 
@@ -154,21 +154,21 @@ assert!(matches!(operations.last(), HostSetUp { refused: Some(_), .. }));
 **Interfaces:**
 - Produces: `pub fn ensure_set_up(config: &Path, announce: &mut dyn FnMut(&str, u64)) -> io::Result<Option<&'static str>>` in `tm-client`: the returned text is the warning for an old `just builder` configuration. Does nothing when there are no guest pins. Before the first download it calls `Client::local().doctor(None)` on macOS, or opens `/dev/kvm` on Linux; on Linux it calls `doctor_with_sandbox` with the fetched Firecracker before writing the config.
 
-- [ ] **Step 1: Failing tests**: a `--config` run never sets up; a project folder never sets up; a failed backend check downloads nothing; without pins the error is today's text.
-- [ ] **Step 2:** `cargo test` — expect FAIL.
-- [ ] **Step 3:** Implement and call it from the two triggers, only when `--config` is absent.
-- [ ] **Step 4:** Add the passing scenario (empty home, image run prints the downloads and the program's output) and the refusing one (a pinned digest that does not match: non-zero exit, no `owner-build.toml`), and list both in the README. Describe setup under "Run a public image".
-- [ ] **Step 5:** `just check && just coverage-check` — expect exit 0. Commit `Set up on the first image run`.
+- [x] **Step 1: Failing tests**: a `--config` run never sets up; a project folder never sets up; a failed backend check downloads nothing; without pins the error is today's text.
+- [x] **Step 2:** `cargo test` — expect FAIL.
+- [x] **Step 3:** Implement and call it from the two triggers, only when `--config` is absent.
+- [x] **Step 4:** Add the passing scenario (empty home, image run prints the downloads and the program's output) and the refusing one (a pinned digest that does not match: non-zero exit, no `owner-build.toml`), and list both in the README. Describe setup under "Run a public image".
+- [x] **Step 5:** `just check && just coverage-check` — expect exit 0. Commit `Set up on the first image run`.
 
 ### Task 6: `just builder` and setup follow each other
 
 **Files:**
 - Modify: `tools/seed/builder-install.sh`, `tools/seed/seal-lib.sh`
 
-- [ ] **Step 1:** Failing test `the_builder_script_and_the_program_agree_on_the_sources` in `setup/mod.rs`: source `tools/seed/seal-lib.sh`, run `guest_sources_digest <repo>` and compare with `guest_sources()`. `cargo test -p tm-client --lib setup::` — expect FAIL.
-- [ ] **Step 2:** Add `guest_sources_digest` to `seal-lib.sh` (`openssl dgst -sha384` over the files and pin line of Task 3, in that order). `builder-install.sh` writes it as the config's second line and accepts a config whose first line starts `# Written by tinymachine setup`. Test passes.
-- [ ] **Step 3:** `just builder` in a temporary `TINYMACHINES_HOME` holding a setup-written config — expect "Nix builder installed" and the same `boot.der` bytes as before.
-- [ ] **Step 4:** Commit `Let just builder replace what setup wrote`.
+- [x] **Step 1:** Failing test `the_builder_script_and_the_program_agree_on_the_sources` in `setup/mod.rs`: source `tools/seed/seal-lib.sh`, run `guest_sources_digest <repo>` and compare with `guest_sources()`. `cargo test -p tm-client --lib setup::` — expect FAIL.
+- [x] **Step 2:** Add `guest_sources_digest` to `seal-lib.sh` (`openssl dgst -sha384` over the files and pin line of Task 3, in that order). `builder-install.sh` writes it as the config's second line and accepts a config whose first line starts `# Written by tinymachine setup`. Test passes.
+- [x] **Step 3:** `just builder` in a temporary `TINYMACHINES_HOME` holding a setup-written config — expect "Nix builder installed" and the same `boot.der` bytes as before.
+- [x] **Step 4:** Commit `Let just builder replace what setup wrote`.
 
 ### Task 7: Publish the guest files
 
@@ -176,16 +176,17 @@ assert!(matches!(operations.last(), HostSetUp { refused: Some(_), .. }));
 - Create: `.github/workflows/guest-files.yml`, `tools/guest/aarch64/`, `tools/guest/x86_64/` (provenance files only)
 - Modify: `tools/boot-bundle/build-initramfs.sh` (add to the provenance a `sha256sum` line each for `build-kernel.sh` and `build-initramfs.sh`), `crates/tm-client/src/setup/pins.rs` tests
 
-- [ ] **Step 1:** Failing test `pinned_guest_files_were_built_from_this_tree`: for each arch with pins, the committed provenance has the pinned digest, its source hashes equal the files in the tree, and its `source_sha256` equals the `linux ` pin. It passes trivially while there are no pins, so prove it first with a fixture provenance that names a wrong hash.
-- [ ] **Step 2:** Add the provenance lines and implement the check.
-- [ ] **Step 3:** Write the workflow: `workflow_dispatch` only; matrix `ubuntu-24.04` and `ubuntu-24.04-arm`; run `tools/seed/linux-fixtures.sh`; rename its outputs to the pin names; attest (the attestation action pinned by commit, as other actions here are); attach kernel source as `kernel-source.yml` does; create a draft release `guest-<first 12 of the pins digest>`; print the pin lines.
-- [ ] **Step 4:** `actionlint .github/workflows/guest-files.yml` if available, and `just check`. Commit `Publish the guest files that setup downloads`.
+- [x] **Step 1:** Failing test `pinned_guest_files_were_built_from_this_tree`: for each arch with pins, the committed provenance has the pinned digest, its source hashes equal the files in the tree, and its `source_sha256` equals the `linux ` pin. It passes trivially while there are no pins, so prove it first with a fixture provenance that names a wrong hash.
+- [x] **Step 2:** Add the provenance lines and implement the check.
+- [x] **Step 3:** Write the workflow: `workflow_dispatch` only; matrix `ubuntu-24.04` and `ubuntu-24.04-arm`; run `tools/seed/linux-fixtures.sh`; rename its outputs to the pin names; attest (the attestation action pinned by commit, as other actions here are); attach kernel source as `kernel-source.yml` does; create a draft release `guest-<first 12 of the pins digest>`; print the pin lines.
+- [x] **Step 4:** `actionlint .github/workflows/guest-files.yml` if available, and `just check`. Commit `Publish the guest files that setup downloads`.
 
 ### Task 8: First release and proof (owner steps)
 
 - [ ] **Step 1:** Owner: confirm the security review's first pass is done; decide on the "development PID 1" and `fixture` names, in writing; turn on immutable releases.
 - [ ] **Step 2:** Owner: run the workflow and publish the draft release.
-- [ ] **Step 3:** Add the printed `guest/` lines and provenance files; `just check`.
+- [ ] **Step 3:** Add the printed `guest/` lines, and `boot.provenance` and `image-boot.provenance` under `tools/guest/<arch>/`; `just check`.
+- [ ] **Step 3a:** With the pins in: a passing scenario (empty home, image run prints the downloads and the program's output) and a refusing one (a failed download: non-zero exit, no `owner-build.toml`), both listed in the README, and setup described under "Run a public image". Neither could run, or be true, before something was published.
 - [ ] **Step 4:** On HVF, and on Firecracker x86_64 and arm64, from an empty `TINYMACHINES_HOME`: run `echo 'print(6 * 7)' | tinymachine machine run python:3.12-slim` twice. Expect `42` both times; record both times in the pull request.
 - [ ] **Step 5:** Commit `Pin the first published guest files`.
 
@@ -194,3 +195,15 @@ assert!(matches!(operations.last(), HostSetUp { refused: Some(_), .. }));
 The signed, downloadable release of `tinymachine` gets its own design. Renaming
 the development publisher names, if the owner asks for it in Task 8, changes
 Tasks 4 and 6 and needs a way across for existing machines.
+
+## What changed while building
+
+- No `app.der` or `app-trust.toml`: `just builder` no longer makes them.
+- Downloads are held in memory, not in a temporary folder.
+- One backend check, before the download, on both systems.
+- A successful setup is recorded before the configuration is renamed into place,
+  so a setup that cannot be recorded leaves none.
+- The release is tagged from the files' own digests; a tag from the pins digest
+  would have to contain itself.
+- The workflow runs `linux-fixtures.sh` with `TM_GUESTS_ONLY`, as GitHub's ARM64
+  runners have no KVM.

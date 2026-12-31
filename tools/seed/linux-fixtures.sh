@@ -23,7 +23,8 @@ pins=$seed/../pins.txt
 for tool in bc bison curl flex $cc gpgv make sha256sum xz; do
     command -v "$tool" >/dev/null || { echo "Missing $tool. See tools/boot-bundle/README.md." >&2; exit 1; }
 done
-[[ -r /dev/kvm && -w /dev/kvm ]] || { echo "No read and write access to /dev/kvm" >&2; exit 1; }
+# TM_GUESTS_ONLY: the guest files are only being built, on a runner that boots none.
+[[ -n ${TM_GUESTS_ONLY-} || ( -r /dev/kvm && -w /dev/kvm ) ]] || { echo "No read and write access to /dev/kvm" >&2; exit 1; }
 
 mkdir -p "$1/downloads"
 out=$(cd "$1" && pwd -P)

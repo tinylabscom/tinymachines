@@ -1,6 +1,7 @@
 # Set up on the first image run
 
-Status: design approved. No code exists for it. Plan: [tasks](image-setup-tasks.md).
+Status: the code is written and does nothing until guest files are published and
+pinned. No machine has been set up with it. Plan: [tasks](image-setup-tasks.md).
 
 ## Why
 
@@ -67,8 +68,7 @@ initramfs with PID 1, each with its provenance. About 10 MB for one machine.
   its serious findings are fixed, as [release keys](release-keys.md) asks before
   anything is public.
 - PID 1 and the publisher names are no longer development ones.
-  `build-initramfs.sh` builds a "development PID 1" and trust names `boot-fixture`
-  and `fixture`. Setup would put them on every user's machine, so what is left to
+  `build-initramfs.sh` builds a "development PID 1" and trust names `boot-fixture`. Setup would put them on every user's machine, so what is left to
   make them fit for that is listed and done, or accepted in writing by the owner.
   The publisher names are part of trust files that exist now, so renaming them
   needs a way across for machines already set up.
@@ -92,21 +92,19 @@ it did not write, so `builder-install.sh` has to learn this second marker.
 
 ## What setup does
 
-1. Checks that this program can start a VM here, before downloading anything, and
-   otherwise says what is missing: the hypervisor entitlement on macOS (a plain
-   Cargo build lacks it), or `/dev/kvm` on Linux. On Linux the full check, which
-   needs Firecracker, runs before the config is written.
+1. Checks that this program can start a VM here, as `doctor` does, before
+   downloading anything, and otherwise says what is missing.
 2. Takes a setup lock, and the lock on `owner-build.toml` that `package install`
    takes if the file exists, then reads it again. `package install` learns to
    reopen the file if it was replaced while it waited.
 3. Prints what it is about to download and from where.
-4. Downloads each file over HTTPS into a private temporary folder, reading no
-   more than its pinned length, and checks its digest before anything reads it.
-5. Makes the keys and trust files if missing, in the places and formats
-   `just builder` uses, so either can follow the other: `builder/boot.der` and
-   `builder/app.der` (DER), `builder/boot-trust.toml` (publisher `boot-fixture`)
-   and `builder/app-trust.toml` (publisher `fixture`). Existing keys are kept: a
-   new key at an accepted trust generation is refused.
+4. Downloads each file over HTTPS into memory, reading no more than its pinned
+   length, and checks its digest before anything reads it.
+5. Makes `builder/boot.der` and `builder/boot-trust.toml` (publisher
+   `boot-fixture`) if missing, where `just builder` keeps them, so either can
+   follow the other. An existing key is kept: a new key at an accepted trust
+   generation is refused. Applications are signed with the machine's own key, so
+   setup makes no other.
 6. Signs three bases, the ones `just builder` makes apart from the builder: the
    default base, `disk-packs` and `image`. They go in a new folder named by the
    digest of the pins, so no file the current config names is overwritten.

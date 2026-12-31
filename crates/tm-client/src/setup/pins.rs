@@ -111,6 +111,7 @@ fn malformed(what: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_lc_rs::digest::{SHA256, digest};
 
     fn line(file: &str, arch: &str) -> String {
         format!(
@@ -181,5 +182,135 @@ mod tests {
             read(&complete, true).is_err(),
             "Linux also needs firecracker"
         );
+    }
+
+    fn sha256(bytes: &[u8]) -> String {
+        let digest = digest(&SHA256, bytes);
+        digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Why the provenance committed for `arch` does not show that its pinned
+    /// files were built from this tree.
+    fn stale(pins: &str, arch: GuestArch, committed: &dyn Fn(&str) -> String) -> Vec<String> {
+        let Some(guests) = guest_pins(pins, arch, false).unwrap() else {
+            return Vec::new();
+        };
+        let pinned = |file: &str| {
+            let pin = guests.files.iter().find(|pin| pin.file == file).unwrap();
+            pin.sha256
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let linux = pins
+            .lines()
+            .find(|line| line.starts_with("linux "))
+            .unwrap();
+        let source = linux.split(' ').nth(2).unwrap();
+        let source = source.strip_prefix("sha256:").unwrap();
+        let kernel = match arch {
+            GuestArch::Aarch64 => "Image",
+            GuestArch::X86_64 => "vmlinux",
+        };
+        let mut wrong = Vec::new();
+        for guest in ["", "image-"] {
+            let name = format!("{guest}boot.provenance");
+            let text = committed(&name);
+            if sha256(text.as_bytes()) != pinned(&name) {
+                wrong.push(format!("{arch} {name} is not the pinned file"));
+            }
+            let mut expected = vec![
+                format!("source_sha256={source}"),
+                format!("{}  {kernel}", pinned(&format!("{guest}kernel"))),
+                format!(
+                    "{}  initramfs.cpio",
+                    pinned(&format!("{guest}initramfs.cpio"))
+                ),
+            ];
+            for (file, contents) in SOURCES {
+                expected.push(format!("{}  {file}", sha256(contents.as_bytes())));
+            }
+            wrong.extend(
+                expected
+                    .iter()
+                    .filter(|line| !text.lines().any(|found| found == line.as_str()))
+                    .map(|line| format!("{arch} {name} lacks {line}")),
+            );
+        }
+        wrong
+    }
+
+    const SOURCES: [(&str, &str); 4] = [
+        (
+            "guest-init.c",
+            include_str!("../../../../tools/boot-bundle/guest-init.c"),
+        ),
+        (
+            "mailbox-app.h",
+            include_str!("../../../../tools/boot-bundle/mailbox-app.h"),
+        ),
+        (
+            "build-kernel.sh",
+            include_str!("../../../../tools/boot-bundle/build-kernel.sh"),
+        ),
+        (
+            "build-initramfs.sh",
+            include_str!("../../../../tools/boot-bundle/build-initramfs.sh"),
+        ),
+    ];
+
+    #[test]
+    fn a_provenance_from_other_sources_is_stale() {
+        let built = |init: &str| {
+            let mut text = format!(
+                "source_sha256={}\n{} Image\n{}  initramfs.cpio\n",
+                "cc".repeat(32),
+                "a1".repeat(32) + " ",
+                "a1".repeat(32),
+            );
+            for (file, contents) in SOURCES {
+                let contents = if file == "guest-init.c" {
+                    init
+                } else {
+                    contents
+                };
+                text.push_str(&format!("{}  {file}\n", sha256(contents.as_bytes())));
+            }
+            text
+        };
+        let pins = |provenance: &str| {
+            let files = set("aarch64", false);
+            let digest = sha256(provenance.as_bytes());
+            let files: String = files
+                .lines()
+                .map(|line| match line.contains("boot.provenance") {
+                    true => format!("{}\n", line.replace(&"a1".repeat(32), &digest)),
+                    false => format!("{line}\n"),
+                })
+                .collect();
+            format!("linux 1 sha256:{} signer\n{files}", "cc".repeat(32))
+        };
+        let check =
+            |text: String, pins: String| stale(&pins, GuestArch::Aarch64, &|_| text.clone());
+        let current = built(SOURCES[0].1);
+        assert_eq!(check(current.clone(), pins(&current)), Vec::<String>::new());
+        let old = built("an older init");
+        assert_eq!(check(old.clone(), pins(&old)).len(), 2);
+        assert_eq!(check(current.clone(), pins(&old)).len(), 2);
+    }
+
+    #[test]
+    fn pinned_guest_files_were_built_from_this_tree() {
+        let pins = include_str!("../../../../tools/pins.txt");
+        let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
+        for arch in GuestArch::ALL {
+            let wrong = stale(pins, arch, &|name| {
+                std::fs::read_to_string(format!("{tools}/guest/{arch}/{name}")).unwrap()
+            });
+            assert!(
+                wrong.is_empty(),
+                "publish the guest files again: {wrong:#?}"
+            );
+        }
     }
 }
