@@ -4,6 +4,9 @@ name: Mutation testing
 # crates decide what is accepted from outside: signatures, packages and messages.
 on:
   pull_request: # Only the lines the pull request changes.
+  # A required check must report in the merge queue. The pull request already tested
+  # its lines, so nothing runs there.
+  merge_group:
   schedule:
     - cron: '41 4 * * 1' # Weekly, all of both crates.
   workflow_dispatch:
@@ -30,6 +33,7 @@ jobs:
           persist-credentials: false
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - name: Install pinned cargo-mutants
+        if: github.event_name != 'merge_group'
         run: |
           read -r _ version sum < <(grep '^cargo-mutants/linux-x86_64 ' tools/pins.txt)
           install_dir="$(mktemp -d "$RUNNER_TEMP/mutants.XXXXXX")"
@@ -41,6 +45,7 @@ jobs:
           tar -xzf "$archive"
           echo "$install_dir" >> "$GITHUB_PATH"
       - name: Test the mutants
+        if: github.event_name != 'merge_group'
         run: |
           args=(--cargo-arg=--locked -p tm-contract -p tm-package --shard ${{ matrix.shard }}/4)
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
