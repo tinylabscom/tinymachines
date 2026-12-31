@@ -3114,7 +3114,7 @@ in `specs/` refer to it.
 - Workflow runs from every outside contributor need approval. An approved run
   executes that contributor's code on a self-hosted runner, and so does pushing
   a branch.
-- "Protect main" requires six checks and no approvals. Require at least one if
+- "Protect main" requires twelve checks and no approvals. Require at least one if
   other people will merge. Merges go through the merge queue.
 - Auto-merge is switched on for every pull request from a branch in this
   repository, unless it is a draft or a bot's (`auto-merge.yml`, owner). It needs
