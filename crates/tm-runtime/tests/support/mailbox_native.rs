@@ -215,7 +215,7 @@ backend: Default::default(),
     verified.attempt.record(Event::HostStopped)?;
     let receipt = verified.attempt.finish()?;
     let stopped = verify_receipt(
-        receipt.as_bytes(),
+        &receipt.bytes()?,
         evidence_signer.public_key().as_ref(),
         None,
     )?;
@@ -285,7 +285,7 @@ model: None,
         let reply = reply.ok_or("owner never listened")??;
         assert_eq!(reply.outcome(), MailboxOutcome::Replied);
         let stopped = verify_receipt(
-            served.receipt.as_bytes(),
+            &served.receipt.bytes()?,
             evidence_signer.public_key().as_ref(),
             None,
         )?;
@@ -330,7 +330,7 @@ impl Witness<'_> {
             |_| panic!("stopped work cannot produce output"),
         )?;
         assert!(result.reply.is_none());
-        let verified = verify_receipt(result.receipt.as_bytes(), self.trust, None)?;
+        let verified = verify_receipt(&result.receipt.bytes()?, self.trust, None)?;
         assert_eq!(
             verified.outcome(),
             Outcome::Mailbox(MailboxOutcome::Unknown(
@@ -414,7 +414,7 @@ impl Witness<'_> {
             InvocationKind::Run => panic!("this witness submits calls and casts"),
         };
         assert_eq!(complete.outcome, expected);
-        let verified = verify_receipt(complete.receipt.as_bytes(), self.trust, None)?;
+        let verified = verify_receipt(&complete.receipt.bytes()?, self.trust, None)?;
         assert_eq!(verified.attempt_id(), complete.attempt_id);
         assert_eq!(verified.outcome(), Outcome::Mailbox(expected));
         assert_eq!(verified.mailbox_request(), Some(&request));

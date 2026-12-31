@@ -1,38 +1,68 @@
-//! A signed terminal result and its complete bounded evidence attachment.
+//! A signed terminal result and its complete evidence, read and written as a stream.
+
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, Write};
 
 use serde::{Deserialize, Serialize};
-use tm_contract::frame;
 use tm_package::PackageDigest;
 
-use crate::merkle::{self, Hash};
+use crate::merkle::Hash;
 use crate::wire::{
-    self, MAX_RECORDS, RECEIPT_DOMAIN, ROOT_DOMAIN, Record, Root, Scoped, Signer, VERSION,
+    self, Chain, History, MAX_SIGNED_OBJECT, ROOT_DOMAIN, Record, Root, STREAM_RECEIPT_DOMAIN,
+    Scoped, Signer, VERSION,
 };
-use crate::{Error, Event, Machine, MailboxEvent, MailboxRequest, Outcome, Scope, Sender};
+use crate::zlib::{Deflate, Inflate};
+use crate::{
+    Direction, Error, Event, Machine, MailboxEvent, MailboxRequest, Outcome, Scope, Sender,
+};
 
-const MAGIC: &[u8; 8] = b"TMRCPT\x01\0";
-/// Maximum complete receipt size before decompression: every record plus the
-/// two roots and the summary, each at its largest signed size.
-pub const MAX_RECEIPT_BYTES: usize = (MAX_RECORDS + 3) * wire::MAX_SIGNED_OBJECT;
+mod v1;
 
-/// Every signed record of a journal, each with its length.
-const MAX_JOURNAL_BYTES: usize = MAX_RECORDS * (4 + wire::MAX_SIGNED_OBJECT);
+/// The signed summary, the signed terminal root, then every entry of the log with its
+/// length, as one zlib stream to the end.
+const MAGIC: &[u8; 8] = b"TMRCPT\x02\0";
+const STREAM_VERSION: u32 = 2;
 
-/// Canonical signed terminal result with its complete compressed audit scope.
+/// The canonical signed terminal result with its complete compressed audit scope, as
+/// the attempt published it. It is on disk, because its size has no limit.
 #[derive(Debug)]
-pub struct ExecutionReceipt(Vec<u8>);
+pub struct ExecutionReceipt(File);
 
 impl ExecutionReceipt {
-    /// Exact bytes of the offline-verifiable receipt and full attached audit log.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+    pub(crate) fn published(file: File) -> Self {
+        Self(file)
     }
+
+    /// Exact bytes of the offline-verifiable receipt and full attached audit log.
+    ///
+    /// # Errors
+    /// Reports a file that cannot be read into memory.
+    pub fn bytes(&self) -> Result<Vec<u8>, Error> {
+        let mut file = &self.0;
+        let mut bytes = Vec::new();
+        file.rewind()?;
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+/// What went through one of a program's streams, from the chunks in its log.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamTotal {
+    /// The stream.
+    pub direction: Direction,
+    /// Who sent it; 0 for output.
+    pub sender: u32,
+    /// How many chunks it had.
+    pub chunks: u64,
+    /// How many bytes they held.
+    pub bytes: u64,
 }
 
 /// Signed root verified using an independently supplied public key.
 #[derive(Debug)]
 pub struct VerifiedCheckpoint {
-    root: Root,
+    pub(crate) root: Root,
     signer: Hash,
 }
 
@@ -42,12 +72,12 @@ impl VerifiedCheckpoint {
         &self.root.attempt
     }
 
-    /// Number of committed records at this checkpoint.
+    /// Number of committed records and stream chunks at this checkpoint.
     pub fn record_count(&self) -> usize {
         self.root.count
     }
 
-    /// RFC 6962 Merkle root over the exact signed records.
+    /// RFC 6962 Merkle root over the exact signed records and chunk entries.
     pub fn commitment(&self) -> PackageDigest {
         self.root.commitment
     }
@@ -56,9 +86,15 @@ impl VerifiedCheckpoint {
 /// An authenticated, complete auditable terminal result.
 #[derive(Debug)]
 pub struct VerifiedReceipt {
-    summary: Summary,
+    /// The signed root of the whole attached log.
+    pub(crate) root: Root,
+    scope: Scope,
+    outcome: Outcome,
+    machine: Option<Machine>,
     events: Vec<Event>,
     signed: Vec<Vec<u8>>,
+    streams: Vec<StreamTotal>,
+    unsigned: u64,
 }
 
 impl VerifiedReceipt {
@@ -69,22 +105,42 @@ impl VerifiedReceipt {
 
     /// Stable attempt identity.
     pub fn attempt_id(&self) -> &str {
-        &self.summary.attempt
+        &self.root.attempt
     }
 
     /// Terminal observed result. An unknown outcome is never success.
     pub fn outcome(&self) -> Outcome {
-        self.summary.outcome
+        self.outcome
     }
 
     /// Exact independently verified artifacts and effective policy known at completion.
     pub fn scope(&self) -> Scope {
-        self.summary.scope
+        self.scope
     }
 
     /// Machine profile actually started, when the host confirmed one.
     pub fn machine(&self) -> Option<Machine> {
-        self.summary.machine
+        self.machine
+    }
+
+    /// The chunks and bytes of each stream that had any: input by sender, then output.
+    ///
+    /// It counts what the host recorded, not what the program read, and includes
+    /// unsigned chunks: see [`Self::unsigned_tail`].
+    pub fn streams(&self) -> &[StreamTotal] {
+        &self.streams
+    }
+
+    /// How many stream chunks no signature had reached when the host was interrupted:
+    /// the last ones before the final record. It is 0 if the attempt's own writer closed
+    /// it.
+    ///
+    /// They are linked, but whoever could write the evidence folder before recovery could
+    /// have changed them, added them, or removed the newest chain signature so that more
+    /// chunks count as unsigned. Entries cut from the end leave no trace, so 0 for an
+    /// interrupted attempt does not show that none were lost.
+    pub fn unsigned_tail(&self) -> u64 {
+        self.unsigned
     }
 
     /// The original verified correlation metadata, for mailbox attempts only.
@@ -135,10 +191,6 @@ impl VerifiedReceipt {
         &self,
     ) -> impl ExactSizeIterator<Item = Result<toml::Table, Error>> + '_ {
         self.record_bodies().map(|body| render_record(body?))
-    }
-
-    pub(crate) fn signed_records(&self) -> &[Vec<u8>] {
-        &self.signed
     }
 }
 
@@ -200,7 +252,7 @@ impl Scoped for Summary {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Summary {
     version: u32,
@@ -208,14 +260,14 @@ struct Summary {
     scope: Scope,
     outcome: Outcome,
     machine: Option<Machine>,
+    /// Records and chunk entries in the log.
     count: usize,
-    position: usize,
-    record_digest: Hash,
-    prior_root_digest: Hash,
+    /// How many of those a verified signature covered before this receipt was sealed.
+    /// The rest are the last chunks an interrupted writer left.
+    signed: usize,
     terminal_root_digest: Hash,
+    /// Of the compressed log, so that not one bit of a receipt can change.
     attachment_digest: Hash,
-    inclusion: Vec<Hash>,
-    consistency: Vec<Hash>,
 }
 
 fn started_machine(records: &[Record]) -> Option<Machine> {
@@ -225,48 +277,54 @@ fn started_machine(records: &[Record]) -> Option<Machine> {
     })
 }
 
-pub(crate) fn issue(
+/// Gives every entry of a finished log, oldest first, to a visitor.
+pub(crate) type Entries<'a> =
+    dyn Fn(&mut dyn FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error> + 'a;
+
+/// Compress the log into `out` and return the digest of what was written.
+///
+/// Refuses entries other than those in `chain`, which the writer built as it signed.
+pub(crate) fn attach(chain: &Chain, entries: &Entries, out: impl Write) -> Result<Hash, Error> {
+    let mut read = Chain::default();
+    let mut deflate = Deflate::new(out);
+    entries(&mut |entry| {
+        read.push(entry);
+        let mut field = Vec::with_capacity(4 + entry.len());
+        wire::field(&mut field, entry);
+        Ok(deflate.add(&field)?)
+    })?;
+    if read.count() != chain.count() || read.root() != chain.root() {
+        return Err(Error::Integrity);
+    }
+    Ok(deflate.finish()?)
+}
+
+/// Everything in a receipt before its compressed log. `unsigned` counts the entries
+/// that no signature covered when an interrupted attempt was reopened.
+pub(crate) fn head(
     signer: &Signer,
     records: &[Record],
-    signed: &[Vec<u8>],
-    initial: &[u8],
+    count: usize,
+    unsigned: usize,
     terminal: &[u8],
-) -> Result<ExecutionReceipt, Error> {
-    // The caller has checkpointed a nonempty journal.
-    let position = records.len() - 1;
-    let tail = &records[position];
-    let outcome = tail.event.outcome().ok_or(Error::Incomplete)?;
-    let leaves: Vec<_> = signed.iter().map(|bytes| merkle::leaf(bytes)).collect();
-    let mut journal = Vec::new();
-    for record in signed {
-        wire::field(&mut journal, record);
-    }
-    let compressed =
-        frame::encode_within(&journal, MAX_JOURNAL_BYTES).map_err(|_| Error::Format)?;
+    attachment_digest: Hash,
+) -> Result<Vec<u8>, Error> {
+    let tail = records.last().ok_or(Error::Incomplete)?;
     let summary = Summary {
-        version: VERSION,
+        version: STREAM_VERSION,
         attempt: tail.attempt.clone(),
         scope: tail.scope,
-        outcome,
+        outcome: tail.event.outcome().ok_or(Error::Incomplete)?,
         machine: started_machine(records),
-        count: leaves.len(),
-        position,
-        record_digest: wire::sha384(&signed[position]),
-        prior_root_digest: wire::sha384(initial),
+        count,
+        signed: count - unsigned,
         terminal_root_digest: wire::sha384(terminal),
-        attachment_digest: wire::sha384(&compressed),
-        inclusion: merkle::inclusion(&leaves, position).ok_or(Error::Integrity)?,
-        consistency: merkle::consistency(&leaves, 1).ok_or(Error::Integrity)?,
+        attachment_digest,
     };
-    let mut wire = MAGIC.to_vec();
-    wire::field(&mut wire, &signer.sign(RECEIPT_DOMAIN, &summary)?);
-    wire::field(&mut wire, initial);
-    wire::field(&mut wire, terminal);
-    wire.extend_from_slice(&compressed);
-    if wire.len() > MAX_RECEIPT_BYTES {
-        return Err(Error::Format);
-    }
-    Ok(ExecutionReceipt(wire))
+    let mut head = MAGIC.to_vec();
+    wire::field(&mut head, &signer.sign(STREAM_RECEIPT_DOMAIN, &summary)?);
+    wire::field(&mut head, terminal);
+    Ok(head)
 }
 
 /// Verify a signed commitment using an independently enrolled SEC1 P-256 key.
@@ -275,10 +333,7 @@ pub(crate) fn issue(
 /// Refuses invalid signatures, unsupported encoding, and empty commitments.
 pub fn verify_checkpoint(bytes: &[u8], trust: &[u8]) -> Result<VerifiedCheckpoint, Error> {
     let root: Root = wire::authenticate(ROOT_DOMAIN, bytes, trust)?;
-    if root.version != VERSION
-        || !crate::valid_attempt_id(&root.attempt)
-        || !(1..=MAX_RECORDS).contains(&root.count)
-    {
+    if root.version != VERSION || !crate::valid_attempt_id(&root.attempt) || root.count == 0 {
         return Err(Error::Format);
     }
     Ok(VerifiedCheckpoint {
@@ -287,7 +342,7 @@ pub fn verify_checkpoint(bytes: &[u8], trust: &[u8]) -> Result<VerifiedCheckpoin
     })
 }
 
-/// Independently verify the complete terminal bundle.
+/// Independently verify the complete terminal bundle, of this or the first version.
 ///
 /// Trust is the independently enrolled SEC1 P-256 public key, not something
 /// read from the bundle. Pass a previously verified checkpoint obtained
@@ -297,178 +352,135 @@ pub fn verify_checkpoint(bytes: &[u8], trust: &[u8]) -> Result<VerifiedCheckpoin
 ///
 /// # Errors
 /// Refuses invalid signatures, malformed envelopes, incomplete or reordered
-/// logs, a wrong-position proof, or incompatible trusted checkpoints.
+/// logs, a log other than the one signed, or incompatible trusted checkpoints.
 pub fn verify_receipt(
     bytes: &[u8],
     trust: &[u8],
     known_prefix: Option<&VerifiedCheckpoint>,
 ) -> Result<VerifiedReceipt, Error> {
-    if bytes.len() > MAX_RECEIPT_BYTES {
+    verify_receipt_from(bytes, trust, known_prefix)
+}
+
+/// [`verify_receipt`] for a file or another stream, which may be of any length. Stream
+/// chunks are checked and counted as they are read, and not kept.
+///
+/// # Errors
+/// As [`verify_receipt`], and reports a stream that cannot be read.
+pub fn verify_receipt_from(
+    reader: impl Read,
+    trust: &[u8],
+    known_prefix: Option<&VerifiedCheckpoint>,
+) -> Result<VerifiedReceipt, Error> {
+    let mut source = BufReader::new(reader);
+    let mut magic = [0; 8];
+    source.read_exact(&mut magic).map_err(damaged)?;
+    if magic == *v1::MAGIC {
+        let mut bytes = Vec::new();
+        magic
+            .chain(source)
+            .take(v1::MAX_RECEIPT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        return v1::verify(&bytes, trust, known_prefix);
+    }
+    if magic != *MAGIC {
         return Err(Error::Format);
     }
-    let mut rem = bytes.strip_prefix(MAGIC).ok_or(Error::Format)?;
-    let summary: Summary = wire::authenticate(RECEIPT_DOMAIN, wire::take_field(&mut rem)?, trust)?;
-    let prior = wire::take_field(&mut rem)?;
-    let terminal = wire::take_field(&mut rem)?;
-    if summary.version != VERSION
+    let summary: Summary =
+        wire::authenticate(STREAM_RECEIPT_DOMAIN, &read_field(&mut source)?, trust)?;
+    if summary.version != STREAM_VERSION
         || !crate::valid_attempt_id(&summary.attempt)
-        || !(1..=MAX_RECORDS).contains(&summary.count)
+        || !(1..=summary.count).contains(&summary.signed)
     {
         return Err(Error::Format);
     }
-    if wire::sha384(prior) != summary.prior_root_digest
-        || wire::sha384(terminal) != summary.terminal_root_digest
-        || wire::sha384(rem) != summary.attachment_digest
-    {
+    let terminal = read_field(&mut source)?;
+    if wire::sha384(&terminal) != summary.terminal_root_digest {
         return Err(Error::Integrity);
     }
-    let prior = verify_checkpoint(prior, trust)?;
-    let terminal = verify_checkpoint(terminal, trust)?;
-    if prior.root.count != 1
-        || terminal.root.count != summary.count
-        || prior.root.attempt != summary.attempt
-        || terminal.root.attempt != summary.attempt
-    {
+    let terminal = verify_checkpoint(&terminal, trust)?;
+    if terminal.root.count != summary.count || terminal.root.attempt != summary.attempt {
         return Err(Error::Integrity);
     }
-    let unpacked = frame::decode_within(rem, MAX_JOURNAL_BYTES).map_err(|_| Error::Format)?;
-    let mut rem = unpacked.as_slice();
-    let mut signed = Vec::with_capacity(summary.count);
+    if known_prefix.is_some_and(|known| known.signer != terminal.signer) {
+        return Err(Error::Integrity);
+    }
+    // The entries must reach the known checkpoint and match it there.
+    let mut history = History {
+        anchor: known_prefix.map(|known| known.root.clone()),
+        ..History::default()
+    };
+    let mut log = Inflate::new(source);
     for _ in 0..summary.count {
-        signed.push(wire::take_field(&mut rem)?.to_vec());
+        history.entry(&read_field(&mut log)?, trust)?;
     }
-    if !rem.is_empty() {
-        return Err(Error::Format);
-    }
-    let records = wire::verify_records(&signed, trust)?;
-    let tail = &records[records.len() - 1]; // `verify_records` refuses empty logs
-    let leaves: Vec<_> = signed.iter().map(|bytes| merkle::leaf(bytes)).collect();
-    let valid = summary.position == records.len() - 1
+    history.check_anchor()?;
+    // Anything after the last entry is refused, in the log or in the file.
+    let attachment = log.finish().map_err(damaged)?.ok_or(Error::Format)?;
+    let History {
+        records,
+        signed,
+        chain,
+        streams,
+        ..
+    } = history;
+    let (tail, before) = records.split_last().ok_or(Error::Integrity)?;
+    let unsigned = summary.count - summary.signed;
+    // Only chunks can be unsigned, and only those since the record before the last.
+    let chunks = tail.position - before.last().map_or(0, |record| record.position + 1);
+    let valid = attachment == summary.attachment_digest
+        && chain.root() == terminal.root.commitment
         && tail.attempt == summary.attempt
         && tail.event.outcome() == Some(summary.outcome)
         && tail.scope == summary.scope
         && started_machine(&records) == summary.machine
-        && wire::sha384(&signed[summary.position]) == summary.record_digest
-        && merkle::root(&leaves) == terminal.root.commitment
-        && leaves[0] == prior.root.commitment
-        && merkle::verify_inclusion(
-            leaves[summary.position],
-            summary.position,
-            summary.count,
-            &summary.inclusion,
-            terminal.root.commitment,
-        )
-        && merkle::verify_consistency(
-            prior.root.count,
-            terminal.root.count,
-            prior.root.commitment,
-            terminal.root.commitment,
-            &summary.consistency,
-        );
+        && unsigned <= chunks;
     if !valid {
         return Err(Error::Integrity);
     }
-    if let Some(anchor) = known_prefix {
-        // The whole attached log is available, so a prefix proof for any independently
-        // known checkpoint can be reconstructed without another disclosure channel.
-        let proof = merkle::consistency(&leaves, anchor.root.count).ok_or(Error::Integrity)?;
-        if anchor.signer != terminal.signer
-            || anchor.root.attempt != summary.attempt
-            || !merkle::verify_consistency(
-                anchor.root.count,
-                terminal.root.count,
-                anchor.root.commitment,
-                terminal.root.commitment,
-                &proof,
-            )
-        {
-            return Err(Error::Integrity);
-        }
-    }
     Ok(VerifiedReceipt {
-        summary,
+        root: terminal.root,
+        scope: summary.scope,
+        outcome: summary.outcome,
+        machine: summary.machine,
         events: records.into_iter().map(|record| record.event).collect(),
         signed,
+        streams: streams
+            .into_iter()
+            .map(|((direction, sender), (chunks, bytes))| StreamTotal {
+                direction,
+                sender,
+                chunks,
+                bytes,
+            })
+            .collect(),
+        unsigned: unsigned as u64,
     })
+}
+
+/// A receipt that ends early or does not decompress is malformed, not unreadable.
+fn damaged(error: io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData => Error::Format,
+        _ => Error::Io(error),
+    }
+}
+
+/// The next object after its length. None is longer than a signed one can be.
+fn read_field(reader: &mut impl Read) -> Result<Vec<u8>, Error> {
+    let mut size = [0; 4];
+    reader.read_exact(&mut size).map_err(damaged)?;
+    let size = u32::from_be_bytes(size) as usize;
+    if size > MAX_SIGNED_OBJECT {
+        return Err(Error::Format);
+    }
+    let mut bytes = vec![0; size];
+    reader.read_exact(&mut bytes).map_err(damaged)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn legacy_firecracker_receipt_verifies_without_identifying_a_provider() {
-        use aws_lc_rs::signature::{ML_DSA_87_SIGNING, PqdsaKeyPair};
-
-        // Assemble a v1 receipt from its signed parts, not through today's journal writer.
-        let attempt = "0123456789abcdef0123456789abcdef";
-        let key = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
-        let signer = Signer::load(key.to_pkcs8v1().unwrap().as_ref(), attempt).unwrap();
-        let digest = PackageDigest::of(b"fixture");
-        let scope = Scope {
-            expected_application: digest,
-            application: Some(digest),
-            expected_boot_bundle: Some(digest),
-            boot_bundle: Some(digest),
-            policy: Some(digest),
-        };
-        let machine: Machine =
-            toml::from_str("vcpus = 1\nmemory_mib = 128\nbackend = 'linux_firecracker'").unwrap();
-        let mut records = Vec::new();
-        let mut signed: Vec<Vec<u8>> = Vec::new();
-        for event in [
-            Event::Requested,
-            Event::ApplicationVerified,
-            Event::ApplicationPinned,
-            Event::BootBundleVerified,
-            Event::BootBundlePinned,
-            Event::Admitted(machine),
-            Event::Started(machine),
-            Event::Ready,
-            Event::GuestPoweredOff,
-        ] {
-            let record = Record {
-                version: 1,
-                attempt: attempt.into(),
-                position: records.len(),
-                predecessor: signed.last().map(|r| wire::sha384(r)),
-                unix_seconds: None,
-                elapsed_us: None,
-                origin: wire::Origin::LocalHost,
-                scope,
-                event,
-            };
-            signed.push(signer.sign(wire::RECORD_DOMAIN, &record).unwrap());
-            records.push(record);
-        }
-        let leaves: Vec<_> = signed.iter().map(|r| merkle::leaf(r)).collect();
-        let checkpoint = |count| {
-            signer
-                .sign(
-                    ROOT_DOMAIN,
-                    &Root {
-                        version: 1,
-                        attempt: attempt.into(),
-                        count,
-                        commitment: merkle::root(&leaves[..count]),
-                    },
-                )
-                .unwrap()
-        };
-        let receipt = issue(
-            &signer,
-            &records,
-            &signed,
-            &checkpoint(1),
-            &checkpoint(records.len()),
-        )
-        .unwrap();
-        let verified = verify_receipt(receipt.as_bytes(), signer.public_key(), None).unwrap();
-        assert_eq!(
-            verified.machine().unwrap().backend,
-            crate::Backend::LinuxFirecracker
-        );
-    }
 
     #[test]
     fn rendering_refuses_digests_that_are_not_48_bytes() {

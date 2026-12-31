@@ -21,7 +21,7 @@ fn branch(left: &Hash, right: &Hash) -> Hash {
     sha384_bytes(ctx.finish())
 }
 
-fn sha384_bytes(digest: digest::Digest) -> Hash {
+pub(crate) fn sha384_bytes(digest: digest::Digest) -> Hash {
     let mut hash = [0; 48];
     hash.copy_from_slice(digest.as_ref());
     Hash::from_bytes(hash)
@@ -44,7 +44,41 @@ pub(crate) fn root(leaves: &[Hash]) -> Hash {
     }
 }
 
+/// The tree [`root`] computes, grown one leaf at a time in logarithmic memory.
+#[derive(Default)]
+pub(crate) struct Tree {
+    // Roots of the complete subtrees, largest first: one per set bit of `count`.
+    peaks: Vec<Hash>,
+    count: usize,
+}
+
+impl Tree {
+    pub(crate) fn push(&mut self, mut leaf: Hash) {
+        for _ in 0..self.count.trailing_ones() {
+            if let Some(left) = self.peaks.pop() {
+                leaf = branch(&left, &leaf);
+            }
+        }
+        self.peaks.push(leaf);
+        self.count += 1;
+    }
+
+    pub(crate) fn root(&self) -> Hash {
+        self.peaks
+            .iter()
+            .copied()
+            .rev()
+            .reduce(|right, left| branch(&left, &right))
+            .unwrap_or_else(|| root(&[]))
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+}
+
 /// Returns sibling hashes from leaf to root for a zero-based index.
+#[cfg(test)]
 pub(crate) fn inclusion(leaves: &[Hash], index: usize) -> Option<Vec<Hash>> {
     if index >= leaves.len() {
         return None;
@@ -54,6 +88,7 @@ pub(crate) fn inclusion(leaves: &[Hash], index: usize) -> Option<Vec<Hash>> {
     Some(path)
 }
 
+#[cfg(test)]
 fn inclusion_path(leaves: &[Hash], index: usize, path: &mut Vec<Hash>) {
     if leaves.len() == 1 {
         return;
@@ -321,5 +356,16 @@ mod tests {
             Hash::default(),
             &[]
         ));
+    }
+
+    #[test]
+    fn a_tree_built_leaf_by_leaf_has_the_root_of_the_whole_list() {
+        let leaves: Vec<Hash> = (0u32..130).map(|n| leaf(&n.to_be_bytes())).collect();
+        let mut tree = Tree::default();
+        for n in 0..leaves.len() {
+            tree.push(leaves[n]);
+            assert_eq!(tree.count(), n + 1);
+            assert_eq!(tree.root(), root(&leaves[..=n]));
+        }
     }
 }

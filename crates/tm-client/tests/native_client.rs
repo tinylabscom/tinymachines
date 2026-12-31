@@ -135,7 +135,7 @@ fn local_client_returns_native_success_and_refusal_receipts()
             &mut ignore,
         )?
         .stopped;
-    let observed = client.verify_execution_receipt(accepted.receipt.as_bytes(), trust, None)?;
+    let observed = client.verify_execution_receipt(&accepted.receipt.bytes()?[..], trust, None)?;
     assert_eq!(observed.outcome(), Outcome::ConfirmedStop);
     assert_eq!(
         accepted.plan.application(),
@@ -166,7 +166,7 @@ fn local_client_returns_native_success_and_refusal_receipts()
     else {
         panic!("expected an independently verifiable refusal receipt");
     };
-    let observed = client.verify_execution_receipt(receipt.as_bytes(), trust, None)?;
+    let observed = client.verify_execution_receipt(&receipt.bytes()?[..], trust, None)?;
     assert_eq!(
         observed.outcome(),
         Outcome::Refused(Reason::ApplicationDigestMismatch)

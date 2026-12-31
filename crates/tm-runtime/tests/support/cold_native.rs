@@ -200,7 +200,7 @@ fn native_scenario(name: &str, fail_ready: bool) -> Result<(), Box<dyn std::erro
     assert_eq!(finished.attempt_id, attempt);
     assert_eq!(
         fs::read(scratch.0.join(attempt).join("audit/execution.receipt"))?,
-        finished.receipt.as_bytes()
+        finished.receipt.bytes()?
     );
     Ok(())
 }

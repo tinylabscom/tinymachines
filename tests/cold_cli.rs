@@ -1847,7 +1847,7 @@ fn native_pack_contribution_returns_one_mailbox_reply() -> Result<(), Box<dyn st
         return Err(format!("expected a stopped launch: {unsigned:?}").into());
     };
     assert_eq!(
-        verify_receipt(receipt.as_bytes(), &evidence_public, None)?.attempt_id(),
+        verify_receipt(&receipt.bytes()?, &evidence_public, None)?.attempt_id(),
         attempt_id
     );
     let refused_receipt = local
@@ -1922,7 +1922,7 @@ fn native_pack_contribution_returns_one_mailbox_reply() -> Result<(), Box<dyn st
     );
     assert!(wrong_reply.reply().is_none());
     assert_eq!(
-        verify_receipt(wrong_stop.receipt.as_bytes(), &evidence_public, None)?.outcome(),
+        verify_receipt(&wrong_stop.receipt.bytes()?, &evidence_public, None)?.outcome(),
         Outcome::ConfirmedStop
     );
     if let Some(handoff) = std::env::var_os("TM_PACK_HANDOFF_DIR") {

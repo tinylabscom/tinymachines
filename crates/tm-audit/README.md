@@ -5,16 +5,51 @@ authority and lifecycle observations; it does not decide or enforce those
 operations. The verifier needs the receipt bytes and an independently enrolled
 public key, not the runtime, a VM, or a telemetry collector.
 
-The development format is deliberately per-attempt and bounded. Audit records
-sign their exact bytes and bind their sequence position and predecessor.
-The terminal receipt attaches the complete compressed audit scope, two signed
-Merkle commitments, and proofs for the record position and append-only
-extension. An earlier commitment supplied independently gives the verifier a
-prefix it can check without trusting a replacement history in the receipt.
+Each attempt has a log of its own, of any length. Audit records sign their exact
+bytes and bind their sequence position and predecessor. A chunk of a program's input
+or output has an unsigned entry of 114 bytes instead: its stream, sender, number,
+length and salted digest, and the digest of the entry before it. It never holds the
+chunk itself.
 
-Until then the records are in one file, `audit/journal.audit`. Each commit adds one
-frame: a length, the signed records, and a SHA-384 of them. One sync makes it durable
-before the launch goes on. The file starts as 64 KiB of zeros, because a drive
+The terminal receipt is a signed summary, the signed Merkle root of the whole log,
+and the log itself, compressed. It has no size limit. The verifier reads it as a
+stream: it checks each record's signature, each entry's link to the one before, the
+root, and the digest of the compressed bytes, and keeps the records but only totals
+of the chunks, per stream and sender. An earlier commitment supplied independently
+gives the verifier a prefix it can check without trusting a replacement history in
+the receipt. Receipts from before chunks, of at most 32 records, still verify;
+nothing writes them.
+
+## What is not signed
+
+Entries after the newest signature are linked but not signed. Every record is a
+signature over all entries before it. Between records, `audit/chain.root` holds the
+newest signature over the whole log, renewed when the host asks for it.
+
+An attempt closed by its own writer has no unsigned entries: its last record is
+signed after them. After a crash it can have some, because recovery finds them on
+disk and cannot tell whether they are what the host wrote. The receipt then states,
+under its signature, how many it found (`VerifiedReceipt::unsigned_tail`, and
+`unsigned_tail` in `audit verify --json`). Whoever could write the evidence folder
+between the crash and recovery could have:
+
+- changed or added such chunks, which count as unsigned;
+- deleted `chain.root`, so that every chunk since the last signed record counts as
+  unsigned and could have been changed;
+- cut entries off the end, signed records included, after deleting `chain.root` if it
+  covered them. **Nothing shows this**, so an interrupted attempt with no unsigned
+  chunks may still have lost some.
+
+No signed record, nor anything before one that is still there, can be changed. A
+power cut can also undo the newest renewal of `chain.root`, which leaves more
+entries unsigned. A checkpoint counts records and chunk entries together;
+`audit verify` counts signed records only.
+
+## The log on disk
+
+The log is in one file, `audit/journal.audit`. Each commit adds one frame: a length,
+the records and chunk entries, and a SHA-384 of them. One sync makes it durable before
+the launch goes on. The file starts as 64 KiB of zeros, because a drive
 overwrites bytes sooner than it grows a file. Frames go over them and then past them,
 and closing the attempt cuts off what is left. Only zeros may follow the last frame. A
 frame that a power cut stopped part way is never read as a record, and its attempt is
@@ -56,7 +91,7 @@ Omit `--show-log` for a summary only. A receipt that fails verification
 prints no records. A verified refusal or unknown outcome is not success.
 
 For machine processing, use `audit verify --json --show-log`. The JSON
-result has `outcome`, `record_count`, and an ordered `records` array.
+result has `outcome`, `record_count`, `unsigned_tail`, and an ordered `records` array.
 Without `--show-log`, it contains only the verification summary.
 
 For Firecracker launches, the `admitted` and `started` machine records name

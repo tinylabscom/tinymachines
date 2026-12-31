@@ -2390,7 +2390,7 @@ The guest startup change comes first, because the rest depends on it.
   - the [vsock refusal for applications](#next-security-follow-up-deny-application-created-vsock-connections),
     so only the trusted guest program can open one.
   - a connection log without a fixed record count, tied to the signed receipt.
-    A receipt holds 32 records today. A connection is refused if its record
+    A receipt has no record limit. A connection is refused if its record
     cannot be written.
 - [ ] No credential enters the guest, not even a placeholder where the host can
   avoid it (owner, 2026-12-29). The host's credential proxy logs in to the

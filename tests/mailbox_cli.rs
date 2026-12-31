@@ -2251,7 +2251,7 @@ fn receipt(
     trust: &[u8],
 ) -> TestResult<tm_client::VerifiedReceipt> {
     Ok(client.verify_execution_receipt(
-        &fs::read(
+        fs::File::open(
             root.join("evidence")
                 .join(attempt)
                 .join("audit/execution.receipt"),
@@ -2559,7 +2559,7 @@ fn managed_runs_outlive_each_command_on_native_hvf() -> TestResult {
     let waited = waiting.wait_with_output()?;
     assert!(waited.status.success(), "{waited:?}");
     let receipt = client.verify_execution_receipt(
-        &fs::read(stopped["execution_receipt"].as_str().ok_or("receipt")?)?,
+        fs::File::open(stopped["execution_receipt"].as_str().ok_or("receipt")?)?,
         &trust,
         None,
     )?;

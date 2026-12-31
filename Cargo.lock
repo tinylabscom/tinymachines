@@ -705,6 +705,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "libc",
+ "miniz_oxide",
  "serde",
  "tm-contract",
  "tm-keys",

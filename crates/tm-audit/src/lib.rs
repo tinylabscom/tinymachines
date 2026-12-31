@@ -1,5 +1,6 @@
 //! Per-attempt durable audit and offline-verifiable execution receipts.
 
+mod chunk;
 mod diagnosis;
 mod error;
 mod event;
@@ -9,7 +10,9 @@ mod merkle;
 mod operations;
 mod receipt;
 mod wire;
+mod zlib;
 
+pub use chunk::{Chunk, Direction};
 pub use diagnosis::{Diagnosis, Stage};
 pub use error::Error;
 pub use event::{
@@ -28,8 +31,8 @@ pub use operations::{
     recorded_senders,
 };
 pub use receipt::{
-    ExecutionReceipt, MAX_RECEIPT_BYTES, VerifiedCheckpoint, VerifiedReceipt, verify_checkpoint,
-    verify_receipt,
+    ExecutionReceipt, StreamTotal, VerifiedCheckpoint, VerifiedReceipt, verify_checkpoint,
+    verify_receipt, verify_receipt_from,
 };
 
 /// Check attempt-ID syntax: exactly 32 lower-case hexadecimal ASCII bytes.
