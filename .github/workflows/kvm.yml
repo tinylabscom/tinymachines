@@ -29,13 +29,18 @@ jobs:
       github.event_name != 'pull_request' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login != 'dependabot[bot]')
-    runs-on: [self-hosted, Linux, X64, tinymachines-kvm]
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/self-hosted-linux
+      # Trial: give a hosted machine what our own runners have.
+      - run: |
+          sudo chmod 666 /dev/kvm
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
+      - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends bc bison busybox-static flex gpgv libelf-dev zlib1g-dev
       - name: Install just and choose the build and fixture directories
         run: |
           read -r _ version sum < <(grep '^just/linux-x86_64 ' tools/pins.txt)

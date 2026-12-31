@@ -69,19 +69,17 @@ jobs:
 
   coverage:
     name: Linux coverage
-    # Not GitHub's for our own pull requests: without warm VMs its runners fall
-    # just short of the coverage floor.
-    runs-on: >-
-      ${{ fromJSON((github.event_name == 'pull_request' &&
-      (github.event.pull_request.head.repo.full_name != github.repository ||
-      github.event.pull_request.user.login == 'dependabot[bot]')) && '"ubuntu-24.04"' ||
-      vars.TM_LINUX_RUNNER || '["self-hosted", "Linux", "X64"]') }}
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/self-hosted-linux
+      # Trial: give a hosted machine what our own runners have.
+      - run: |
+          sudo chmod 666 /dev/kvm
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
       - name: Install just and cargo-llvm-cov
         run: |
           read -r _ just_v just_sum < <(grep '^just/linux-x86_64 ' tools/pins.txt)
@@ -103,7 +101,7 @@ jobs:
       # Our machines allow user namespaces, so there the sandbox tests may not
       # skip. Without them the region floor fails with no word why.
       - run: |
-          [ "$RUNNER_ENVIRONMENT" != self-hosted ] || export TM_REQUIRE_NAMESPACES=1
           just coverage-check
         env:
-          TM_LINUX_COVERAGE: ${{ runner.environment == 'self-hosted' && 'builtin' || 'landlock' }}
+          TM_REQUIRE_NAMESPACES: 1
+          TM_LINUX_COVERAGE: builtin
