@@ -2529,13 +2529,15 @@ The guest startup change comes first, because the rest depends on it.
 - [ ] Before marking an item done, give each new command a passing and a
   refusing scenario. Review the signed boot request and the guest startup change
   for security before merge: both are new ways into a machine.
-- [ ] Give every machine a `/tmp` in guest memory, gone at stop; today only
+- [x] Give every machine a `/tmp` in guest memory, gone at stop; today only
   machines with pack disks have one, and the same is true of loopback. Persistent
   state uses [Slice 7](#7-volumes-checkpoints-and-warm-launch) volumes: a pack
   declares that it needs a named volume, the operator attaches one at boot, the
   signed request names it, and neither the data nor the grant is in the archive.
   `/tmp` and loopback are done in the guest, and passed on Apple Silicon and on
-  Firecracker (x86_64, arm64); open until the bases are signed.
+  Firecracker (x86_64, arm64). Done (2027-01-01): the published guest files
+  hold this init, and a base the owner signed from these sources ran a program
+  that used `/tmp` and loopback on Apple Silicon.
 
 Next after 6b: a pack's service can instead be a background program in the same
 machine, reached on the same loopback port. The guest starts it, waits for it,
