@@ -180,15 +180,20 @@ pub(super) fn write_sparse(file: &File, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Saving ends by flushing the memory file, which a slow disk can hold up.
 const API_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Saving writes all of a guest's memory, so a deadline would cap how large a
+/// machine a slow drive can keep warm. A VMM that exits still ends the request.
+fn api_timeout(path: &str) -> Option<Duration> {
+    (path != "/snapshot/create").then_some(API_TIMEOUT)
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
 
 /// One request on its own connection. Firecracker answers 204 when it is done.
 fn request(socket: &Path, method: &str, path: &str, body: &str) -> Result<(), ProbeError> {
-    let deadline = Instant::now() + API_TIMEOUT;
-    let exchange = || {
-        let mut stream = connect_unix(socket)?;
-        let mut io = DeadlineIo(&mut stream, deadline);
+    let exchange = |io: &mut dyn ReadWrite| {
         let length = body.len();
         io.write_all(
             format!(
@@ -207,7 +212,11 @@ fn request(socket: &Path, method: &str, path: &str, body: &str) -> Result<(), Pr
         let reason = String::from_utf8_lossy(&reason[..length]);
         Ok(Some(reason.lines().last().unwrap_or_default().to_owned()))
     };
-    match exchange() {
+    let answer = connect_unix(socket).and_then(|mut stream| match api_timeout(path) {
+        Some(timeout) => exchange(&mut DeadlineIo(&mut stream, Instant::now() + timeout)),
+        None => exchange(&mut stream),
+    });
+    match answer {
         Ok(None) => Ok(()),
         Ok(Some(reason)) => Err(ProbeError::reported(format!(
             "Firecracker refused {path}: {reason}"
