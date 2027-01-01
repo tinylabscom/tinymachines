@@ -207,9 +207,10 @@ struct SealPackArgs {
     /// Guest the contents were made for (aarch64 or x86_64).
     #[arg(long, default_value_t = GuestArch::Aarch64)]
     arch: GuestArch,
-    /// Publisher signing key, used for nothing else.
+    /// Publisher signing key, used for nothing else. Without it, this machine's
+    /// pack key is used, and made the first time.
     #[arg(long)]
-    key: PathBuf,
+    key: Option<PathBuf>,
     /// Type of a call's input: `empty` or `utf8`.
     #[arg(long, value_parser = body_type, requires = "reply")]
     input: Option<MailboxBodyType>,
@@ -273,6 +274,13 @@ impl SealPackArgs {
             .map(read_applications)
             .transpose()?
             .unwrap_or_default();
+        let (key, own_public) = match &self.key {
+            Some(key) => (read_bounded(key, tm_client::MAX_KEY_BYTES)?, None),
+            None => {
+                let (key, public) = tm_client::local::pack_signing_key()?;
+                (key, Some(public))
+            }
+        };
         let mut sealed = Client::local().seal_pack(
             &PackSeal {
                 applications: &applications,
@@ -290,12 +298,15 @@ impl SealPackArgs {
                     .zip(self.reply)
                     .map(|(input, reply)| MailboxContract { input, reply }),
             },
-            &read_bounded(&self.key, tm_client::MAX_KEY_BYTES)?,
+            &key,
         )?;
         let pin = local::publish_with(&self.output, |file| sealed.write(file))?;
+        let public_line = own_public.as_ref().map_or_else(String::new, |public| {
+            format!("\npublisher public key: {}", public.display())
+        });
         format.summary(
             format_args!(
-                "sealed pack {} in {}\nversion: {}\narchive pin: {pin}\nmanifest: {}\npublisher key id: {}",
+                "sealed pack {} in {}\nversion: {}\narchive pin: {pin}\nmanifest: {}\npublisher key id: {}{public_line}",
                 self.name,
                 self.output.display(),
                 self.pack_version,
@@ -308,6 +319,7 @@ impl SealPackArgs {
                     "version": self.pack_version,
                     "path": self.output.display().to_string(), "archive_pin": pin.to_string(),
                     "manifest": sealed.manifest.to_string(), "key_id": sealed.key_id.to_string(),
+                    "public_key": own_public.map(|public| public.display().to_string()),
                 })
             },
         )

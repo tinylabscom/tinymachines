@@ -2433,7 +2433,7 @@ The guest startup change comes first, because the rest depends on it.
   NVMe at 2048 MiB against 512: a run that takes a waiting VM is no slower
   (medians 61–74 ms through the test harness, both sizes), and readying the next
   VM takes about 4 s instead of about 1 s.
-- [ ] Add a pack in the same command that runs it: `--pack` takes a file or a
+- [x] Add a pack in the same command that runs it: `--pack` takes a file or a
   name. It applies when building; a sealed `.tinymachine` refuses it. The
   official publisher name is reserved, and the prompt shows publisher, pack and
   full fingerprint. An unknown publisher's key fingerprint is shown and trusted only on a
@@ -2445,8 +2445,10 @@ The guest startup change comes first, because the rest depends on it.
 
   Partly done, 2026-12-29 ([plan](plans/pack-run.md)): `machine run --pack
   <file or name> -- SCRIPT` adds a pack file, asks about a new publisher, takes
-  `--key` without a terminal and runs the script. Still open: versions, fetch
-  by name, applications and the manifest change.
+  `--key` without a terminal and runs the script. Signed versions, official
+  packs by name and applications came after, and `package seal-pack` without
+  `--key` makes this machine's pack key. Versioned names and the manifest fields
+  are the items below and above.
 
   Witnessed with the Python 3.14.11 pack (release `python/3.14.11-r1`) on HVF,
   Firecracker x86_64 (AMD host, hard disk) and arm64 (Raspberry Pi 5): both a

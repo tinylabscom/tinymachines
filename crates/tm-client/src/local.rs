@@ -195,6 +195,13 @@ pub fn app_signing_key() -> io::Result<Vec<u8>> {
     Ok(own_key(chosen_home().as_deref(), "app")?.1)
 }
 
+/// This user's key for signing packs, made and recorded on first use, and where
+/// its public half is, which the publisher gives out.
+pub fn pack_signing_key() -> io::Result<(Vec<u8>, PathBuf)> {
+    let (keys, key, _) = own_key(chosen_home().as_deref(), "pack")?;
+    Ok((key, keys.join("pack.public")))
+}
+
 /// This user's signing key for `role` under `home`, made and recorded on first
 /// use: the directory of keys, its stored form and its signer.
 pub(crate) fn own_key(

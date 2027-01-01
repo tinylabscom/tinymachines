@@ -79,6 +79,11 @@ tinymachine package seal-pack --name tools --pack-version 1 --publisher tools-pu
   --rootfs tools.cpio --key tools.key tools.tinypack
 ```
 
+Without `--key`, the pack is signed with this machine's pack key,
+`keys/pack.pkcs8` under the state directory, made the first time. The command
+then prints where the public key is. Keep the private key: installed copies of a
+pack trust that key and no other.
+
 `--input` and `--reply` (`empty` or `utf8`) also fix the types of a call;
 `--default-memory-mib` and `--minimum-memory-mib` state what the software needs.
 Contents that no build would accept are refused before signing.

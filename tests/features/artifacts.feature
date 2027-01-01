@@ -355,6 +355,23 @@ Scenario: a new key signs a pack and is never overwritten
   When I run "key generate publisher"
   Then it is refused
 
+Scenario: a pack sealed without a key gets this machine's pack key, made once
+  When I run "package seal-pack --pack-version 1 --name tools --publisher me --rootfs extra.cpio tools.tinypack"
+  Then it succeeds
+  And the output contains "state/keys/pack.public"
+  When I save the SHA-384 of "home/state/keys/pack.public" as "publisher"
+  And I run "package seal-pack --pack-version 2 --name tools --publisher me --rootfs extra.cpio again.tinypack"
+  Then it succeeds
+  And the output contains "${publisher}"
+
+Scenario: a lost pack key is not replaced by a new one
+  When I run "package seal-pack --pack-version 1 --name tools --publisher me --rootfs extra.cpio tools.tinypack"
+  Then it succeeds
+  When I remove "home/state/keys/pack.pkcs8"
+  And I run "package seal-pack --pack-version 2 --name tools --publisher me --rootfs extra.cpio again.tinypack"
+  Then it is refused
+  And the output contains "refusing to replace it"
+
 Scenario: a script runs with a pack file in one command
   Given an owner config for a "${arch}" base
   And a "${arch}" typed pack in that config
