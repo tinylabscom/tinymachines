@@ -65,6 +65,16 @@ Scenario: a program reads the software disk its signed pack brought
   And the output contains "selected workload base is unavailable"
 
 @linux
+Scenario: a script is given its arguments and environment
+  Given a file "script" containing "#!/software/typed/show"
+  And a machine that runs the script "script"
+  When I run "machine run --config owner/owner-build.toml --pack typed --env K=v -- script one -v"
+  Then it succeeds
+  And the output contains "one"
+  And the output contains "-v"
+  And the output contains "K=v"
+
+@linux
 Scenario: a pack's application runs with its arguments, without a script
   Given a file "script" containing "#!/software/typed/show"
   And a machine that runs the script "script"
@@ -76,7 +86,7 @@ Scenario: a pack's application runs with its arguments, without a script
   And the output contains "K=v"
   When I run "machine run --config owner/owner-build.toml --pack typed --env OTHER=v -- show"
   Then it is refused
-  And the output contains "is not an environment value the application accepts"
+  And the output contains "is not an environment value that can be passed"
   When I run "--json package seal --config owner/owner-build.toml --pack typed --memory-mib 512 shown.tinymachine -- show sealed-word"
   Then it succeeds
   Given that sealed machine is installed

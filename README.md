@@ -275,7 +275,12 @@ Silicon and Linux:
 
 ```sh
 tinymachine machine run --pack ./python.tinypack -- main.py
+tinymachine machine run --pack ./python.tinypack --env GREETING=hi -- main.py one two
 ```
+
+The words after the script are its arguments, and `--env` takes any name but a
+loader variable (`LD_…`). A base built before scripts took arguments exits 126 on
+either, so build it again.
 
 A pack can also declare applications, which run without a script. The first word
 after `--` names one and the rest are its arguments:
@@ -286,8 +291,8 @@ tinymachine package seal --pack python app.tinymachine -- python -c 'print(1)'
 ```
 
 A script sharing an application's name is written `./NAME`, and `PACK:NAME`
-picks between two packs. `--env NAME=VALUE` gives a value the application
-accepts. Arguments and values are stored in the machine, where anyone holding it
+picks between two packs. An application takes only the `--env` names its
+publisher lists. Arguments and values are stored in the machine, where anyone holding it
 can read them, so never pass a credential. A publisher declares applications with
 `package seal-pack --applications FILE`, a TOML list of `[[application]]`
 tables. The published `python` pack declares `python`.
@@ -319,8 +324,7 @@ publisher's public key file instead. The official packs, from `tinylabscom`,
 are trusted without asking under the key built into `tinymachine`; another key
 under that name, or any key under `tinymachines`, is refused. The machine still needs `owner-build.toml`, which
 `just builder` or the Linux seed script writes; on Linux that file pins
-Firecracker in a `[firecracker]` table, as `run.toml` does. The script takes no arguments
-yet. `--pack` also takes an installed pack's name, and works for a project
+Firecracker in a `[firecracker]` table, as `run.toml` does. `--pack` also takes an installed pack's name, and works for a project
 folder; a `.tinymachine` already holds its packs and refuses it.
 
 The pack development path accepts up to four ordered, operator-provisioned

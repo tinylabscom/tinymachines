@@ -121,7 +121,7 @@ impl fmt::Display for BuildEvidenceError {
             // What was typed is quoted, so it cannot drive the terminal.
             Self::ApplicationArguments(name) => return write!(f, "{name:?} takes no arguments"),
             Self::ApplicationEnvironment(value) => {
-                return write!(f, "{value:?} is not an environment value the application accepts");
+                return write!(f, "{value:?} is not an environment value that can be passed");
             }
             Self::NotAScript { word, offered } => {
                 write!(f, "{word:?} is not an application of these packs or a #! script")?;

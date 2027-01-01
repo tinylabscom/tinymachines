@@ -148,25 +148,141 @@ static int reseed(int channel)
     return send_exact(channel, seeded, sizeof(seeded) - 1, 0);
 }
 
+/* What to run inside an image's filesystem, as the host describes it: all integers
+ * big-endian, every string ending in NUL:
+ * "TMIMAGE1" | u32 uid | u32 gid | u16 argc | u16 envc | cwd | argv | env
+ * A pack's application is the same record under "TMRUN01\0": it runs as any
+ * program does, so its IDs and directory are unused. "TMFILE1\0" is that record
+ * with a path and then the bytes of a file to write there. */
+struct image_launch {
+    uint32_t uid, gid;
+    char *cwd;
+    char **argv, **envp; /* one allocated list, each half ended by a NULL */
+    const char *path;    /* where a carried file goes, else NULL */
+    size_t file_size;    /* of that file, the record's last bytes */
+};
+
+/* 0, or -1 if the record breaks the format. Pointers point into `bytes`. */
+static int parse_launch(const char *magic, unsigned char *bytes, size_t size,
+                        struct image_launch *out)
+{
+    enum { head = 8 + 4 + 4 + 2 + 2 };
+    if (size < head || size > max_app_bytes || memcmp(bytes, magic, 8) != 0)
+        return -1;
+    uint32_t argc = (uint32_t)bytes[16] << 8 | bytes[17];
+    uint32_t envc = (uint32_t)bytes[18] << 8 | bytes[19];
+    if (argc == 0 || (size_t)argc + envc >= size - head) /* each takes a byte */
+        return -1;
+    memset(out, 0, sizeof(*out)); /* the lists end in NULL */
+    out->uid = (uint32_t)bytes[8] << 24 | (uint32_t)bytes[9] << 16 |
+               (uint32_t)bytes[10] << 8 | bytes[11];
+    out->gid = (uint32_t)bytes[12] << 24 | (uint32_t)bytes[13] << 16 |
+               (uint32_t)bytes[14] << 8 | bytes[15];
+    /* setresuid and setresgid read -1 as "leave unchanged": it would stay root. */
+    if (out->uid == UINT32_MAX || out->gid == UINT32_MAX)
+        return -1;
+    char **list = calloc((size_t)argc + envc + 2, sizeof(*list));
+    if (list == NULL)
+        return -1;
+    out->argv = list;
+    out->envp = list + argc + 1;
+    size_t at = head;
+    for (uint32_t i = 0; i < 1 + argc + envc; i++) {
+        unsigned char *end = memchr(bytes + at, '\0', size - at);
+        if (end == NULL) {
+            free(list);
+            return -1;
+        }
+        char *string = (char *)bytes + at;
+        if (i == 0)
+            out->cwd = string;
+        else if (i <= argc)
+            out->argv[i - 1] = string;
+        else
+            out->envp[i - 1 - argc] = string;
+        at = (size_t)(end - bytes) + 1;
+    }
+    if (out->cwd != NULL && out->cwd[0] == '/') {
+        if (memcmp(magic, "TMFILE1", 8) != 0) {
+            if (at == size)
+                return 0;
+        } else {
+            unsigned char *end = memchr(bytes + at, '\0', size - at);
+            if (end != NULL && (size_t)(end - bytes) + 1 < size) {
+                out->path = (char *)bytes + at;
+                out->file_size = size - (size_t)(end - bytes) - 1;
+                return 0;
+            }
+        }
+    }
+    free(list);
+    return -1;
+}
+
+/* The record in `fd`, parsed where it is mapped. */
+static int load_launch(const char *magic, int fd, struct image_launch *out)
+{
+    struct stat file;
+    if (fstat(fd, &file) != 0 || file.st_size <= 0 || file.st_size > max_app_bytes)
+        return -1;
+    void *bytes = mmap(NULL, (size_t)file.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    return bytes == MAP_FAILED ? -1 :
+           parse_launch(magic, bytes, (size_t)file.st_size, out);
+}
+
 /* Where a `#!` program is also kept. Linux cannot run a script from the
  * close-on-exec memory file, and interpreters need a path they can resolve. */
 #ifndef SCRIPT_PATH
 #define SCRIPT_PATH "/app"
 #endif
 
-/* Copy a verified script to a file its own user can read but never change. */
+/* Where a file for a pack's program is kept. */
+#ifndef FILE_ROOT
+#define FILE_ROOT "/tmp"
+#endif
+
+/* `FILE_ROOT/NAME` with one plain name, so the file cannot land anywhere else. */
+static int file_path(const char *path)
+{
+    static const char root[] = FILE_ROOT "/";
+    if (strncmp(path, root, sizeof(root) - 1) != 0)
+        return 0;
+    const char *name = path + sizeof(root) - 1;
+    return *name != '\0' && strchr(name, '/') == NULL && strcmp(name, ".") != 0 &&
+           strcmp(name, "..") != 0;
+}
+
+/* Copy a verified script, or the file a record carries, to where its own user
+ * can read it but never change it. */
 static int keep_script(int app, size_t size)
 {
-    char magic[2];
-    if (pread(app, magic, 2, 0) != 2 || memcmp(magic, "#!", 2) != 0)
+    char magic[8] = { 0 };
+    ssize_t got = pread(app, magic, sizeof(magic), 0);
+    const char *path = SCRIPT_PATH;
+    off_t at = 0;
+    mode_t mode = 0555;
+    if (got == (ssize_t)sizeof(magic) && memcmp(magic, "TMFILE1", sizeof(magic)) == 0) {
+        struct image_launch launch;
+        if (load_launch("TMFILE1", app, &launch) != 0)
+            return -1;
+        path = launch.path;
+        at = (off_t)(size - launch.file_size);
+        if (strcmp(path, SCRIPT_PATH) != 0) {
+            if (!file_path(path))
+                return -1;
+            mode = 0444;
+        } else if (pread(app, magic, 2, at) != 2 || memcmp(magic, "#!", 2) != 0) {
+            return -1;
+        }
+    } else if (got < 2 || memcmp(magic, "#!", 2) != 0) {
         return 0;
-    int file = open(SCRIPT_PATH, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0555);
+    }
+    int file = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
     if (file < 0)
         return -1;
-    off_t at = 0;
     while ((size_t)at < size && sendfile(file, app, &at, size - (size_t)at) > 0)
         ;
-    int result = (size_t)at == size && fchmod(file, 0555) == 0 ? 0 : -1;
+    int result = (size_t)at == size && fchmod(file, mode) == 0 ? 0 : -1;
     return close(file) == 0 ? result : -1;
 }
 
@@ -243,7 +359,7 @@ static int drop_guest_privileges(void)
 #define SOFTWARE_ROOT "/software"
 #endif
 
-static void exec_env_script(char *const env[])
+static void exec_env_script(char *const argv[], char *const env[])
 {
     static const char prefix[] = "#!/usr/bin/env ";
     char line[256] = { 0 };
@@ -262,6 +378,15 @@ static void exec_env_script(char *const env[])
     /* One plain command name: no options and no path. */
     if (*name == '\0' || strpbrk(name, " \t\r/") != NULL)
         return;
+    size_t argc = 0;
+    while (argv[argc] != NULL)
+        argc++;
+    /* NAME, the script, then what the script was given. */
+    char **args = calloc(argc + 2, sizeof(*args));
+    if (args == NULL || argc == 0)
+        return;
+    args[1] = (char *)SCRIPT_PATH;
+    memcpy(args + 2, argv + 1, (argc - 1) * sizeof(*args));
     while (*packs != '\0') {
         size_t length = strcspn(packs, ",");
         static const char *const places[] = { "usr/bin", "bin" };
@@ -271,7 +396,7 @@ static void exec_env_script(char *const env[])
                                 (int)length, packs, places[i], name);
             if (size < 0 || (size_t)size >= sizeof(path))
                 return;
-            char *const args[] = { path, SCRIPT_PATH, NULL };
+            args[0] = path;
             execve(path, args, env);
         }
         packs += length + (packs[length] == ',');
@@ -320,74 +445,6 @@ static int deny_vsock(void)
 #undef LOAD
     struct sock_fprog program = { sizeof(filter) / sizeof(filter[0]), filter };
     return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program, 0, 0);
-}
-
-/* What to run inside an image's filesystem, as the host describes it: all integers
- * big-endian, every string ending in NUL:
- * "TMIMAGE1" | u32 uid | u32 gid | u16 argc | u16 envc | cwd | argv | env
- * A pack's application is the same record under "TMRUN01\0": it runs as any
- * program does, so its IDs and directory are unused. */
-struct image_launch {
-    uint32_t uid, gid;
-    char *cwd;
-    char **argv, **envp; /* one allocated list, each half ended by a NULL */
-};
-
-/* 0, or -1 if the record breaks the format. Pointers point into `bytes`. */
-static int parse_launch(const char *magic, unsigned char *bytes, size_t size,
-                        struct image_launch *out)
-{
-    enum { head = 8 + 4 + 4 + 2 + 2 };
-    if (size < head || size > max_app_bytes || memcmp(bytes, magic, 8) != 0)
-        return -1;
-    uint32_t argc = (uint32_t)bytes[16] << 8 | bytes[17];
-    uint32_t envc = (uint32_t)bytes[18] << 8 | bytes[19];
-    if (argc == 0 || (size_t)argc + envc >= size - head) /* each takes a byte */
-        return -1;
-    memset(out, 0, sizeof(*out)); /* the lists end in NULL */
-    out->uid = (uint32_t)bytes[8] << 24 | (uint32_t)bytes[9] << 16 |
-               (uint32_t)bytes[10] << 8 | bytes[11];
-    out->gid = (uint32_t)bytes[12] << 24 | (uint32_t)bytes[13] << 16 |
-               (uint32_t)bytes[14] << 8 | bytes[15];
-    /* setresuid and setresgid read -1 as "leave unchanged": it would stay root. */
-    if (out->uid == UINT32_MAX || out->gid == UINT32_MAX)
-        return -1;
-    char **list = calloc((size_t)argc + envc + 2, sizeof(*list));
-    if (list == NULL)
-        return -1;
-    out->argv = list;
-    out->envp = list + argc + 1;
-    size_t at = head;
-    for (uint32_t i = 0; i < 1 + argc + envc; i++) {
-        unsigned char *end = memchr(bytes + at, '\0', size - at);
-        if (end == NULL) {
-            free(list);
-            return -1;
-        }
-        char *string = (char *)bytes + at;
-        if (i == 0)
-            out->cwd = string;
-        else if (i <= argc)
-            out->argv[i - 1] = string;
-        else
-            out->envp[i - 1 - argc] = string;
-        at = (size_t)(end - bytes) + 1;
-    }
-    if (at == size && out->cwd != NULL && out->cwd[0] == '/')
-        return 0;
-    free(list);
-    return -1;
-}
-
-/* The record in `fd`, parsed where it is mapped. */
-static int load_launch(const char *magic, int fd, struct image_launch *out)
-{
-    struct stat file;
-    if (fstat(fd, &file) != 0 || file.st_size <= 0 || file.st_size > max_app_bytes)
-        return -1;
-    void *bytes = mmap(NULL, (size_t)file.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    return bytes == MAP_FAILED ? -1 :
-           parse_launch(magic, bytes, (size_t)file.st_size, out);
 }
 
 /* The verified disk an image program sees as `/`, and where its root is built. */
@@ -540,6 +597,13 @@ static void exec_image(const struct image_launch *launch)
     _exit(126);
 }
 
+/* Start the script `keep_script` wrote. */
+static void exec_script(char *const argv[], char *const env[])
+{
+    exec_env_script(argv, env);
+    execve(SCRIPT_PATH, argv, env);
+}
+
 static void exec_app(int fd)
 {
     if (is_image_launch(fd)) {
@@ -553,20 +617,25 @@ static void exec_app(int fd)
     if (deny_vsock() != 0)
         _exit(126); /* never unfiltered */
     char magic[8];
-    if (pread(fd, magic, sizeof(magic), 0) == (ssize_t)sizeof(magic) &&
-        memcmp(magic, "TMRUN01", sizeof(magic)) == 0) {
+    ssize_t got = pread(fd, magic, sizeof(magic), 0);
+    const char *record = got != (ssize_t)sizeof(magic) ? NULL :
+                         memcmp(magic, "TMRUN01", sizeof(magic)) == 0 ? "TMRUN01" :
+                         memcmp(magic, "TMFILE1", sizeof(magic)) == 0 ? "TMFILE1" : NULL;
+    if (record != NULL) {
         static const char root[] = SOFTWARE_ROOT "/";
         struct image_launch launch;
-        if (load_launch("TMRUN01", fd, &launch) == 0 &&
-            strncmp(launch.argv[0], root, sizeof(root) - 1) == 0)
-            execve(launch.argv[0], launch.argv, launch.envp);
+        if (load_launch(record, fd, &launch) == 0) {
+            if (launch.path != NULL && strcmp(launch.path, SCRIPT_PATH) == 0)
+                exec_script(launch.argv, launch.envp);
+            else if (strncmp(launch.argv[0], root, sizeof(root) - 1) == 0)
+                execve(launch.argv[0], launch.argv, launch.envp);
+        }
         _exit(126); /* a record is never started any other way */
     }
     /* Use the syscall directly: the relay does not require /proc or a libc wrapper. */
     syscall(SYS_execveat, fd, "", args, env, AT_EMPTY_PATH);
     /* Only a script has this file; anything else that failed still fails. */
-    exec_env_script(env);
-    execve(SCRIPT_PATH, args, env);
+    exec_script(args, env);
     _exit(126);
 }
 
