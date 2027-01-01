@@ -32,6 +32,12 @@ operations the host names ([guest boundary](../adrs/decisions.md#guest-boundary-
    console text to the host (`crates/tm-build`, `backends/hvf/linux_probe.rs`,
    `crates/tm-runtime/src/mailbox/worker/hvf.rs`).
 
+8. **First-run setup**: `crates/tm-client/src/setup/` downloads the guest
+   files pinned in `tools/pins.txt`, signs them with a local key and writes the
+   build configuration. Check that removed trust is never enrolled again and an
+   owner's configuration is never replaced. The files come from
+   `.github/workflows/guest-files.yml`, which builds and attests in one job.
+
 ## Two passes
 
 The reviewer is a person with Linux sandbox and hypervisor experience. Each pass
@@ -52,6 +58,14 @@ reproduce them.
 - On Linux, software disks are checked by the guest kernel, which is not a
   validated cryptographic module, and guest root can read the rest of the
   machine file.
+
+## Open code-scanning alerts
+
+The repository's Security tab lists them. On 2027-01-01 there were eight, 2
+critical and 6 high. An AI read them as false positives; none is dismissed, so
+the reviewer decides: world-writable modes in `guest-init.c` (`/dev/null`,
+`/tmp`), `escape-probe.c`, `mkroot.py` and a test program, and "hard-coded"
+cryptographic values in `mailbox/local/unix.rs` and a mailbox test.
 
 ## Evidence to rerun
 
