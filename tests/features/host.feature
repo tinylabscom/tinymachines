@@ -54,9 +54,11 @@ Scenario: a folder that cannot be built is refused
   And the output contains "operator profile"
 
 Scenario: an image is refused before anything is downloaded or signed
+  Given a private directory "home"
+  And a file "home/owner-build.toml" containing ""
   When I run "machine run alpine:3.21"
   Then it is refused
-  And the output contains "operator profile"
+  And the output contains "has no base named image"
   And the output contains "in a TinyMachines checkout makes one"
   When I run "machine run No:Image:Name"
   Then it is refused

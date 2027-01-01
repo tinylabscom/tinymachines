@@ -197,15 +197,22 @@ tinymachine machine run ./checker.tinymachine --input artifact
 
 ## Run a public image
 
-On an Apple Silicon Mac after `just builder`, or on Linux with KVM after `just run`
-(then set `TINYMACHINES_HOME` to its `.fixtures/run`):
+On an Apple Silicon Mac, or on Linux with KVM:
 
 ```sh
 echo 'cat /etc/alpine-release' | tinymachine machine run alpine:3.21
 echo 'print(6 * 7)' | tinymachine machine run python:3.12-slim
 ```
 
-This downloads the image for this machine's architecture, makes it one disk, signs
+The first run sets this machine up: it downloads the guest kernel and init (and
+Firecracker on Linux) from this repository's releases, checks each against a
+digest built into `tinymachine`, makes a signing key of this machine and writes
+`owner-build.toml`. The download is about 11 MB on a Mac, 15 MB on arm64 Linux and
+32 MB on x86_64 Linux. A configuration you already have, such as one
+`just builder` wrote, is left as it is. A failed download changes nothing; run the
+command again. The files' licences are attached to their release.
+
+It then downloads the image for this machine's architecture, makes it one disk, signs
 that with a key of this machine, and runs the image's own command in a VM. The disk
 and the built machine are kept in `state/images`, so later runs of that name use no
 network and only verify and boot. The machine is built again when the image, the
