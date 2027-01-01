@@ -1,0 +1,25 @@
+source=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.121.tar.xz
+source_sha256=7b2d2012e6ec4014dd5c4762100e110bc48ee03852ca687afde8a21e85d62608
+source_signer=647F28654894E3BD457199BE38DBBDC86092693E
+source_date_epoch=1796515677
+cc=12.4.0
+GNU ld (GNU Binutils for Ubuntu) 2.42
+Copyright (C) 2024 Free Software Foundation, Inc.
+This program is free software; you may redistribute it under the terms of
+the GNU General Public License version 3 or (at your option) a later version.
+This program has absolutely no warranty.
+image_bytes=13355768
+260b1c9976a3002136442cc5146dcb1ac17f616987fb6d10cf1837f568166cd6  vmlinux
+7b18ac45c7dd28d36c06b3247956fe07791749d7f10f80de7a57251ec11f77c9  kernel.config
+6b83bb48fc41d42e140d6d6fb60d3c32260b1c8cae52f0e3c8fb4c0963bdf547  source-signature.txt
+guest_transport=firecracker-host-connect-v1
+guest_libc=2.39-0ubuntu8.14
+guest_mode=mailbox
+guest_zlib=1:1.3.dfsg-3.1ubuntu2.3
+188d038a44b3874be676f3c56b9e72749c594e0eda271a408f52aaf85af214d0  guest-init.c
+e7c962d5aa7f5493a467fdffc01f3c5e0f6d2df735e60d4cd2b82a54b48b1cda  mailbox-fixture-app.c
+0a03aa96649fb95fb3726fc87d8ef4e9acd74476490d9caeb648640ae1053fae  mailbox-app.h
+3a2829596e3bbb5eee4d1cfa14123cd5b0bdbf45d35140fe9c701c3a0ee3bfaa  build-kernel.sh
+4764c818ca1e9b127126b8cf8c1312b5974a5f9a1ba0efe521f684722385f828  build-initramfs.sh
+c791d2357e6746addaeb6b33d655bac459596d9c7ed0cecbf1fabe65fb67c545  initramfs.cpio
+8134451e28984d496f2fff92338f0ed5dbd8ed23d2b0fc3783e1a711ba16a1e5  fixture-app

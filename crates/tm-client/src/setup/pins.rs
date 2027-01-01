@@ -24,6 +24,8 @@ pub(super) struct Pin {
 
 /// Everything setup downloads on this host.
 pub(super) struct GuestPins {
+    /// What the files were built for, and so what the bases are sealed for.
+    pub arch: GuestArch,
     pub files: Vec<Pin>,
     /// Of the guest lines alone, so another tool's pin does not rerun setup.
     pub digest: PackageDigest,
@@ -68,6 +70,7 @@ pub(super) fn guest_pins(
         return Err(malformed(&format!("not every file is pinned for {arch}")));
     }
     Ok(Some(GuestPins {
+        arch,
         files,
         digest: PackageDigest::of(lines.as_bytes()),
     }))

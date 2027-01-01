@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use pins::GuestPins;
-use tm_package::PackageDigest;
+use tm_package::{GuestArch, PackageDigest};
 use tm_runtime::boot;
 
 use crate::Operation;
@@ -178,7 +178,7 @@ fn replace(
     let new = builder.join(format!(".new-{name}"));
     remove_dir(&new)?;
     local::private_dir(&new)?;
-    let body = body(home, &new, &name, &key, &files)?;
+    let body = body(home, &new, &name, pins.arch, &key, &files)?;
     // No configuration names this folder, or setup would not be needed.
     remove_dir(&builder.join(&name))?;
     fs::rename(&new, builder.join(&name))?;
@@ -300,6 +300,7 @@ fn body(
     home: Option<&Path>,
     folder: &Path,
     name: &str,
+    arch: GuestArch,
     key: &[u8],
     files: &[(&str, Vec<u8>)],
 ) -> io::Result<String> {
@@ -326,7 +327,7 @@ fn body(
             boot::seal_fixture_for
         };
         let archive = seal(
-            boot::LOCAL_GUEST_ARCH,
+            arch,
             file(&format!("{guest}kernel"))?,
             file(&format!("{guest}initramfs.cpio"))?,
             PackageDigest::of(file(&format!("{guest}boot.provenance"))?),
@@ -426,7 +427,8 @@ fn ensure(
     announce: &mut dyn FnMut(&str, u64),
 ) -> io::Result<Option<&'static str>> {
     let linux = cfg!(target_os = "linux");
-    let Some(pins) = pins::guest_pins(pins, boot::LOCAL_GUEST_ARCH, linux)? else {
+    let host = crate::image::host().map_err(io::Error::other)?;
+    let Some(pins) = pins::guest_pins(pins, host, linux)? else {
         return Ok(None);
     };
     match state(config, &pins, guest_sources())? {
@@ -453,6 +455,7 @@ mod tests {
 
     fn pins() -> GuestPins {
         GuestPins {
+            arch: crate::image::host().unwrap(),
             files: Vec::new(),
             digest: PackageDigest::of(b"these pins"),
         }
@@ -543,6 +546,7 @@ mod tests {
             })
             .collect();
         GuestPins {
+            arch: crate::image::host().unwrap(),
             files,
             digest: PackageDigest::of(version.as_bytes()),
         }
@@ -769,7 +773,8 @@ mod tests {
     }
 
     fn pin_lines() -> String {
-        let arch = tm_runtime::boot::LOCAL_GUEST_ARCH;
+        // The machine running this, which is not always the Mac's guest.
+        let arch = std::env::consts::ARCH;
         LINUX
             .iter()
             .map(|file| format!("guest/{file}-{arch} guest-1 sha256:{} 1\n", "0".repeat(64)))
@@ -806,6 +811,8 @@ mod tests {
         assert!(!home.config().exists() && !home.0.join("builder").exists());
         let error = ensured(&home, &pin_lines(), &|| Ok(())).unwrap_err();
         assert!(error.to_string().contains("downloaded https://"), "{error}");
+        let file = format!("-{}", std::env::consts::ARCH);
+        assert!(error.to_string().contains(&file), "{error}");
     }
 
     #[test]

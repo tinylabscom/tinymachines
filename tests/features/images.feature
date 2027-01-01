@@ -1,6 +1,24 @@
 @images
 Feature: The command of a public image, on the image's own files
 
+Scenario: public image: an empty home is set up from the published files
+  Given a file "script" containing "print(6 * 7)"
+  When I pipe "script" into "machine run python:3.12-slim"
+  Then it succeeds
+  And the output contains "Setting up this machine: downloading"
+  And the output contains "42"
+  When I pipe "script" into "machine run python:3.12-slim"
+  Then it succeeds
+  And the output contains "42"
+  And the output does not contain "Setting up"
+
+@macos
+Scenario: public image: a setup that cannot download changes nothing
+  When I run "machine run alpine:3.21" with the network cut
+  Then it is refused
+  And the output contains "cannot download https://github.com/tinylabscom/tinymachines/releases/download/"
+  And there is no "home/owner-build.toml"
+
 Scenario: public image: two tags of one image each run on their own disk
   Given a file "script" containing "cat /etc/alpine-release; id -u; exit 7"
   When I pipe "script" into "machine run alpine:3.20 --config ${image_config}"

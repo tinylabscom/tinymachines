@@ -978,6 +978,25 @@ impl World {
                 command.env(value(1)?, value(2)?);
                 self.last = Some(command.stdin(Stdio::null()).output()?);
             }
+            // Only macOS can do this without privileges; its scenarios say so.
+            "I run \"\" with the network cut" => {
+                let mut command = Command::new("/usr/bin/sandbox-exec");
+                command
+                    .args([
+                        "-p",
+                        "(version 1)(allow default)(deny network-outbound (remote ip))",
+                    ])
+                    .arg(&self.binary)
+                    .args(self.args(&values[0])?)
+                    .current_dir(&self.dir)
+                    .env("TINYMACHINES_HOME", self.dir.join("home"));
+                self.last = Some(command.stdin(Stdio::null()).output()?);
+            }
+            "there is no \"\"" => {
+                if self.dir.join(value(0)?).exists() {
+                    return Err(format!("{} is there", values[0]).into());
+                }
+            }
             "I let others read \"\"" => {
                 use std::os::unix::fs::PermissionsExt as _;
                 let path = self.dir.join(value(0)?);
