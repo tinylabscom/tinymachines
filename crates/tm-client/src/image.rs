@@ -155,7 +155,7 @@ impl Client {
 }
 
 /// The guest of this host.
-fn host() -> Result<GuestArch, BuildEvidenceError> {
+pub(crate) fn host() -> Result<GuestArch, BuildEvidenceError> {
     GuestArch::ALL
         .into_iter()
         .find(|arch| arch.as_str() == std::env::consts::ARCH)
