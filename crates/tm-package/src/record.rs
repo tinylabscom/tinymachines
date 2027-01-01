@@ -13,6 +13,8 @@ pub const FILE_MAGIC: &[u8; 8] = b"TMFILE1\0";
 /// guest's 8 MiB stack).
 const MAX_STRING: usize = 128 * 1024;
 const MAX_TOTAL: usize = 2 * 1024 * 1024;
+/// The most the guest loads: `max_app_bytes` in `guest-init.c`.
+const MAX_RECORD: usize = 4 << 20;
 
 /// Encode `argv`, whose first entry is the program, and `env`, in the layout of
 /// an image launch record with zero IDs and `/` as the directory.
@@ -28,7 +30,8 @@ pub fn encode(argv: &[&[u8]], env: &[&[u8]]) -> Result<Vec<u8>, Error> {
 /// `file`, which the guest writes there. `/app` is a `#!` script to start.
 ///
 /// # Errors
-/// As [`encode`]; also refuses a NUL in `path` and an empty file.
+/// As [`encode`]; also refuses a NUL in `path`, an empty file and a record over
+/// 4 MiB.
 pub fn encode_file(
     argv: &[&[u8]],
     env: &[&[u8]],
@@ -41,6 +44,9 @@ pub fn encode_file(
     let mut record = strings(FILE_MAGIC, argv, env)?;
     record.extend_from_slice(path.as_bytes());
     record.push(0);
+    if record.len() + file.len() > MAX_RECORD {
+        return Err(Error::Limit);
+    }
     record.extend_from_slice(file);
     Ok(record)
 }
@@ -95,6 +101,13 @@ mod tests {
         assert_eq!(encode_file(argv, &[], "/app", b""), Err(Error::Format));
         assert_eq!(encode_file(argv, &[], "a\0b", script), Err(Error::Format));
         assert_eq!(encode_file(&[], &[], "/app", script), Err(Error::Format));
+        // The guest loads 4 MiB, so nothing longer is sealed.
+        let room = (4 << 20) - (encode_file(argv, &[], "/app", b"#").unwrap().len() - 1);
+        assert!(encode_file(argv, &[], "/app", &vec![b'#'; room]).is_ok());
+        assert_eq!(
+            encode_file(argv, &[], "/app", &vec![b'#'; room + 1]),
+            Err(Error::Limit)
+        );
     }
 
     #[test]
