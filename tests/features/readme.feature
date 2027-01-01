@@ -63,6 +63,7 @@ Scenario: a script runs with a pack file
   Given in the README "--pack ./python.tinypack" means "--config owner/owner-build.toml --pack owner/typed.tinypack --key owner/pack-signer/state/keys/app.public"
   And in the README "main.py" means "script"
   Then the README's "--pack ./python.tinypack -- main.py" works
+  And the README's "--env GREETING=hi -- main.py one two" works
 
 @vm
 Scenario: a built file runs on piped input and on a named file

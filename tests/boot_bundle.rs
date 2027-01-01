@@ -313,6 +313,71 @@ static int run(const void *bytes, size_t size)
     close(app);
     return WEXITSTATUS(status);
 }
+/* A `TMFILE1` record of the NULL-ended strings, then `path` and `file`. */
+static unsigned char carried[1 << 16];
+static size_t carry(unsigned argc, unsigned envc, const char *const *strings,
+                    const char *path, const char *file)
+{
+    memset(carried, 0, 20);
+    memcpy(carried, "TMFILE1", 8);
+    carried[17] = argc;
+    carried[19] = envc;
+    memcpy(carried + 20, "/", 2);
+    size_t size = 22;
+    for (; *strings != NULL; strings++) {
+        memcpy(carried + size, *strings, strlen(*strings) + 1);
+        size += strlen(*strings) + 1;
+    }
+    memcpy(carried + size, path, strlen(path) + 1);
+    size += strlen(path) + 1;
+    memcpy(carried + size, file, strlen(file));
+    return size + strlen(file);
+}
+/* Whether the guest refuses to keep these bytes. */
+static int refused(size_t size)
+{
+    unlink(SCRIPT_PATH);
+    int app = memfd_create("app", MFD_CLOEXEC);
+    assert(app >= 0 && write(app, carried, size) == (ssize_t)size);
+    int result = keep_script(app, size);
+    close(app);
+    return result != 0;
+}
+static void records(void)
+{
+    static const char told[] = "#!/bin/sh\ntest $# = 2 && test \"$1\" = -v && "
+                               "test \"$2\" = 'a b' && test \"$K\" = v && exit 7\nexit 1\n";
+    const char *const words[] = { "/app", "-v", "a b", "K=v", NULL };
+    assert(run(carried, carry(3, 1, words, SCRIPT_PATH, told)) == 7);
+    struct stat kept;
+    assert(stat(SCRIPT_PATH, &kept) == 0 && (kept.st_mode & 07777) == 0555);
+    assert((size_t)kept.st_size == sizeof(told) - 1);
+
+    /* Arguments reach a script started through `env` too. */
+    static const char named[] = "#!/usr/bin/env tm-shell\ntest \"$1\" = -v && exit 9\n";
+    assert(run(carried, carry(3, 1, words, SCRIPT_PATH, named)) == 9);
+
+    /* A file for a pack's program: written beside it, never executable. */
+    unlink(FILE_ROOT "/main.sh");
+    const char *const program[] = { SOFTWARE_ROOT "/shells/bin/tm-shell", FILE_ROOT "/main.sh", NULL };
+    assert(run(carried, carry(2, 0, program, FILE_ROOT "/main.sh", "exit 5\n")) == 5);
+    assert(stat(FILE_ROOT "/main.sh", &kept) == 0 && (kept.st_mode & 07777) == 0444);
+
+    /* Only a pack's own program is started on a file. */
+    unlink(FILE_ROOT "/main.sh");
+    const char *const outside[] = { "/bin/sh", FILE_ROOT "/main.sh", NULL };
+    assert(run(carried, carry(2, 0, outside, FILE_ROOT "/main.sh", "exit 5\n")) == 126);
+
+    static const char *const paths[] = {
+        "/etc/passwd", FILE_ROOT, FILE_ROOT "/", FILE_ROOT "/.", FILE_ROOT "/..",
+        FILE_ROOT "/a/b", FILE_ROOT "x",
+    };
+    for (size_t at = 0; at < sizeof(paths) / sizeof(paths[0]); at++)
+        assert(refused(carry(2, 0, program, paths[at], "exit 5\n")));
+    assert(refused(carry(3, 1, words, SCRIPT_PATH, "")));        /* nothing to run */
+    assert(refused(carry(3, 1, words, SCRIPT_PATH, "exit 7\n"))); /* no `#!` */
+    assert(refused(carry(3, 1, words, SCRIPT_PATH, told) - sizeof(told))); /* no path's NUL */
+}
 int main(void)
 {
     static const char script[] = "#!/bin/sh\nexit 7\n";
@@ -340,6 +405,7 @@ int main(void)
     assert(run(absent, sizeof(absent) - 1) != 9);
     static const char path[] = "#!/usr/bin/env ../bin/tm-shell\nexit 9\n";
     assert(run(path, sizeof(path) - 1) != 9);
+    records();
     return 0;
 }
 "##,
@@ -349,6 +415,7 @@ int main(void)
         .current_dir(root)
         .args(["-std=c17", "-Wall", "-Wextra", "-Werror"])
         .arg(format!("-DSCRIPT_PATH=\"{}\"", work.join("app").display()))
+        .arg(format!("-DFILE_ROOT=\"{}\"", work.display()))
         .arg(format!(
             "-DSOFTWARE_ROOT=\"{}\"",
             work.join("software").display()

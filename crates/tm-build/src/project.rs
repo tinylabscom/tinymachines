@@ -709,7 +709,8 @@ pub fn seal_program(
                 Word::Application(pack, application) => {
                     application_record(pack, application, &words[1..], env)?
                 }
-                Word::Script(script) => script,
+                Word::Script(script) if words.len() == 1 && env.is_empty() => script,
+                Word::Script(script) => script_record(&script, &words[1..], env)?,
             };
         }
         // The guest finds the disk by its signed name, not by the operator's name for it.
@@ -749,8 +750,9 @@ pub enum Word<'a> {
 /// declared application wins over any file of its name, which is then not read.
 ///
 /// # Errors
-/// Refuses a word that is neither, one that more than one pack offers, and
-/// arguments or environment the application or script does not take.
+/// Refuses a word that is neither, one that more than one pack offers, arguments
+/// or environment an application does not take, and for a script an environment
+/// entry that is not `NAME=VALUE`, repeats a name or sets a loader variable.
 pub fn choose_word<'a>(
     words: &[OsString],
     env: &[String],
@@ -779,6 +781,19 @@ pub fn choose_word<'a>(
         let name = entry.split_once('=').map_or(entry, |(name, _)| name);
         Err(BuildEvidenceError::ApplicationEnvironment(name.to_owned()))
     };
+    // The first entry that is not `NAME=VALUE` with an allowed name, used once.
+    let refused = |allowed: &dyn Fn(&str) -> bool| {
+        let name = |entry: &String| entry.split_once('=').map(|(name, _)| name.to_owned());
+        env.iter().enumerate().find_map(|(index, entry)| {
+            let fine = name(entry).is_some_and(|own| {
+                allowed(&own)
+                    && !env[..index]
+                        .iter()
+                        .any(|other| name(other).as_ref() == Some(&own))
+            });
+            (!fine).then(|| refuse_env(entry))
+        })
+    };
     match named.as_slice() {
         [(pack, application)] => {
             if !args.is_empty() && !application.takes_args {
@@ -786,18 +801,10 @@ pub fn choose_word<'a>(
                     application.name.clone(),
                 ));
             }
-            for (index, entry) in env.iter().enumerate() {
-                let name = entry.split_once('=').map(|(name, _)| name);
-                let repeated = |name: &str| {
-                    env[..index]
-                        .iter()
-                        .any(|other| other.split_once('=').is_some_and(|(o, _)| o == name))
-                };
-                if !name.is_some_and(|name| {
-                    application.env.iter().any(|allowed| allowed == name) && !repeated(name)
-                }) {
-                    return refuse_env(entry);
-                }
+            if let Some(refusal) =
+                refused(&|name| application.env.iter().any(|allowed| allowed == name))
+            {
+                return refusal;
             }
             Ok(Word::Application(pack, application))
         }
@@ -810,13 +817,12 @@ pub fn choose_word<'a>(
                 }
                 Err(error) => return Err(BuildEvidenceError::Io(error)),
             };
-            if !args.is_empty() {
-                Err(BuildEvidenceError::ApplicationArguments(shown))
-            } else if let Some(entry) = env.first() {
-                refuse_env(entry)
-            } else {
-                Ok(Word::Script(script))
+            // The publisher's interpreter is the operator's own to configure, but
+            // loader variables decide what code it is.
+            if let Some(refusal) = refused(&|name| !name.is_empty() && !name.starts_with("LD_")) {
+                return refusal;
             }
+            Ok(Word::Script(script))
         }
         several => Err(BuildEvidenceError::AmbiguousApplication(
             several
@@ -859,6 +865,20 @@ fn application_record(
         .collect();
     let env: Vec<&[u8]> = set.iter().chain(env).map(String::as_bytes).collect();
     tm_package::record::encode(&argv, &env).map_err(BuildEvidenceError::ArtifactTrust)
+}
+
+/// The script, its arguments and its environment, for the guest to start.
+fn script_record(
+    script: &[u8],
+    args: &[OsString],
+    env: &[String],
+) -> Result<Vec<u8>, BuildEvidenceError> {
+    let argv: Vec<&[u8]> = std::iter::once(&b"/app"[..])
+        .chain(args.iter().map(|arg| arg.as_encoded_bytes()))
+        .collect();
+    let env: Vec<&[u8]> = env.iter().map(String::as_bytes).collect();
+    tm_package::record::encode_file(&argv, &env, "/app", script)
+        .map_err(BuildEvidenceError::ArtifactTrust)
 }
 
 /// Whether the guest of `arch` can start these bytes: its own ELF, or a script.

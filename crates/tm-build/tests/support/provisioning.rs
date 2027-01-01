@@ -1505,8 +1505,18 @@ fn a_word_no_pack_declares_is_a_script_or_refused() {
     // A path is never an application name, so this is the file.
     let sealed = seal_words(&owner, &["disk"], &[&script], &[]).unwrap();
     assert_eq!(sealed.entrypoint, PackageDigest::of(b"#!/bin/sh"));
-    assert!(seal_words(&owner, &["disk"], &[&script, "a"], &[]).is_err());
-    assert!(seal_words(&owner, &["disk"], &[&script], &["K=v"]).is_err());
+    // With arguments or environment the script goes inside a record.
+    let sealed = seal_words(&owner, &["disk"], &[&script, "-v", "a b"], &["K=v"]).unwrap();
+    let record =
+        tm_package::record::encode_file(&[b"/app", b"-v", b"a b"], &[b"K=v"], "/app", b"#!/bin/sh")
+            .unwrap();
+    assert_eq!(sealed.entrypoint, PackageDigest::of(&record));
+    for env in [&["LD_PRELOAD=x"][..], &["K"], &["=v"], &["K=a", "K=b"]] {
+        assert!(
+            seal_words(&owner, &["disk"], &[&script], env).is_err(),
+            "{env:?}"
+        );
+    }
     for word in ["pyhton", &owner.path("plain").display().to_string()] {
         let refused = seal_words(&owner, &["disk"], &[word], &[]).err().unwrap();
         assert!(

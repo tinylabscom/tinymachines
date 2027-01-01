@@ -38,14 +38,14 @@ pub(super) struct Args {
     /// A publisher's public key file; its packs are trusted without asking.
     #[arg(long = "key", value_name = "FILE", requires = "packs")]
     keys: Vec<PathBuf>,
-    /// After `--`: an application a `--pack` declares and its arguments, or a
-    /// `#!` script to seal with the packs and run. A script sharing an
+    /// After `--`: an application a `--pack` declares, or a `#!` script to seal
+    /// with the packs and run, then its arguments. A script sharing an
     /// application's name is written `./NAME`. Anyone holding the built machine
     /// can read the arguments.
     #[arg(last = true, value_name = "APPLICATION or SCRIPT")]
     words: Vec<OsString>,
-    /// A value the application accepts. Anyone holding the built machine can
-    /// read it, so never a credential.
+    /// A value for the script, or one the application accepts. Anyone holding
+    /// the built machine can read it, so never a credential.
     #[arg(long = "env", value_name = "NAME=VALUE", requires = "words")]
     env: Vec<String>,
     /// How much memory a machine with a pack's software disk gets, when
