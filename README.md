@@ -383,8 +383,8 @@ size the project, a pack or `--memory-mib` asks for, on either backend. The size
 is signed into the built machine, and the destination's `max_memory_mib` must
 allow it. A machine with a software disk is signed with more than 512 MiB only
 when you pass `--memory-mib` yourself, to `machine run`, `build` or `package seal`,
-whatever the project or a pack asks for. A warm start on Linux reads all of that
-memory, so a larger machine starts warm more slowly.
+whatever the project or a pack asks for. On Linux a larger machine takes longer to
+get its next warm VM ready; a run that finds one ready is not slowed.
 The pack contributes software only: it does not select an entrypoint,
 grant network access, or carry credentials. See the
 [Claude Code fixture](tools/boot-bundle/REFERENCE.md#development-only-claude-code-startup-witness)

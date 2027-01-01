@@ -2425,13 +2425,14 @@ The guest startup change comes first, because the rest depends on it.
   connect to such a port, and so can web pages in a browser on that host, so
   the application authenticates its own callers and checks `Host` and `Origin`.
   Listening on any other host address is not offered.
-- [ ] Let a machine with a pack disk set its memory with an option on the run
+- [x] Let a machine with a pack disk set its memory with an option on the run
   command; 512 MiB, fixed today, becomes the default. Both backends, warm
   snapshots and the Firecracker sandbox rules expect exact sizes, so change and
-  witness each. Done on Apple Silicon (2026-12-30): `--memory-mib` when
-  building, the size signed into the machine, and a warm run at 768 MiB. Open
-  until Firecracker passes and the warm cost of a larger machine is measured
-  there.
+  witness each. Done (2026-12-31) on Apple Silicon and on Firecracker, x86_64
+  and arm64. Past 512 MiB, signing needs `--memory-mib`. Measured on x86_64 with
+  NVMe at 2048 MiB against 512: a run that takes a waiting VM is no slower
+  (medians 61–74 ms through the test harness, both sizes), and readying the next
+  VM takes about 4 s instead of about 1 s.
 - [x] Add a pack in the same command that runs it: `--pack` takes a file or a
   name. It applies when building; a sealed `.tinymachine` refuses it. The
   official publisher name is reserved, and the prompt shows publisher, pack and
