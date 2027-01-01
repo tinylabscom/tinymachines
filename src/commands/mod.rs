@@ -16,6 +16,8 @@ mod project;
 pub(super) mod reply;
 mod run;
 mod trust;
+#[cfg(unix)]
+mod volume;
 mod warm;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -58,6 +60,9 @@ enum Command {
     Build(build::Args),
     /// Run, inspect and communicate with machines.
     Machine(machine::Args),
+    /// Create, list and remove volumes that outlive a machine.
+    #[cfg(unix)]
+    Volume(volume::Args),
     /// Check native backend prerequisites without launching a VM.
     Doctor(doctor::Args),
     /// Verify receipts and this host's operation log.
@@ -125,6 +130,8 @@ impl Cli {
             Command::Machine(args) => args.run(output),
             Command::Package(args) => args.run(output),
             Command::Trust(args) => args.run(output),
+            #[cfg(unix)]
+            Command::Volume(args) => args.run(output),
         };
         tracing::info!(ok = result.is_ok(), "command outcome");
         result

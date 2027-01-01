@@ -126,6 +126,16 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<String>,
     },
+    /// A volume was made.
+    VolumeCreated {
+        /// Its random identity.
+        volume: String,
+    },
+    /// A volume, its data and its key were destroyed.
+    VolumeRemoved {
+        /// The identity it was made with.
+        volume: String,
+    },
     /// This machine's own application signer was trusted for development.
     DeveloperEnrolled {
         /// Digest of the enrolled public key.
