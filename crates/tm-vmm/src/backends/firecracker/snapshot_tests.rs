@@ -198,3 +198,11 @@ fn a_saved_guests_zeros_read_back_but_take_no_room() -> std::io::Result<()> {
     assert!(fs::read(&path)? == bytes);
     Ok(())
 }
+
+#[test]
+fn only_saving_a_guest_may_take_as_long_as_the_drive_needs() {
+    assert_eq!(api_timeout("/snapshot/create"), None);
+    for path in ["/vm", "/snapshot/load"] {
+        assert_eq!(api_timeout(path), Some(API_TIMEOUT));
+    }
+}
