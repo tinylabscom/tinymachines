@@ -337,14 +337,32 @@ mod tests {
         assert_eq!(wrong.len(), 1, "{wrong:?}");
     }
 
+    /// Guest sources changed since the guest files were published, as
+    /// `SHA-256  NAME`. The Guest files workflow builds only `main`, so a guest
+    /// change merges declared here, and the pull request that pins the new files
+    /// empties this.
+    const UNPUBLISHED: &[&str] =
+        &["fbcb006ee7dfc5a6f7dd0a6e889fb0dd3b323832008dc672bc79802967e3a7e5  guest-init.c"];
+
     #[test]
     fn pinned_guest_files_were_built_from_this_tree() {
         let pins = include_str!("../../../../tools/pins.txt");
         let tools = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools");
         for arch in GuestArch::ALL {
-            let wrong = stale(pins, arch, &|name| {
+            let mut wrong = stale(pins, arch, &|name| {
                 std::fs::read_to_string(format!("{tools}/guest/{arch}/{name}")).unwrap()
             });
+            for source in UNPUBLISHED {
+                let lacks = format!("boot.provenance lacks {source}");
+                let found = wrong.len();
+                wrong.retain(|line| !line.ends_with(&lacks));
+                // Both guests were built from it, or the entry is left over.
+                assert_eq!(
+                    found - wrong.len(),
+                    2,
+                    "update or remove {source} in UNPUBLISHED"
+                );
+            }
             assert!(
                 wrong.is_empty(),
                 "publish the guest files again: {wrong:#?}"
