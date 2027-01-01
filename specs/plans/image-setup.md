@@ -72,6 +72,10 @@ initramfs with PID 1, each with its provenance. About 10 MB for one machine.
   make them fit for that is listed and done, or accepted in writing by the owner.
   The publisher names are part of trust files that exist now, so renaming them
   needs a way across for machines already set up.
+  **Publisher names accepted by the owner, 2027-01-01:** `fixture` and
+  `boot-fixture` stay for the first release. They label trust in a user's own
+  files, over that user's own key. The "development PID 1" wording is not
+  covered by this.
 
 ## When setup runs
 
