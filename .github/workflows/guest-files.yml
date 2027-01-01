@@ -21,10 +21,10 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-24.04
-            packages: gcc-12 libelf-dev zlib1g-dev
+            packages: gcc-12 libc6-dev libelf-dev zlib1g-dev
           - arch: aarch64
             runner: ubuntu-24.04-arm
-            packages: gcc libelf-dev zlib1g-dev
+            packages: gcc libc6-dev libelf-dev zlib1g-dev
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     permissions:
@@ -36,6 +36,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Install what the guest build needs
+        # libc6-dev is named so that it is upgraded: the archive drops the
+        # source of a superseded glibc, and the release must attach it.
         env:
           PACKAGES: ${{ matrix.packages }}
         run: |
