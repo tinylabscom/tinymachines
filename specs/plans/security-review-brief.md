@@ -1,7 +1,9 @@
 # Brief for a human security review
 
-Required before shipping (owner). So far only AI reviews have looked at the
-sandbox. This lists what to review; it makes no claim that the code is sound.
+**Owner decision, 2027-01-01:** our AI reviews are accepted as the review
+required before shipping, until the owner says otherwise. No human review is
+being sought. This brief lists what a review covers; it makes no claim that the
+code is sound.
 
 ## What must hold
 
@@ -32,10 +34,16 @@ operations the host names ([guest boundary](../adrs/decisions.md#guest-boundary-
    console text to the host (`crates/tm-build`, `backends/hvf/linux_probe.rs`,
    `crates/tm-runtime/src/mailbox/worker/hvf.rs`).
 
+8. **First-run setup**: `crates/tm-client/src/setup/` downloads the guest
+   files pinned in `tools/pins.txt`, signs them with a local key and writes the
+   build configuration. Check that removed trust is never enrolled again and an
+   owner's configuration is never replaced. The files come from
+   `.github/workflows/guest-files.yml`, which builds and attests in one job.
+
 ## Two passes
 
-The reviewer is a person with Linux sandbox and hypervisor experience. Each pass
-names the commit reviewed and returns findings with a severity and how to
+A human reviewer, if the owner asks for one, needs Linux sandbox and
+hypervisor experience. Each pass names the commit reviewed and returns findings with a severity and how to
 reproduce them.
 
 1. **Before anything is public:** everything above.
@@ -52,6 +60,13 @@ reproduce them.
 - On Linux, software disks are checked by the guest kernel, which is not a
   validated cryptographic module, and guest root can read the rest of the
   machine file.
+
+## Open code-scanning alerts
+
+The repository's Security tab lists them. On 2027-01-01 there were eight, 2
+critical and 6 high. An AI read them as false positives; none is dismissed: world-writable modes in `guest-init.c` (`/dev/null`,
+`/tmp`), `escape-probe.c`, `mkroot.py` and a test program, and "hard-coded"
+cryptographic values in `mailbox/local/unix.rs` and a mailbox test.
 
 ## Evidence to rerun
 
