@@ -1,14 +1,16 @@
 name: Mutation testing
 
-# A mutant that survives is a change to the code that no test notices. These two
-# crates decide what is accepted from outside: signatures, packages and messages.
+# A mutant that survives is a change to the code that no test notices. These
+# crates decide what is accepted from outside: signatures, packages, messages and
+# images. tm-oci is checked only on the lines a pull request changes: its disk
+# writer still has survivors that would fail a run over the whole crate.
 on:
   pull_request: # Only the lines the pull request changes.
   # A required check must report in the merge queue. The pull request already tested
   # its lines, so nothing runs there.
   merge_group:
   schedule:
-    - cron: '41 4 * * 1' # Weekly, all of both crates.
+    - cron: '41 4 * * 1' # Weekly, all of tm-contract and tm-package.
   workflow_dispatch:
 
 permissions:
@@ -51,7 +53,7 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             # The checkout is the merge commit; its first parent is the base.
             git diff HEAD^1 HEAD > "$RUNNER_TEMP/pr.diff"
-            args+=(--in-diff "$RUNNER_TEMP/pr.diff")
+            args+=(-p tm-oci --in-diff "$RUNNER_TEMP/pr.diff")
           fi
           cargo mutants "${args[@]}"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
