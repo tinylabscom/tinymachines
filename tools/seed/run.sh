@@ -51,8 +51,9 @@ seal_base() {
 }
 base=$(seal_base mailbox mailbox.boot)
 # Only a base sealed to mount disks takes a pack that holds one.
-disks=$(seal_base mailbox --software-mount disk-packs.boot)
-# The same, on the kernel for programs that run on a container image.
+# Packs hold ordinary programs, so they get the kernel for those.
+disks=$(seal_base image --software-mount disk-packs.boot)
+# The same, for programs that run on a container image.
 image=$(seal_base image --software-mount image.boot)
 vmm="program = \"$store/fixtures/firecracker\"
 sha384 = \"$(sha384sum "$store/fixtures/firecracker" | cut -d' ' -f1)\""

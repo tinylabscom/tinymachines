@@ -5,7 +5,9 @@
 #include <grp.h>
 #include <linux/audit.h>
 #include <linux/capability.h>
+#include <linux/dm-ioctl.h>
 #include <linux/filter.h>
+#include <linux/fs.h>
 #include <linux/if_alg.h>
 #include <linux/random.h>
 #include <linux/seccomp.h>
@@ -286,6 +288,242 @@ static int keep_script(int app, size_t size)
     return close(file) == 0 ? result : -1;
 }
 
+/* Volumes. Before the app, a host that attached disks sends
+ * "TMVOLS01" | u8 count, then for each: u8 disk index | u8 format | u8 path
+ * length | path | 64-byte key, and waits for "TMVOLSOK". Each disk holds ext4
+ * on dm-crypt, so the host only ever sees ciphertext. */
+static const unsigned char volume_magic[] = "TMVOLS01";
+static const unsigned char volumes_mounted[] = "TMVOLSOK";
+enum { volume_key_bytes = 64, max_volumes = 8 };
+
+#ifndef VOLUME_ROOT
+#define VOLUME_ROOT "/data"
+#endif
+/* The disk with the given index, and the formatter a formatting launch adds. */
+#ifndef VOLUME_DISK
+#define VOLUME_DISK "/dev/vd%c"
+/* A lookup, so no byte from the wire ends up in the path. */
+#define VOLUME_DISK_NAME(index) ("abcdefghijklmnopqrstuvwxyz"[index])
+#endif
+#ifndef VOLUME_FORMATTER
+#define VOLUME_FORMATTER "/mke2fs"
+#endif
+
+static int mount_processes(void);
+
+/* Below VOLUME_ROOT, already normal, and with nothing /proc/self/mounts escapes. */
+static int volume_path(const char *path)
+{
+    static const char root[] = VOLUME_ROOT;
+    if (strncmp(path, root, sizeof(root) - 1) != 0 || path[sizeof(root) - 1] != '/')
+        return 0;
+    for (const char *at = path; *at != '\0'; at++)
+        if ((unsigned char)*at <= ' ' || *at == '\\')
+            return 0;
+    for (const char *at = path + sizeof(root) - 1; *at != '\0';) {
+        const char *name = at + 1;
+        size_t length = strcspn(name, "/");
+        if (length == 0 || (length == 1 && name[0] == '.') ||
+            (length == 2 && name[0] == '.' && name[1] == '.'))
+            return 0;
+        at = name + length;
+    }
+    return 1;
+}
+
+/* One volume over another would hide it, and what is then at the hidden path is
+ * the upper volume's content, possibly a link. */
+static int overlap(const char *a, const char *b)
+{
+    size_t la = strlen(a), lb = strlen(b), least = la < lb ? la : lb;
+    const char *longer = la < lb ? b : a;
+    return strncmp(a, b, least) == 0 && (longer[least] == '\0' || longer[least] == '/');
+}
+
+/* Make each directory on the way to `path`, following no link. */
+static int make_directories(const char *path)
+{
+    char part[256];
+    size_t size = strlen(path);
+    if (size >= sizeof(part))
+        return -1;
+    for (size_t end = 1; end <= size; end++) {
+        if (path[end] != '/' && path[end] != '\0')
+            continue;
+        memcpy(part, path, end);
+        part[end] = '\0';
+        struct stat found;
+        if ((mkdir(part, 0755) != 0 && errno != EEXIST) || lstat(part, &found) != 0 ||
+            !S_ISDIR(found.st_mode))
+            return -1;
+    }
+    return 0;
+}
+
+union dm_request {
+    struct dm_ioctl io;
+    unsigned char bytes[1024];
+};
+
+static void dm_prepare(union dm_request *request, const char *name)
+{
+    memset(request, 0, sizeof(*request));
+    request->io.version[0] = DM_VERSION_MAJOR;
+    request->io.data_size = sizeof(*request);
+    request->io.data_start = sizeof(request->io);
+    snprintf(request->io.name, sizeof(request->io.name), "%s", name);
+}
+
+/* Put dm-crypt over `disk` and write the path of the plain device to `plain`. */
+static int open_encrypted(const char *disk, int index, const unsigned char *key,
+                          char *plain, size_t plain_size)
+{
+    uint64_t bytes = 0;
+    int device = open(disk, O_RDONLY | O_CLOEXEC);
+    int result = device >= 0 && ioctl(device, BLKGETSIZE64, &bytes) == 0 ? 0 : -1;
+    if (device >= 0)
+        close(device);
+    int control = open("/dev/mapper/control", O_RDWR | O_CLOEXEC);
+    char name[DM_NAME_LEN];
+    snprintf(name, sizeof(name), "tm-volume-%d", index);
+    union dm_request request;
+    dm_prepare(&request, name);
+    if (result != 0 || control < 0 || ioctl(control, DM_DEV_CREATE, &request) != 0)
+        goto failed;
+    unsigned int number = minor(request.io.dev);
+
+    dm_prepare(&request, name);
+    request.io.target_count = 1;
+    struct dm_target_spec *target = (void *)(request.bytes + sizeof(request.io));
+    char *table = (char *)(target + 1);
+    target->length = bytes / 512;
+    snprintf(target->target_type, sizeof(target->target_type), "crypt");
+    char hex[2 * volume_key_bytes + 1];
+    for (int i = 0; i < volume_key_bytes; i++)
+        snprintf(hex + 2 * i, 3, "%02x", key[i]);
+    int written = snprintf(table, (size_t)(request.bytes + sizeof(request.bytes) -
+                                           (unsigned char *)table),
+                           "aes-xts-plain64 %s 0 %s 0 1 sector_size:4096", hex, disk);
+    result = written > 0 && table + written < (char *)request.bytes + sizeof(request.bytes) &&
+             ioctl(control, DM_TABLE_LOAD, &request) == 0 ? 0 : -1;
+    explicit_bzero(hex, sizeof(hex));
+    explicit_bzero(&request, sizeof(request));
+    dm_prepare(&request, name); /* with no flags, this resumes */
+    if (result != 0 || ioctl(control, DM_DEV_SUSPEND, &request) != 0)
+        goto failed;
+    close(control);
+    int size = snprintf(plain, plain_size, "/dev/dm-%u", number);
+    return size > 0 && (size_t)size < plain_size ? 0 : -1;
+
+failed:
+    if (control >= 0)
+        close(control);
+    return -1;
+}
+
+static int format_volume(const char *device)
+{
+    pid_t child = fork();
+    if (child == 0) {
+        execl(VOLUME_FORMATTER, "mke2fs", "-q", "-F", "-t", "ext4", device, (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    pid_t ended;
+    do {
+        ended = waitpid(child, &status, 0);
+    } while (ended < 0 && errno == EINTR);
+    return child > 0 && ended == child && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+/* The host alone says whether to format: with a wrong key a formatted volume
+ * looks blank, so what is on the disk never decides. */
+static int mount_volume(int index, int format, const char *path, const unsigned char *key)
+{
+    char disk[64], plain[64];
+    if (index < 0 || index >= 26)
+        return -1;
+    int size = snprintf(disk, sizeof(disk), VOLUME_DISK, VOLUME_DISK_NAME(index));
+    if (size < 0 || (size_t)size >= sizeof(disk) || !volume_path(path) ||
+        open_encrypted(disk, index, key, plain, sizeof(plain)) != 0 ||
+        (format && format_volume(plain) != 0) || make_directories(path) != 0 ||
+        mount(plain, path, "ext4", MS_NOSUID | MS_NODEV, NULL) != 0 ||
+        unlink(disk) != 0 || unlink(plain) != 0)
+        return -1;
+    return 0;
+}
+
+static int mount_volumes(int channel)
+{
+    unsigned char count;
+    if (read_exact(channel, &count, 1) != 0 || count == 0 || count > max_volumes ||
+        (access("/dev/mapper/control", F_OK) != 0 &&
+         ((mkdir("/dev", 0755) != 0 && errno != EEXIST) ||
+          mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, NULL) != 0)) ||
+        (access("/proc/self/mounts", F_OK) != 0 && mount_processes() != 0))
+        return -1;
+    char paths[max_volumes][256] = { { 0 } };
+    for (int i = 0; i < count; i++) {
+        unsigned char head[3], key[volume_key_bytes];
+        char *path = paths[i];
+        int result = read_exact(channel, head, sizeof(head)) == 0 && head[1] <= 1 &&
+                     read_exact(channel, (unsigned char *)path, head[2]) == 0 &&
+                     read_exact(channel, key, sizeof(key)) == 0 &&
+                     strlen(path) == head[2] ? 0 : -1;
+        for (int other = 0; other < i; other++)
+            if (overlap(paths[other], path))
+                result = -1;
+        if (result == 0)
+            result = mount_volume(head[0], head[1], path, key);
+        explicit_bzero(key, sizeof(key));
+        if (result != 0)
+            return -1;
+    }
+    return send_exact(channel, volumes_mounted, sizeof(volumes_mounted) - 1, 0);
+}
+
+/* Call `act` on every mounted volume. With none, there may be no /proc at all. */
+static int for_each_volume(int (*act)(const char *path, uid_t user), uid_t user)
+{
+    if (access(VOLUME_ROOT, F_OK) != 0)
+        return 0;
+    FILE *mounts = fopen("/proc/self/mounts", "re");
+    if (mounts == NULL)
+        return -1;
+    char line[1024], path[256];
+    int result = 0;
+    while (fgets(line, sizeof(line), mounts) != NULL)
+        if (sscanf(line, "%*s %255s", path) == 1 && volume_path(path) && act(path, user) != 0)
+            result = -1;
+    return fclose(mounts) == 0 ? result : -1;
+}
+
+static int give_to(const char *path, uid_t user)
+{
+    int directory = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int result = directory >= 0 ? fchown(directory, user, user) : -1;
+    if (directory >= 0)
+        close(directory);
+    return result;
+}
+
+static int unmount(const char *path, uid_t unused)
+{
+    (void)unused;
+    return umount2(path, UMOUNT_NOFOLLOW);
+}
+
+/* Every program has exited: leave each file system clean before the reset. */
+static int release_volumes(void)
+{
+    /* sync() flushes everything, which costs time where there is nothing to release. */
+    if (access(VOLUME_ROOT, F_OK) != 0)
+        return 0;
+    int result = for_each_volume(unmount, 0);
+    sync();
+    return result;
+}
+
 static int receive_app(int channel)
 {
     unsigned char header[8 + 4 + hash_bytes];
@@ -293,6 +531,9 @@ static int receive_app(int channel)
         return -1;
     if (memcmp(header, seed_magic, 8) == 0 &&
         (reseed(channel) != 0 || read_exact(channel, header, 8) != 0))
+        return -1;
+    if (memcmp(header, volume_magic, 8) == 0 &&
+        (mount_volumes(channel) != 0 || read_exact(channel, header, 8) != 0))
         return -1;
     if (memcmp(header, boot_magic, 8) != 0 ||
         read_exact(channel, header + 8, sizeof(header) - 8) != 0)
@@ -504,6 +745,11 @@ static int enter_image_root(void)
         mount_new("tmpfs", "dev", MS_NOSUID | MS_NOEXEC, "mode=0755") != 0 ||
         mount_new("tmpfs", "dev/shm", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0 ||
         mount_new("tmpfs", "tmp", MS_NOSUID | MS_NODEV, "mode=1777") != 0)
+        return -1;
+    struct stat data;
+    if (stat(VOLUME_ROOT, &data) == 0 &&
+        ((mkdir("data", 0755) != 0 && errno != EEXIST) || lstat("data", &data) != 0 ||
+         !S_ISDIR(data.st_mode) || mount(VOLUME_ROOT, "data", NULL, MS_BIND | MS_REC, NULL) != 0))
         return -1;
     for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
         if (make_read_only(fixed[i]) != 0)
@@ -1033,9 +1279,12 @@ static int accept_host(int fd);
 
 /* In the relay of a guest the host connects to, its line to PID 1. */
 static int keeper = -1;
+/* Whether the host connects to this guest (Firecracker) or is dialed (HVF). */
+static int host_connects;
 
-/* The host is about to save this guest, which drops every connection, so listen
- * again before saying so. The host then says whether this guest carried on or is
+/* The host is about to save this guest. Firecracker drops every connection as it
+ * does, so a guest it connects to listens again before saying so; HVF keeps the
+ * stream, so a guest that dialed carries on with it. The host then says whether this guest carried on or is
  * a copy. A copy gets new random state and the time before it does anything else,
  * which only PID 1 may set. Returns the new channel, or -1. */
 static int hold(int channel)
@@ -1044,11 +1293,14 @@ static int hold(int channel)
     const unsigned char holding = 'H';
     if (keeper < 0 || send_exact(keeper, &holding, 1, 0) != 0 || read_exact(keeper, word, 1) != 0)
         return -1;
-    int data = listener(host_port);
-    if (data < 0 || send_exact(channel, (const unsigned char *)"TMHELD01", 8, 0) != 0)
+    int data = -1;
+    if ((host_connects && (data = listener(host_port)) < 0) ||
+        send_exact(channel, (const unsigned char *)"TMHELD01", 8, 0) != 0)
         return -1;
-    close(channel);
-    channel = accept_host(data);
+    if (host_connects) {
+        close(channel);
+        channel = accept_host(data);
+    }
     if (channel < 0 || read_exact(channel, word, sizeof(word)) != 0)
         return -1;
     const int copy = memcmp(word, "TMSEED01", sizeof(word)) == 0;
@@ -1077,7 +1329,17 @@ static int run_mailbox(int channel, int app)
     /* Running PID 1 never reopens /init. Keep its TinyMachines implementation
        and protocol strings away from the application. The relay test harness
        has no /init; a real guest must fail closed on other errors. */
+    uid_t user = 65534;
+    if (image) {
+        /* The record's user, which every launch of it checks again. */
+        unsigned char id[4];
+        if (pread(app, id, sizeof(id), 8) != (ssize_t)sizeof(id))
+            return -1;
+        user = (uid_t)id[0] << 24 | (uid_t)id[1] << 16 | (uid_t)id[2] << 8 | id[3];
+    }
+    /* A volume's files belong to whoever the program runs as. */
     if ((chmod("/init", 0000) != 0 && errno != ENOENT) ||
+        for_each_volume(give_to, user) != 0 ||
         (!image && drop_guest_privileges() != 0) || prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
         return -1;
     uid_t uid, euid, suid;
@@ -1285,16 +1547,17 @@ static void others(pid_t relay, int signal)
         kill(relay, SIGCONT);
 }
 
-/* Serve the relay until it ends. Before a save it says so, and the control port
- * listens again; after one the host has connected there anew, and a copy needs
- * its random state and time set here. */
+/* Serve the relay until it ends. Before a save it says so, and the app's
+ * processes stop; after one a copy needs its random state and time set here. A
+ * guest the host connects to also listens on its control port again, where the
+ * host connects anew. */
 static void keep(pid_t relay, int line, int *finish)
 {
     /* Without SA_RESTART, so that an ending child interrupts the read. */
     const struct sigaction woken = { .sa_handler = child_ended };
     if (sigaction(SIGCHLD, &woken, NULL) != 0)
         return;
-    int control = -1;
+    int control = -1, held = 0;
     for (;;) {
         /* Reap the app's orphans, but leave the relay for the one who judges it. */
         siginfo_t ended = {0};
@@ -1309,21 +1572,25 @@ static void keep(pid_t relay, int line, int *finish)
             continue;
         if (n != 1)
             break;
-        if (kind == 'H' && control < 0) {
+        if (kind == 'H' && !held) {
+            held = 1;
             others(relay, SIGSTOP);
-            control = listener(control_port);
-            if (control < 0 || send_exact(line, &kind, 1, 0) != 0)
+            if ((host_connects && (control = listener(control_port)) < 0) ||
+                send_exact(line, &kind, 1, 0) != 0)
                 break;
             continue;
         }
-        if ((kind != 'S' && kind != 'B') || control < 0)
+        if ((kind != 'S' && kind != 'B') || !held)
             break;
-        int again = accept_host(control);
-        control = -1;
-        if (again < 0)
-            break;
-        close(*finish);
-        *finish = again;
+        held = 0;
+        if (host_connects) {
+            int again = accept_host(control);
+            control = -1;
+            if (again < 0)
+                break;
+            close(*finish);
+            *finish = again;
+        }
         if (kind == 'S' ? reseed(line) != 0
                         : send_exact(line, (const unsigned char *)"TMBACKOK", 8, 0) != 0)
             break;
@@ -1333,6 +1600,7 @@ static void keep(pid_t relay, int line, int *finish)
         close(control);
 }
 
+/* Fork the relay, which takes the app and serves `channel`, and keep it. */
 static int run_relay(int *finish, int channel)
 {
     int line[2];
@@ -1351,7 +1619,8 @@ static int run_relay(int *finish, int channel)
     if (relay > 0)
         keep(relay, line[0], finish);
     close(line[0]);
-    return wait_for_success(relay);
+    int result = wait_for_success(relay);
+    return release_volumes() == 0 ? result : -1;
 }
 
 static void confirm_finish(int finish)
@@ -1388,7 +1657,8 @@ static void boot(void)
 int main(void)
 {
     /* The kernel hands PID 1 unknown NAME=value boot arguments as environment. */
-    if (getenv("TM_HOST_CONNECTS") != NULL) {
+    host_connects = getenv("TM_HOST_CONNECTS") != NULL;
+    if (host_connects) {
         if (keep_stdio() == 0 && prepare_machine() == 0 && mount_software() == 0)
             boot();
         reboot(RB_AUTOBOOT);
@@ -1398,21 +1668,9 @@ int main(void)
         reboot(RB_AUTOBOOT);
         return 125;
     }
-    int channel = host_channel();
-    int app = channel < 0 ? -1 : receive_app(channel);
-    int result = -1;
-    if (app >= 0) {
-        /* PID 1 keeps shutdown authority, not the mailbox descriptors. */
-        pid_t relay_child = fork();
-        if (relay_child == 0)
-            _exit(run_mailbox(channel, app) == 0 ? 0 : 125);
-        close(app);
-        close(channel);
-        channel = -1;
-        result = wait_for_success(relay_child);
-    }
-    if (channel >= 0)
-        close(channel);
+    /* There is no second stream to close here: the reset says how it ended. */
+    int channel = host_channel(), none = -1;
+    int result = channel < 0 ? -1 : run_relay(&none, channel);
     if (result != 0) {
         reboot(RB_AUTOBOOT);
         return 125;

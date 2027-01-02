@@ -86,8 +86,10 @@ every backend. The guest sees the plain data in either design.
   command line, a snapshot, a receipt or a log, and the guest program erases its
   copy once the device is set up.
 - The app cannot reach the key or the raw disk.
-- Needs `DM_CRYPT` and XTS in the guest kernel, and a way to format a new volume
-  (a static `mke2fs` in the guest base). Both mean new bases.
+- Needs `DM_CRYPT` and XTS in the guest kernel, and a static `mke2fs` to format a
+  new volume. `mke2fs` is a separate `format.cpio` that only the formatting
+  launch appends to its initramfs, because carrying it in every launch added
+  several milliseconds to a cold one. Both mean new bases.
 
 Losing `key` loses the data: nothing else can open the disk.
 
@@ -110,6 +112,9 @@ host, or detect altered ciphertext (XTS has no integrity check).
 - TRIM is not passed through: it would show which parts of a volume are in use.
   The cost is that `disk` never shrinks.
 - The receipt records the `VolumeId`, name, mount path, attach and detach.
+- The receipt also records, apart from the exit status, whether each volume was
+  unmounted: `clean` only when the guest reported that the unmount succeeded,
+  otherwise `unknown`. An app that exits 0 does not show its writes were saved.
 
 ## Checkpoints
 
@@ -153,7 +158,8 @@ not only by a mount flag in the guest.
 Each command gets a passing and a refusing scenario. Refusals to witness: a
 second writer, a missing volume, a missing or wrong key, a mount path outside
 `/data`, removing a formatted volume without `--force`, a
-volume that does not open (it is not formatted), a base without dm-crypt, a checkpoint or `--from`
+volume that does not open (it is not formatted), a run whose unmount fails or is
+never reported (its receipt says `unknown`), a base without dm-crypt, a checkpoint or `--from`
 without CoW, `--from` onto a name in use, and removing a volume that has checkpoints. Steps
 are done only when they pass on HVF and Firecracker (x86_64 and arm64).
 
@@ -164,5 +170,5 @@ are done only when they pass on HVF and Firecracker (x86_64 and arm64).
 2. **No tamper detection.** Adding it (dm-integrity) costs space and write speed.
 3. **Validated cryptography.** The guest kernel's AES is not a FIPS validated
    module. Check this against the release requirement in plan.md before release.
-4. **Decided: a static `mke2fs` goes in the guest base**, rather than a journal
-   in our own ext4 writer.
+4. **Decided: a static `mke2fs` ships with the guest base**, loaded only when
+   formatting, rather than a journal in our own ext4 writer.

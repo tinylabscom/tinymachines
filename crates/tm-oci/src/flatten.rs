@@ -229,6 +229,11 @@ impl Tree {
         Ok(())
     }
 
+    /// [`Self::apply`] for a gzip layer, in one part or several.
+    pub fn apply_gzip(&mut self, layer: impl Read) -> Result<(), Error> {
+        crate::pull::apply(self, layer, true, &mut { crate::pull::MAX_UNPACKED })
+    }
+
     fn add(
         &mut self,
         member: &mut tar::Entry<'_, impl Read>,
@@ -795,6 +800,32 @@ pub(crate) mod tests {
                 Node::HardLink { .. } => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_gzip_layer_in_parts_is_applied_whole_or_refused() {
+        use std::io::Write as _;
+        let spool = Spool::new("flatten-gzip-parts");
+        let layer = Layer::new().file("a", "1").file("b", "2").bytes();
+        // Alpine compresses a package's records and its files apart.
+        let (first, second) = layer.split_at(1024);
+        let gzip: Vec<u8> = [first, second]
+            .into_iter()
+            .flat_map(|part| {
+                let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+                gzip.write_all(part).expect("gzip");
+                gzip.finish().expect("gzip")
+            })
+            .collect();
+        let mut tree = Tree::new(&spool.0);
+        tree.apply_gzip(gzip.as_slice()).expect("layer");
+        for (path, body) in [("/a", b"1"), ("/b", b"2")] {
+            assert_eq!(tree.read(path).expect("read").as_deref(), Some(&body[..]));
+        }
+        let cut = &gzip[..gzip.len() - 4];
+        let spool = Spool::new("flatten-gzip-cut");
+        let error = Tree::new(&spool.0).apply_gzip(cut).expect_err("cut short");
+        assert!(matches!(error, Error::BadLayer(_)), "{error}");
     }
 
     #[test]

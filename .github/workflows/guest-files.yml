@@ -1,9 +1,19 @@
 name: Guest files
 
 # The files `tinymachine` downloads to set a machine up, built from this tree on
-# GitHub's own runners and left as a draft release for the owner to publish. Its
-# pin lines, printed at the end, go into tools/pins.txt by pull request.
-on: workflow_dispatch
+# GitHub's own runners, attested and published, then pinned by a draft pull
+# request. The owner marks that ready to merge it; nothing uses the files before.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    # Not tools/pins.txt: pinning changes it. Run by hand after bumping a pin.
+    paths:
+      - tools/boot-bundle/guest-init.c
+      - tools/boot-bundle/mailbox-app.h
+      - tools/boot-bundle/build-kernel.sh
+      - tools/boot-bundle/build-initramfs.sh
+      - tools/boot-bundle/build-format.sh
 
 permissions:
   contents: read
@@ -59,6 +69,8 @@ jobs:
             cp "$from/boot.provenance" "out/${as}boot.provenance-$ARCH"
           done
           cp "$work/fixtures/firecracker" "out/firecracker-$ARCH"
+          cp "$work/fixtures/format/format.cpio" "out/format.cpio-$ARCH"
+          cp "$work"/downloads/e2fsprogs-*.tar.xz tools/boot-bundle/build-format.sh source/
           # Committed with the pins, so CI sees when the pinned archive moves on.
           {
             awk -v name="firecracker/linux-$ARCH" '$1 == name { sub(/^sha256:/, "source_sha256=", $3); print $3 }' tools/pins.txt
@@ -98,33 +110,82 @@ jobs:
             source
 
   release:
-    name: Draft the release
+    name: Publish the release
     needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      attestations: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: guest-*
           merge-multiple: true
-      - name: Draft the release and print its pins
+      - name: Publish the release once its attestations verify
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           tag=guest-$(cd out && sha256sum -- * | sha256sum | cut -c1-12)
+          for file in out/*; do
+            gh attestation verify "$file" --repo "$GH_REPO" \
+              --signer-workflow "$GH_REPO/.github/workflows/guest-files.yml" \
+              --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
+          done
+          # Draft first: an immutable release takes no more files once published.
           gh release create "$tag" --draft --latest=false --target "$GITHUB_SHA" \
             --title "Guest files ($tag)" \
             --notes "What tinymachine downloads to set a machine up. The kernels are GPL-2.0 with the Linux syscall note, not Apache 2.0; their source, configuration and build script are attached. NOTICE.md covers the rest. Publish with immutable releases on, and never delete it." \
             out/* source/*
-          {
-            echo 'Add to tools/pins.txt:'
-            echo '```'
-            for file in out/*; do
-              printf 'guest/%s %s sha256:%s %s\n' "${file#out/}" "$tag" \
-                "$(sha256sum "$file" | cut -d' ' -f1)" "$(stat -c %s "$file")"
-            done
-            echo '```'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+          gh release edit "$tag" --draft=false
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release
+          path: |
+            out
+            source/firecracker.provenance-*
+
+  pin:
+    name: Propose the pins
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    # Holds AUTOMERGE_TOKEN and admits only main.
+    environment:
+      name: automerge
+      deployment: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+      - name: Open a draft pull request that pins the release
+        env:
+          # Not GITHUB_TOKEN: the pull request's checks would never start.
+          GH_TOKEN: ${{ secrets.AUTOMERGE_TOKEN }}
+          TAG: ${{ needs.release.outputs.tag }}
+          FILES: ${{ runner.temp }}/release
+        run: |
+          set -euo pipefail
+          bash tools/pin-guest-files.sh "$TAG" "$FILES/out" "$FILES/source"
+          gh auth setup-git
+          git switch -c "pin-$TAG"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -am "Pin the guest files $TAG"
+          git push origin "pin-$TAG"
+          # A draft, so that auto-merge waits until the owner marks it ready.
+          gh pr create --draft --base main --head "pin-$TAG" \
+            --title "Pin the guest files $TAG" \
+            --body "Built by Guest files from $GITHUB_SHA, attested and published. Machines set up by download keep the old files until this merges. Mark it ready for review to merge it."

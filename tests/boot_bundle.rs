@@ -1057,3 +1057,154 @@ int main(void)
     fs::remove_dir_all(&work).expect("remove image root test directory");
     assert!(passed.success(), "a program inside an image's root");
 }
+
+/// A volume is formatted only when the host says so, keeps its files across
+/// machines, and shows its disk only ciphertext. This runs the real volume code
+/// on the host kernel, over loop devices.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs Linux root, dm-crypt and loop devices"]
+fn guest_mounts_an_encrypted_volume() {
+    use std::{fs, path::Path, process::Command};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let work = std::env::temp_dir().join(format!("tm-volume-test-{}", std::process::id()));
+    fs::create_dir(&work).expect("create volume test directory");
+    let harness = work.join("volume.c");
+    fs::write(
+        &harness,
+        r##"#define _GNU_SOURCE
+#include <sys/types.h>
+static const char *disk_path;
+static dev_t disk_device;
+#define VOLUME_DISK "%s"
+#define VOLUME_DISK_NAME(index) disk_path
+#define VOLUME_FORMATTER "/usr/sbin/mke2fs"
+#define main guest_main
+#include "guest-init.c"
+#undef main
+#include <assert.h>
+
+/* As the host does, over a socket: 0 if the guest says it mounted. */
+static int attach(int format, unsigned char fill)
+{
+    int ends[2];
+    assert(mknod(disk_path, S_IFBLK | 0600, disk_device) == 0 || errno == EEXIST);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0);
+    const char *path = VOLUME_ROOT "/notes";
+    unsigned char message[4 + 255 + volume_key_bytes] = { 1, 0, (unsigned char)format,
+                                                          (unsigned char)strlen(path) };
+    memcpy(message + 4, path, strlen(path));
+    memset(message + 4 + strlen(path), fill, volume_key_bytes);
+    size_t size = 4 + strlen(path) + volume_key_bytes;
+    assert(write_exact(ends[0], message, size) == 0);
+    int result = mount_volumes(ends[1]);
+    if (result == 0) {
+        unsigned char said[sizeof(volumes_mounted) - 1];
+        assert(read_exact(ends[0], said, sizeof(said)) == 0);
+        assert(memcmp(said, volumes_mounted, sizeof(said)) == 0);
+    }
+    close(ends[0]);
+    close(ends[1]);
+    return result;
+}
+
+static void detach(void)
+{
+    assert(release_volumes() == 0);
+    int control = open("/dev/mapper/control", O_RDWR);
+    union dm_request request;
+    dm_prepare(&request, "tm-volume-0");
+    /* The host's udev may still be looking at the device it just saw change. */
+    int removed;
+    for (int tries = 0; (removed = ioctl(control, DM_DEV_REMOVE, &request)) != 0 &&
+                        errno == EBUSY && tries < 100; tries++) {
+        usleep(20000);
+        dm_prepare(&request, "tm-volume-0");
+    }
+    if (removed != 0)
+        perror("DM_DEV_REMOVE");
+    assert(removed == 0);
+    close(control);
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc == 2);
+    /* The guest removes the nodes it mounted from, so give it one of its own. */
+    struct stat loop;
+    assert(stat(argv[1], &loop) == 0);
+    disk_path = VOLUME_ROOT ".disk";
+    disk_device = loop.st_rdev;
+    assert(volume_path(VOLUME_ROOT "/a") && volume_path(VOLUME_ROOT "/a/b.c"));
+    const char *const refused[] = {
+        VOLUME_ROOT, VOLUME_ROOT "/", VOLUME_ROOT "x/a", "/etc", VOLUME_ROOT "/..",
+        VOLUME_ROOT "/a/../b", VOLUME_ROOT "/./a", VOLUME_ROOT "//a", VOLUME_ROOT "/a/",
+        VOLUME_ROOT "/a b",
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
+        assert(!volume_path(refused[i]));
+    assert(overlap("/data/a", "/data/a") && overlap("/data/a", "/data/a/b") &&
+           overlap("/data/a/b", "/data/a"));
+    assert(!overlap("/data/a", "/data/ab") && !overlap("/data/a", "/data/b"));
+
+    assert(unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0);
+    assert(attach(1, 7) == 0);
+    int file = open(VOLUME_ROOT "/notes/kept", O_WRONLY | O_CREAT, 0600);
+    assert(file >= 0 && write(file, "tinymachines-plaintext", 22) == 22 && close(file) == 0);
+    detach();
+
+    assert(attach(0, 7) == 0);
+    char got[22];
+    file = open(VOLUME_ROOT "/notes/kept", O_RDONLY);
+    assert(file >= 0 && read(file, got, sizeof(got)) == 22 && close(file) == 0);
+    assert(memcmp(got, "tinymachines-plaintext", 22) == 0);
+    detach();
+
+    /* A wrong key is refused and nothing is formatted over. */
+    assert(attach(0, 8) != 0);
+    detach();
+    assert(attach(0, 7) == 0);
+    assert(access(VOLUME_ROOT "/notes/kept", F_OK) == 0);
+    detach();
+    return 0;
+}
+"##,
+    )
+    .expect("write volume harness");
+    let binary = work.join("volume");
+    let data = work.join("data");
+    let compiled = Command::new("cc")
+        .current_dir(root)
+        .args(["-std=c17", "-Wall", "-Wextra", "-Werror"])
+        .args(["-I", "tools/boot-bundle"])
+        .arg(format!("-DVOLUME_ROOT=\"{}\"", data.display()))
+        .arg(&harness)
+        .args(["-lz", "-o"])
+        .arg(&binary)
+        .status()
+        .expect("compile C source");
+    assert!(compiled.success(), "compile the volume harness");
+
+    let disk = work.join("disk");
+    fs::File::create(&disk)
+        .and_then(|file| file.set_len(64 << 20))
+        .expect("create the disk");
+    let found = Command::new("losetup")
+        .args(["--find", "--show"])
+        .arg(&disk)
+        .output()
+        .expect("attach a loop device");
+    let device = String::from_utf8_lossy(&found.stdout).trim().to_owned();
+    assert!(found.status.success(), "attach a loop device");
+    let passed = Command::new(&binary).arg(&device).status();
+    let _ = Command::new("losetup").args(["--detach", &device]).status();
+    let raw = fs::read(&disk).expect("read the disk");
+    fs::remove_dir_all(&work).expect("remove volume test directory");
+    assert!(passed.expect("run volume harness").success(), "volumes");
+    assert!(
+        !raw.windows(22)
+            .any(|window| window == b"tinymachines-plaintext"),
+        "the disk holds only ciphertext"
+    );
+}

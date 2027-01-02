@@ -10,7 +10,7 @@ set -euo pipefail
 dl=$1 image=$2 tmp=$3 dir=$4 arch=${5:-}
 case $arch in
   '') cpu=arm64 deb_arch=arm64 triplet=aarch64-linux-gnu suffix= size=448M ;;
-  # The x86_64 program is larger; 512 MiB is the largest software disk.
+  # 512 MiB is the largest software disk.
   x86_64) cpu=x64 deb_arch=amd64 triplet=x86_64-linux-gnu suffix=-x86_64 size=512M ;;
   *) echo "unknown architecture $arch" >&2; exit 2 ;;
 esac

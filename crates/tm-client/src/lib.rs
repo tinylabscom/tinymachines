@@ -34,6 +34,8 @@ mod pack_list;
 #[cfg(unix)]
 mod packs;
 #[cfg(unix)]
+mod recipe;
+#[cfg(unix)]
 mod senders;
 #[cfg(unix)]
 mod setup;
@@ -49,6 +51,8 @@ pub use packs::{
     InstalledPack, PackPublisher, PackUpdate, add_pack, add_published_pack, add_url_pack,
     claimed_applications, install_pack, pack_names, parse_url, search_packs,
 };
+#[cfg(unix)]
+pub use recipe::{LockUse, Recipe, RecipeDisks};
 #[cfg(unix)]
 pub use senders::SenderList;
 #[cfg(unix)]
