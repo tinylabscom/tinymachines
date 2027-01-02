@@ -470,7 +470,17 @@ fn add_url(
         None,
         |file| download(url, pack_list::MAX_FILE, file),
         |file| {
-            let key_id = pack_claims(file)?.0.publisher.key_id;
+            let claims = pack_claims(file)?.0;
+            // Refused before the publisher is asked about, as a file is.
+            if claims.target.arch != std::env::consts::ARCH {
+                return Err(invalid(format!(
+                    "pack {} is for {}, and this host runs {}",
+                    claims.name,
+                    claims.target.arch,
+                    std::env::consts::ARCH
+                )));
+            }
+            let key_id = claims.publisher.key_id;
             if other(key_id).is_some() {
                 return Err(invalid("the pack is not signed with the key ID given"));
             }
@@ -1402,6 +1412,23 @@ pub(crate) mod tests {
         let id = PackageDigest::of(&public);
         assert!(install_pack(&pack, &public, id, &scratch.config()).is_err());
         assert_eq!((asked, scratch.text()), (0, before));
+    }
+
+    #[test]
+    fn a_url_pack_for_another_architecture_is_refused_before_anyone_is_asked() {
+        let scratch = Scratch::new("url-arch");
+        let other = match host() {
+            GuestArch::Aarch64 => GuestArch::X86_64,
+            _ => GuestArch::Aarch64,
+        };
+        let (pack, _) = scratch.pack_for(other, "tools", "acme", &key(), b"one");
+        let bytes = fs::read(pack).unwrap();
+        let before = scratch.text();
+        let (added, asked) = scratch.add_from(AT, &[], Some(&bytes));
+        let refused = added.unwrap_err().to_string();
+        assert!(refused.contains("this host runs"), "{refused}");
+        assert_eq!((asked, scratch.text()), (0, before));
+        assert!(!scratch.0.join("packs/acme-trust.toml").exists());
     }
 
     #[test]
