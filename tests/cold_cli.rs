@@ -1508,7 +1508,7 @@ fn native_pack_contribution_returns_one_mailbox_reply() -> Result<(), Box<dyn st
         !collision.status.success() && !machine.exists(),
         "{collision:?}"
     );
-    assert!(std::str::from_utf8(&collision.stdout)?.contains("rootfs contributions collide"));
+    assert!(std::str::from_utf8(&collision.stdout)?.contains("two packs named tools"));
 
     let (other_key, other_id) = witness_key(&scratch.0, "other-pack", "other-fixture")?;
     let other_contribution = pack_contribution("opt/tinymachine/pack-second.txt");
@@ -1608,8 +1608,7 @@ fn native_pack_contribution_returns_one_mailbox_reply() -> Result<(), Box<dyn st
         "{missing_pack:?}"
     );
     assert!(
-        std::str::from_utf8(&missing_pack.stdout)?
-            .contains("selected pack is unavailable; no fallback")
+        std::str::from_utf8(&missing_pack.stdout)?.contains("no pack named missing is published")
     );
     let built = build_cli(Some("128"), Some("custom"), &["tools", "other"])?;
     assert!(built.status.success(), "{built:?}");
