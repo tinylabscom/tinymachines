@@ -323,7 +323,8 @@ A pack installed this way is looked up again at most once a day, and replaced on
 by a higher version. The check gives up after two seconds, and if it or the
 download fails the installed pack is used. A pack you installed with
 `package install` or from a file is never replaced, nor is a `.tinymachine` you
-already built. `tinymachine package search [NAME]` reads the list; `python` is
+already built. A pack installed by an earlier release stays too; remove its entry to
+have it follow the list. `tinymachine package search [NAME]` reads the list; `python` is
 the only pack so far.
 
 A publisher not yet trusted here is shown with its

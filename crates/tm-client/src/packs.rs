@@ -222,7 +222,7 @@ fn add_listed(
         // Only an official pack this program installed from the list, and whose
         // entry nobody has edited, is updated.
         Some(pin)
-            if text.contains(&entry(name, pin, OFFICIAL)) && !kept(owner_config, name, pin) =>
+            if text.contains(&entry(name, pin, OFFICIAL)) && listed(owner_config, name, pin) =>
         {
             Some(pin)
         }
@@ -252,6 +252,12 @@ fn add_listed(
         ))
     })?;
     announce(&pack.url, pack.size);
+    let stopped = owner_config.with_file_name(format!("packs/{name}.failed"));
+    if replacing.is_some() {
+        // Ahead of the download, so a run killed during it does not block the
+        // next one too. Unrecorded, it is only tried again sooner.
+        let _ = pack_list::replace(&stopped, pack.sha384.as_bytes());
+    }
     let got = pack
         .sha384
         .parse()
@@ -288,18 +294,12 @@ fn add_listed(
         });
     match (got, update) {
         (Ok(()), update) => {
-            if let Some(old) = replacing {
-                // What cannot be removed now only takes up room.
-                let _ = remove_older(owner_config, name, old);
+            if replacing.is_some() {
+                let _ = fs::remove_file(stopped);
             }
             Ok(update.map(Ok))
         }
-        (Err(error), Some(_)) => {
-            let marker = owner_config.with_file_name(format!("packs/{name}.failed"));
-            // Unrecorded, it is only tried again sooner.
-            let _ = pack_list::replace(&marker, pack.sha384.as_bytes());
-            Ok(Some(Err(format!("{}: {error}", pack.url))))
-        }
+        (Err(error), Some(_)) => Ok(Some(Err(format!("{}: {error}", pack.url)))),
         (Err(error), None) => Err(invalid(format!("pack {name} from {}: {error}", pack.url))),
     }
 }
@@ -319,20 +319,33 @@ fn entry(name: &str, pin: PackageDigest, publisher: &str) -> String {
     )
 }
 
-/// Whether the owner installed these bytes under `name` themselves, from a file.
-fn kept(owner_config: &Path, name: &str, pin: PackageDigest) -> bool {
-    let marker = owner_config.with_file_name(format!("packs/{name}.kept"));
-    fs::read_to_string(marker).is_ok_and(|kept| kept == pin.to_string())
+/// The file saying these bytes were installed under `name` from the list. One
+/// for each, so configs sharing a directory leave each other's alone.
+fn listed_marker(owner_config: &Path, name: &str, pin: PackageDigest) -> PathBuf {
+    let pin = pin.to_string();
+    owner_config.with_file_name(format!("packs/{name}-{}.listed", &pin[..16]))
 }
 
-/// Remember that the owner installed these bytes, so they are never updated.
-fn keep(owner_config: &Path, name: &str, pin: PackageDigest) -> io::Result<()> {
-    if kept(owner_config, name, pin) {
-        return Ok(());
+/// Whether these bytes came from the list and the owner has not since asked for
+/// them by file. Only such a pack is updated.
+fn listed(owner_config: &Path, name: &str, pin: PackageDigest) -> bool {
+    fs::read_to_string(listed_marker(owner_config, name, pin))
+        .is_ok_and(|listed| listed == pin.to_string())
+}
+
+/// Record who installed these bytes: the owner's choice is never updated.
+fn record(owner_config: &Path, name: &str, pin: PackageDigest, by: By) -> io::Result<()> {
+    let marker = listed_marker(owner_config, name, pin);
+    match by {
+        By::List => {
+            private_dir(&owner_config.with_file_name("packs"))?;
+            pack_list::replace(&marker, pin.to_string().as_bytes())
+        }
+        By::Owner => match fs::remove_file(marker) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        },
     }
-    private_dir(&owner_config.with_file_name("packs"))?;
-    let marker = owner_config.with_file_name(format!("packs/{name}.kept"));
-    pack_list::replace(&marker, pin.to_string().as_bytes())
 }
 
 /// Whether fetching the file listed as `sha384` failed within the last day.
@@ -354,36 +367,6 @@ enum By {
     /// The owner, from a file: their choice is never updated.
     Owner,
     List,
-}
-
-/// Remove the copies of `name` older than the one just replaced, which a run in
-/// progress may still be reading.
-fn remove_older(owner_config: &Path, name: &str, replaced: PackageDigest) -> io::Result<()> {
-    let text = fs::read_to_string(owner_config)?;
-    let current = tm_build::pack_archive(&text, name).map_err(io::Error::other)?;
-    let replaced = PathBuf::from(archive_name(name, replaced));
-    for file in fs::read_dir(owner_config.with_file_name("packs"))? {
-        let file = file?.file_name();
-        let Some(digits) = file
-            .to_str()
-            .and_then(|file| file.strip_prefix(name)?.strip_prefix('-'))
-            .and_then(|rest| rest.strip_suffix(".tinypack"))
-        else {
-            continue;
-        };
-        // `name` may begin another pack's name.
-        if digits.len() != 16 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        let path = Path::new("packs").join(&file);
-        if current.as_ref() != Some(&path) && path != replaced {
-            match fs::remove_file(owner_config.with_file_name(&path)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Hand `use_it` what `fetch` wrote, only if it has the digest `pin`. The file
@@ -443,7 +426,7 @@ fn add(
         .map_err(|error| invalid(format!("{}: {error}", owner_config.display())))?;
     if let Some(installed) = tm_build::pack_pin(&text, &name).map_err(io::Error::other)? {
         return if installed == pin {
-            keep(owner_config, &name, pin)?;
+            record(owner_config, &name, pin, By::Owner)?;
             Ok(name)
         } else {
             Err(taken(owner_config, &name))
@@ -587,7 +570,7 @@ fn install(
         // Someone else added the same file while we asked.
         return if checked == Some(installed) {
             if by == By::Owner {
-                keep(&owner_config, &name, pin)?;
+                record(&owner_config, &name, pin, by)?;
             }
             Ok(InstalledPack {
                 name,
@@ -611,7 +594,7 @@ fn install(
     );
     private_dir(&owner_config.with_file_name("packs"))?;
     // Asked again now that no one else can install.
-    if replacing.is_some_and(|old| kept(&owner_config, &name, old)) {
+    if replacing.is_some_and(|old| !listed(&owner_config, &name, old)) {
         return Err(invalid(format!("you installed pack {name} from a file")));
     }
     let copied = match publish_with(&archive, |file| io::copy(&mut File::open(pack)?, file)) {
@@ -650,16 +633,15 @@ fn install(
         }
         return Err(error);
     }
-    // Before the entry, so no run finds an owner's pack unmarked.
-    match by {
-        By::Owner => keep(&owner_config, &name, pin)?,
-        By::List => {
-            let _ = fs::remove_file(owner_config.with_file_name(format!("packs/{name}.kept")));
-        }
-    }
+    // Before the entry, so no run finds an owner's pack marked as the list's.
+    record(&owner_config, &name, pin, by)?;
     if let Some(rest) = rest {
         // Whole, so no reader sees the config with neither entry.
-        pack_list::replace(&owner_config, format!("{rest}{entry}").as_bytes())?;
+        // A config that is a link stays one.
+        pack_list::replace(
+            &fs::canonicalize(&owner_config)?,
+            format!("{rest}{entry}").as_bytes(),
+        )?;
     } else if let Err(error) = config
         .write_all(entry.as_bytes())
         .and_then(|()| config.sync_all())
@@ -1018,16 +1000,19 @@ pub(crate) mod tests {
         assert_eq!(updated, Some(Ok(expected)));
         assert_eq!(scratch.installed(), "1-r10");
         assert_eq!(scratch.text().matches("[pack_sources.python]").count(), 1);
-        // The one before stays for a run in progress; older ones go.
+        // No copy is removed: another run or another config may name it.
         scratch.fetch(&three).unwrap();
-        let files = fs::read_dir(scratch.0.join("packs")).unwrap();
-        let archives = files
+        assert_eq!(archives(&scratch), 3);
+    }
+
+    fn archives(scratch: &Scratch) -> usize {
+        fs::read_dir(scratch.0.join("packs"))
+            .unwrap()
             .filter(|file| {
                 let name = file.as_ref().unwrap().file_name();
                 name.to_string_lossy().ends_with(".tinypack")
             })
-            .count();
-        assert_eq!(archives, 2);
+            .count()
     }
 
     #[test]
@@ -1205,6 +1190,58 @@ pub(crate) mod tests {
         let refused = pack_names(&scratch.config(), &["python".to_owned()]);
         let refused = refused.unwrap_err().to_string();
         assert!(!refused.contains("no pack named"), "{refused}");
+    }
+
+    #[test]
+    fn a_pack_with_no_record_of_coming_from_the_list_is_never_replaced() {
+        let scratch = Scratch::new("unrecorded");
+        let key = key();
+        let [one, two] = ["1-r1", "1-r2"].map(|v| scratch.release(v, &key));
+        scratch.fetch(&one).unwrap();
+        // As an earlier release left its installs, by hand or by name.
+        for file in fs::read_dir(scratch.0.join("packs")).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension() == Some("listed".as_ref()) {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        assert_eq!(scratch.fetch(&two).unwrap(), None);
+        assert_eq!(scratch.installed(), "1-r1");
+    }
+
+    #[test]
+    fn an_update_stopped_mid_download_waits_a_day() {
+        let scratch = Scratch::new("stopped");
+        let key = key();
+        let [one, two] = ["1-r1", "1-r2"].map(|v| scratch.release(v, &key));
+        scratch.fetch(&one).unwrap();
+        // A panic stands for the run being killed: nothing after it happens.
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            add_listed(
+                "python",
+                &scratch.config(),
+                &|_| pack_list::parse(two.listed.as_bytes()),
+                &mut |_, _| {},
+                |_, _, _| panic!("killed"),
+                (Some(&scratch.0), PackageDigest::of(&two.public)),
+            )
+        }));
+        assert!(stopped.is_err());
+        assert_eq!(scratch.fetch(&two).unwrap(), None);
+    }
+
+    #[test]
+    fn an_update_leaves_a_symlinked_config_a_link() {
+        let scratch = Scratch::new("linked");
+        let key = key();
+        let [one, two] = ["1-r1", "1-r2"].map(|v| scratch.release(v, &key));
+        let real = scratch.0.join("real.toml");
+        fs::rename(scratch.config(), &real).unwrap();
+        std::os::unix::fs::symlink(&real, scratch.config()).unwrap();
+        scratch.fetch(&one).unwrap();
+        scratch.fetch(&two).unwrap().unwrap().unwrap();
+        assert!(fs::symlink_metadata(scratch.config()).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(real).unwrap(), scratch.text());
     }
 
     #[test]

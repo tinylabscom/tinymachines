@@ -55,7 +55,8 @@ version and architecture.
 - `package search` always fetches it.
 - The kept copy and its time live under the local state directory.
 
-Only a pack installed from the list is updated. One the owner installed with
+Only a pack installed from the list is updated. A file beside it records that, so one installed
+by an earlier release, even by name, stays until its entry is removed. One the owner installed with
 `package install` or from a file stays as it is, including an official one.
 
 Such a pack is replaced when the list names a **higher** signed
