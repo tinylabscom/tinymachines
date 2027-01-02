@@ -35,7 +35,8 @@ pub(super) fn interpreter(file: &[u8]) -> Option<&[u8]> {
 /// The name is longer than the one it replaces, so it goes at the end of the
 /// file, in a segment of its own: both the kernel and musl read it, and musl
 /// reads it from memory. That segment takes the place of a note, which nothing
-/// reads when a program starts. No other byte moves.
+/// reads when a program starts, in the table of segments. Outside that table no
+/// other byte moves.
 pub(super) fn set_interpreter(file: &mut Vec<u8>, loader: &str) -> Result<(), &'static str> {
     let segments = segments(file).ok_or("not a 64-bit little-endian ELF program")?;
     let named = find(&segments, INTERP).ok_or("it names no loader")?;
@@ -43,8 +44,7 @@ pub(super) fn set_interpreter(file: &mut Vec<u8>, loader: &str) -> Result<(), &'
         .iter()
         .rposition(|segment| segment.kind == LOAD)
         .ok_or("it loads nothing")?;
-    // Loaded segments must stay in order of address.
-    let note = find(&segments[last_load..], NOTE).ok_or("it has no note to replace")?;
+    let note = find(&segments, NOTE).ok_or("it has no note to replace")?;
     let (mut end, mut align) = (0, 1);
     for segment in segments.iter().filter(|segment| segment.kind == LOAD) {
         let after = segment.address.checked_add(segment.memory_len);
@@ -61,10 +61,17 @@ pub(super) fn set_interpreter(file: &mut Vec<u8>, loader: &str) -> Result<(), &'
         .and_then(|page| page.checked_add(offset % align))
         .ok_or("no address is left for the name")?;
     let len = loader.len() as u64 + 1;
+    // Loaded segments must stay in order of address, so the new one goes after
+    // the last: a note before that, as Go links one, moves there first.
+    let last = segments[last_load].at;
+    let spare = note.at.max(last);
     let (named, note) = (named.at, note.at);
     file.extend_from_slice(loader.as_bytes());
     file.push(0);
-    for (at, kind, align) in [(named, INTERP, 1), (note, LOAD, align)] {
+    for (at, kind, align) in [(named, INTERP, 1), (spare, LOAD, align)] {
+        if kind == LOAD && note < last {
+            file[note..last + SEGMENT].rotate_left(SEGMENT);
+        }
         let mut header = Vec::with_capacity(SEGMENT);
         header.extend(kind.to_le_bytes());
         header.extend(READ.to_le_bytes());
