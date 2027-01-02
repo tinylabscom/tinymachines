@@ -110,7 +110,7 @@ signature on its index is not checked when a lock is written, so review what it 
 
 A source is for software you may use but not redistribute. The lock holds each
 download's SHA-256, nothing of it goes to the `mirror`, and its files are not
-changed: `remove` and the loader change do not reach them. The build then also
+changed (entries named `.wh.*` and device nodes are skipped): `remove` and the loader change do not reach them. The build then also
 writes `NAME-ARCH.tinypack-prefix`, the signature without the disk. Publish that
 and the recipe and lock, never the pack.
 

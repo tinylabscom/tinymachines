@@ -483,6 +483,7 @@ fn a_tarball_replaces_nothing_and_stays_inside_the_disk() {
         ("'/vendor'", "'vendor'"),
         ("'/vendor'", "'/vendor/..'"),
         ("'/vendor'", "'/'"),
+        ("'/vendor'", "'/a\"b'"),
         ("https://vendor/arm.tgz", "http://vendor/arm.tgz"),
         ("https://vendor/arm.tgz", "https://vendor/a\"b"),
     ] {

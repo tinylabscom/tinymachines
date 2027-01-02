@@ -84,19 +84,19 @@ impl Source {
         }
     }
 
-    /// An absolute folder below the root, and HTTPS URLs that a lock can hold.
+    /// An absolute folder below the root, and HTTPS URLs, all of which a lock
+    /// can hold.
     fn is_plain(&self) -> bool {
+        let text = |text: &str| {
+            text.bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+        };
         let folder = self.into.strip_prefix('/').is_some_and(|into| {
             into.split('/')
-                .all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains('\0'))
+                .all(|part| !part.is_empty() && part != "." && part != "..")
         });
-        let url = |url: &str| {
-            url.starts_with("https://")
-                && url
-                    .bytes()
-                    .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
-        };
-        folder && url(&self.aarch64) && url(&self.x86_64)
+        let url = |url: &str| url.starts_with("https://") && text(url);
+        folder && text(&self.into) && url(&self.aarch64) && url(&self.x86_64)
     }
 }
 
