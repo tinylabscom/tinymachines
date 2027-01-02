@@ -61,7 +61,7 @@ for the isolated builder toolchain, or `--image` for programs that run on a
 container image's filesystem (PID and IPC support, threads, event and overlay
 filesystem calls, but no user or network namespaces). The profile goes before
 `--arch x86_64`. `just builder` seals the image kernel as the custom base
-`image`, which mounts software disks like `disk-packs`.
+`image` and as `disk-packs`, both of which mount software disks.
 
 **Signed Firecracker base migration:** The listening PID 1 requires a matching
 host that initiates the connections. Old signed bases dial out; signing them

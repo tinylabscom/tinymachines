@@ -347,6 +347,7 @@ first; to stop trusting its publisher, also delete `packs/PUBLISHER-trust.toml`.
 Composing packs also needs the top-level `boot_signing_key` for the new base and
 `[prepared_base_trust]` in that file. `just builder` writes both, and a base named
 `disk-packs`, which is used for a pack that holds a disk when no base is named.
+`disk-packs` runs on the kernel for ordinary programs, with threads and `epoll`.
 A third base, `image`, is for running a command with a container image's filesystem
 as `/`; `package seal` uses it for an
 [image launch record](tools/boot-bundle/REFERENCE.md#development-only-alpine-image-witness).
