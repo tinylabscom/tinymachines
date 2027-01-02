@@ -37,13 +37,7 @@ impl FirecrackerVm<'_> {
             .write_all(&[MAILBOX_ACK])
             .and_then(|()| data.set_nonblocking(true))
             .map_err(|_| ProbeError::new("could not acknowledge mailbox readiness"))?;
-        self.phase = Phase::Mailbox(Mailbox {
-            data,
-            finish,
-            rx: Box::new([0; CHUNK]),
-            pending: 0..0,
-            closed: false,
-        });
+        self.phase = Phase::Mailbox(Mailbox::new(data, finish));
         Ok(())
     }
 
@@ -111,6 +105,27 @@ impl FirecrackerVm<'_> {
 }
 
 impl Mailbox {
+    /// Over a nonblocking `data` stream that has nothing unread.
+    pub(super) fn new(data: UnixStream, finish: UnixStream) -> Self {
+        Self {
+            data,
+            finish,
+            rx: Box::new([0; CHUNK]),
+            pending: 0..0,
+            closed: false,
+        }
+    }
+
+    /// The data stream, blocking, of a mailbox with nothing in it. The finish
+    /// stream is dropped: a save ends it anyway.
+    pub(super) fn into_idle_data(mut self) -> io::Result<UnixStream> {
+        if !self.pending.is_empty() || self.closed {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        require_idle(&mut self.data)?;
+        Ok(self.data)
+    }
+
     pub(super) fn finish(self, deadline: Instant) -> io::Result<()> {
         if !self.pending.is_empty() || self.closed {
             return Err(io::ErrorKind::InvalidData.into());
