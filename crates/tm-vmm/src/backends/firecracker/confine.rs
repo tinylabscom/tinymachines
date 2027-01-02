@@ -209,9 +209,9 @@ fn setup(
     payload: Payload,
     report_fd: RawFd,
     policy_fd: Option<RawFd>,
-) -> Command {
+) -> io::Result<Command> {
     let descriptor = |fd: Option<RawFd>| fd.map_or_else(|| "-".into(), |fd| fd.to_string());
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::command(program)?;
     cmd.env_clear()
         .current_dir("/")
         .stdin(Stdio::null())
@@ -229,7 +229,7 @@ fn setup(
     if !matches!(payload, Payload::Readiness) {
         vmm_args(cmd.arg("/vm/firecracker"), payload);
     }
-    cmd
+    Ok(cmd)
 }
 
 fn vmm_args(cmd: &mut Command, payload: Payload) {
@@ -287,7 +287,7 @@ pub(super) fn launch(program: &Path, state: &StateDir, payload: Payload) -> io::
     }
     let ((launcher, guardian), baseline) = super::retry_exec(|| {
         let policy = bpf.as_ref().map(AsRawFd::as_raw_fd);
-        let mut cmd = setup(program, state, payload, fds[0], policy);
+        let mut cmd = setup(program, state, payload, fds[0], policy)?;
         if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
             // Only the setup process sees it: the payload gets no environment.
             cmd.env("LLVM_PROFILE_FILE", profile);
@@ -658,7 +658,7 @@ mod tests {
         state.write("extra", 0o400, &[]).unwrap();
         fs::write(state.path.join("unlisted"), []).unwrap();
         assert!(state.write("unlisted", 0o400, &[]).is_err());
-        let cmd = setup(Path::new(SELF), &state, Payload::Firecracker, 7, Some(8));
+        let cmd = setup(Path::new(SELF), &state, Payload::Firecracker, 7, Some(8)).unwrap();
         assert_eq!(cmd.get_program(), SELF);
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
         // Only the members that were written through the state, and no drive.

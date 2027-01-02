@@ -140,7 +140,7 @@ mod unix {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::process::CommandExt;
     use std::path::Path;
-    use std::process::{Command as Process, Stdio};
+    use std::process::Stdio;
 
     use serde_json::{Value, json};
     use tm_client::{
@@ -232,7 +232,7 @@ mod unix {
 
     /// Spawn the owner outside this terminal's process group and relay its first report.
     pub(super) fn start(launch: &Launch, output: Output) -> Result<(), Error> {
-        let mut owner = Process::new(std::env::current_exe()?)
+        let mut owner = tm_client::command(std::env::current_exe()?)?
             .args(["--json", "machine", "supervise"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -8,7 +8,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use std::{fmt, fs, io, thread};
@@ -87,7 +87,7 @@ impl Janitor {
         name: &Path,
         evidence: &Path,
     ) -> io::Result<Self> {
-        let mut command = Command::new(program);
+        let mut command = tm_runtime::launch::command(program)?;
         command
             .arg(WARM_JANITOR_ARG)
             .args([&endpoint.0, name, evidence])

@@ -22,6 +22,7 @@ pub use cold::serve_mailbox;
 pub use cold::{ColdRun, ExecutionPlan, FirecrackerSandbox, LocalBackend, LocalPolicy};
 pub use error::{ColdFailure, ColdRunError, Refusal, VerifyLaunchError};
 pub use messages::{RunMessage, RunMessages, run_messages};
+pub use tm_vmm::command;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub use warm::{LentVm, WaitingVm, WarmHost};
 pub use warm::{WARM_JANITOR_ARG, WarmStart, run_warm_janitor};
