@@ -31,11 +31,27 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 gh release download "$tag" -R "$repo" -D "$work" -p 'tinymachine-*'
+programs=
 for target in aarch64-macos x86_64-linux aarch64-linux x86_64-linux-fips aarch64-linux-fips; do
+    programs="$programs tinymachine-$target"
+done
+for file in "$work"/*; do
+    case "$programs " in
+    *" ${file##*/} "*) ;;
+    *) fail "the draft holds ${file##*/}, which the workflow does not make" ;;
+    esac
+done
+for program in $programs; do
+    sum=$(shasum -a 256 "$work/$program")
     # A Mac file signed by an earlier run fails here: delete the draft and build again.
-    gh attestation verify "$work/tinymachine-$target" --repo "$repo" \
-        --signer-workflow "$repo/.github/workflows/release.yml" --source-ref refs/heads/main ||
-        fail "tinymachine-$target was not built by the release workflow on main"
+    # The names are those the attestation gives this file's digest.
+    names=$(gh attestation verify "$work/$program" --repo "$repo" \
+        --signer-workflow "$repo/.github/workflows/release.yml" --source-ref refs/heads/main \
+        --source-digest "$built" --format json \
+        --jq ".[].verificationResult.statement.subject[] | select(.digest.sha256 == \"${sum%% *}\") | .name") ||
+        fail "$program was not built by the release workflow from $built"
+    # Whole lines: a -fips file's name starts with the plain one's.
+    echo "$names" | grep -qx "$program" || fail "$program is attested as another file"
 done
 
 mac=$work/tinymachine-aarch64-macos
@@ -52,6 +68,7 @@ case $result in
 esac
 
 sh "$tools/stamp.sh" "${tag#v}" "$work" >"$work/install.sh"
-(cd "$work" && shasum -a 256 tinymachine-* >SHA256SUMS)
+# shellcheck disable=SC2086 # the five names, and nothing else
+(cd "$work" && shasum -a 256 $programs >SHA256SUMS)
 gh release upload "$tag" -R "$repo" --clobber "$mac" "$work/install.sh" "$work/SHA256SUMS"
 echo "Check the draft $tag, then publish it."

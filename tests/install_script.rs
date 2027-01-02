@@ -455,7 +455,7 @@ fn finishing(name: &str) -> Result<Sandbox, Box<dyn std::error::Error>> {
              'release view') echo \"${DRAFT:-true} abc123\" ;;\n\
              'release download') while [ $# -gt 1 ]; do [ \"$1\" = -D ] && to=$2; shift; done\n\
              cp \"$SERVE\"/tinymachine-* \"$to\" ;;\n\
-             'attestation verify') exit \"${ATTEST:-0}\" ;;\n\
+             'attestation verify') echo \"${SUBJECT:-${3##*/}}\"; exit \"${ATTEST:-0}\" ;;\n\
              'release upload') shift 2; mkdir -p \"$SERVE/../uploaded\"\n\
              for file; do [ -f \"$file\" ] && cp \"$file\" \"$SERVE/../uploaded\"; done ;;\n\
              esac",
@@ -514,7 +514,10 @@ fn finishes_a_draft() -> Test {
     let digest = digest.split(' ').next().ok_or("no digest")?;
     assert!(sums.contains(digest));
     assert!(fs::read_to_string(uploaded.join("install.sh"))?.contains(digest));
-    assert_eq!(sandbox.log().matches("gh attestation verify").count(), 5);
+    let log = sandbox.log();
+    assert_eq!(log.matches("gh attestation verify").count(), 5);
+    // Only the draft's own build: no older program passes.
+    assert_eq!(log.matches("--source-digest abc123").count(), 5);
     assert!(!sandbox.log().contains("release edit"));
     Ok(())
 }
@@ -526,6 +529,12 @@ fn uploads_nothing_when_anything_is_wrong() -> Test {
         ("finish-attestation", ("ATTEST", "1"), "not built by"),
         ("finish-notary", ("NOTARY", "Invalid"), "notar"),
         ("finish-checkout", ("HEAD", "def456"), "check out abc123"),
+        // Attested, but as another platform's program.
+        (
+            "finish-swapped",
+            ("SUBJECT", "tinymachine-x86_64-linux"),
+            "attested as",
+        ),
     ] {
         let sandbox = finishing(name)?;
         let output = sandbox.finish(&[wrong])?;
@@ -533,5 +542,20 @@ fn uploads_nothing_when_anything_is_wrong() -> Test {
         assert!(text(&output).contains(said), "{name}: {}", text(&output));
         assert!(!sandbox.log().contains("release upload"), "{name}");
     }
+    Ok(())
+}
+
+#[test]
+fn an_extra_program_blocks_the_release() -> Test {
+    let sandbox = finishing("finish-extra")?;
+    fs::write(sandbox.root.join("release/tinymachine-extra"), "x")?;
+    let output = sandbox.finish(&[])?;
+    assert!(!output.status.success());
+    assert!(
+        text(&output).contains("tinymachine-extra"),
+        "{}",
+        text(&output)
+    );
+    assert!(!sandbox.log().contains("release upload"));
     Ok(())
 }
