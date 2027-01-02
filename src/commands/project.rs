@@ -157,9 +157,11 @@ pub(super) fn run(
     config: Option<PathBuf>,
     packs: &Packs,
     memory_mib: Option<NonZeroU32>,
+    model_credential: Option<PathBuf>,
     input: Option<&Path>,
     output: Output,
 ) -> Result<(), Error> {
+    check_model_credential(model_credential.as_deref())?;
     announce(
         &format!("Building {} from source", project.display()),
         output,
@@ -183,7 +185,9 @@ pub(super) fn run(
     refuse_unused_memory(memory_mib, &built.machine)?;
     launch_built(
         |dir| kept(built.machine, dir),
-        built.model_credential,
+        model_credential
+            .or(built.model_credential)
+            .or_else(|| environment_model_credential(packs)),
         &config,
         input,
         output,
@@ -196,9 +200,12 @@ pub(super) fn run_words(
     config: Option<PathBuf>,
     packs: &Packs,
     memory_mib: Option<NonZeroU32>,
+    model_credential: Option<PathBuf>,
     input: Option<&Path>,
     output: Output,
 ) -> Result<(), Error> {
+    let model_credential = model_credential.or_else(|| environment_model_credential(packs));
+    check_model_credential(model_credential.as_deref())?;
     if config.is_none() && !packs.packs.is_empty() {
         set_up()?;
     }
@@ -222,7 +229,26 @@ pub(super) fn run_words(
         },
     )?;
     refuse_unused_memory(memory_mib, &built)?;
-    launch_built(|dir| kept(built, dir), None, &config, input, output)
+    launch_built(
+        |dir| kept(built, dir),
+        model_credential,
+        &config,
+        input,
+        output,
+    )
+}
+
+/// `TINYMACHINES_MODEL_CREDENTIAL`, which a run gets only when it names a pack.
+fn environment_model_credential(packs: &Packs) -> Option<PathBuf> {
+    std::env::var_os("TINYMACHINES_MODEL_CREDENTIAL")
+        .filter(|path| !packs.packs.is_empty() && !path.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Refuse a bad key file before anything is downloaded, built or trusted.
+fn check_model_credential(path: Option<&Path>) -> Result<(), Error> {
+    path.map(ModelGrant::anthropic).transpose()?;
+    Ok(())
 }
 
 /// A machine without a software disk boots one size only.
