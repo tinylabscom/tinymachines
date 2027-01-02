@@ -47,6 +47,14 @@ bash tools/boot-bundle/build-kernel.sh \
 bash tools/boot-bundle/build-initramfs.sh target/boot-kernel target/boot-mailbox
 ```
 
+A volume's first launch also appends `format.cpio`, which holds only `mke2fs`,
+built from the source pinned as `e2fsprogs` in `tools/pins.txt`:
+
+```sh
+bash tools/boot-bundle/build-format.sh \
+  target/boot-kernel "e2fsprogs-$e2fsprogs_version.tar.xz" target/boot-format
+```
+
 The same arm64 guest boots under HVF and Firecracker. A host that connects to
 the guest puts `TM_HOST_CONNECTS=1` on the kernel command line, as the Linux
 host does; without it the guest dials the host, as HVF expects.

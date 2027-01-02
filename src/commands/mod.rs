@@ -36,8 +36,16 @@ Advanced commands:
 
 Run `tinymachine <COMMAND> --help` for a command's options.";
 
+/// The installer tells a FIPS install by this suffix.
+const VERSION: &str = if cfg!(feature = "fips") {
+    concat!(env!("CARGO_PKG_VERSION"), " (fips)")
+} else {
+    env!("CARGO_PKG_VERSION")
+};
+
 #[derive(Parser)]
 #[command(
+    version = VERSION,
     about = "Build, run and check signed machines",
     after_help = ADVANCED,
     disable_help_subcommand = true

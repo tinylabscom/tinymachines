@@ -1,0 +1,10 @@
+
+Third-party software linked into tinymachine
+{{#each licenses}}
+
+================================================================================
+{{{name}}}, used by:{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{/each}}
+
+{{{text}}}
+{{/each}}

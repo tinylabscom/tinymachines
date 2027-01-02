@@ -85,6 +85,15 @@ random bytes and the time as big-endian 64-bit nanoseconds since 1970. Every
 guest restored from one snapshot has the same random state and clock, so PID 1
 reseeds the kernel with them, sets the clock, and answers `TMSEEDED`. The host
 sends no part of the app, nor `TMBOOT02`, before that answer. A guest without this step refuses the message and closes the stream.
+While a guest is idle, the host can save it as it runs. It sends the envelope
+length `0xffffffff` in place of a message. PID 1 stops every other process,
+listens on **4051** again and answers `TMHELD01`. From then the closed
+connection is a save, not a lost host. The original and every restored copy
+accept a new 4051 connection, then 4050, and read `TMBACK01` (the original,
+answered `TMBACKOK`) or `TMSEED01` with its bytes as above (a copy, answered
+`TMSEEDED`). Only then do the stopped processes continue, so none runs in a copy
+on the original's random state.
+
 The host supplies the overall deadline. This is not a generic guest execution
 service. Building it is not evidence
 that a native launch or readiness exchange has run.
@@ -232,6 +241,16 @@ workspace tests on Linux. Both build the init and relay with AddressSanitizer an
 UndefinedBehaviorSanitizer; the guest apps are static and unchecked.
 Neither test exercises the actual virtio-vsock device, signed bundle admission,
 or a hypervisor.
+
+## Volume message
+
+Before the app (and after any `TMSEED01`), a host that attached volume disks
+sends `TMVOLS01`, a count of 1 to 8, and for each volume: the disk's index
+(`/dev/vda` is 0), `1` to format it or `0`, the path's length, the path below
+`/data`, and its 64-byte key. The guest opens each disk with dm-crypt
+(AES-256-XTS, 4096-byte sectors), formats only when told to with the `/mke2fs`
+that `format.cpio` adds, mounts it `nosuid,nodev`, and answers `TMVOLSOK`. Any
+failure ends the machine. The volumes are unmounted before the reset.
 
 ## Native mailbox transport witness
 
