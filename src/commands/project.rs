@@ -112,10 +112,6 @@ pub(super) fn fetch_project_packs(
         return fetch_packs(named, keys, config, output);
     }
     let asked = project_packs(project)?;
-    // A project cannot enrol a publisher, so a URL is for the command line only.
-    if asked.iter().any(|pack| pack.contains("://")) {
-        return Err("a project names installed or published packs; give a URL to --pack".into());
-    }
     fetch_packs(&asked, keys, config, output)?;
     Ok(Vec::new())
 }
@@ -538,28 +534,11 @@ mod tests {
         }
     }
 
-    /// A terminal where `typed` is waiting to be read.
-    struct Typed(&'static [u8], Vec<u8>);
-
-    impl io::Read for Typed {
-        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
-            io::Read::read(&mut self.0, into)
-        }
-    }
-
-    impl io::Write for Typed {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.1.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
+    #[cfg(unix)]
     #[test]
     fn only_a_yes_trusts_a_publisher() {
+        use std::{io::Write as _, net::Shutdown, os::unix::net::UnixStream};
+
         let asked = unknown();
         for (typed, trusted) in [
             ("y\n", true),
@@ -570,13 +549,17 @@ mod tests {
             ("yep\n", false),
             ("", false),
         ] {
-            let mut terminal = Typed(typed.as_bytes(), Vec::new());
+            // Two ends of a socket stand in for the terminal and the person.
+            let (mut terminal, mut person) = UnixStream::pair().unwrap();
+            person.write_all(typed.as_bytes()).unwrap();
+            person.shutdown(Shutdown::Write).unwrap();
             assert_eq!(
                 question(&mut terminal, &asked).unwrap(),
                 trusted,
                 "{typed:?}"
             );
-            let shown = String::from_utf8(terminal.1).unwrap();
+            drop(terminal);
+            let shown = io::read_to_string(person).unwrap();
             assert!(shown.contains("\"someone\", pack tools 2"), "{shown}");
             assert!(shown.contains(&asked.key_id.to_string()), "{shown}");
         }

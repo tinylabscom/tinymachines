@@ -107,6 +107,7 @@ Scenario: a project cannot name a pack by URL
   And I replace "entrypoint = " with "packs = ['https://example.invalid/x.tinypack']\nentrypoint = " in "hello/tinymachine.toml"
   When I run "build hello --config owner/owner-build.toml"
   Then it is refused
+  And the output contains "packs must contain build-time selectors"
 
 Scenario: a build or a seal with a pack nobody has is refused
   Given an owner config for a "x86_64" base
