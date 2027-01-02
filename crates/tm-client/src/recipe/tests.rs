@@ -349,6 +349,50 @@ fn a_recipe_with_a_mistake_is_refused() {
 }
 
 #[test]
+fn a_recipe_takes_from_community_only_if_it_says_so() {
+    let bench = Bench::new();
+    for arch in GuestArch::ALL {
+        let mut files = bench.files.borrow_mut();
+        let community = MAIN.replace("/main", "/community");
+        files.insert(
+            format!("{community}/{arch}/APKINDEX.tar.gz"),
+            package(&[("APKINDEX", b"P:extra\nV:1-r0\nD:tool\n")]),
+        );
+        files.insert(
+            format!("{community}/{arch}/extra-1-r0.apk"),
+            package(&[("usr/bin/extra", b"from community")]),
+        );
+    }
+    let wants = RECIPE.replace("['tool']", "['extra']");
+    bench.recipe(&wants);
+    bench.refused(LockUse::Keep, "no package provides extra");
+    bench.recipe(&format!("community = true\n{wants}"));
+    let first = bench.build(LockUse::Keep).unwrap();
+    assert!(holds(&first[0], b"from community") && holds(&first[0], b"old tool"));
+    let lock = bench.lock().unwrap();
+    assert!(lock.contains("\"community/extra-1-r0.apk\""), "{lock}");
+    assert!(lock.contains("\"tool-1-r0.apk\""), "{lock}");
+    assert_eq!(bench.build(LockUse::Check).unwrap(), first);
+    // The lock belongs to a recipe that reads community.
+    bench.recipe(&wants);
+    bench.refused(LockUse::Check, "--update");
+}
+
+#[test]
+fn a_note_before_the_loaded_segments_moves_after_them() {
+    // As Go links a program.
+    let mut old = program("/lib/old");
+    let (note, load) = (64 + 2 * 56, 64 + 56);
+    old[load..note + 56].rotate_left(56);
+    let mut new = old.clone();
+    elf::set_interpreter(&mut new, "/software/tool/lib/new").unwrap();
+    assert_eq!(elf::interpreter(&new), Some(&b"/software/tool/lib/new"[..]));
+    // The segment that was loaded is first still, and the name's comes after it.
+    assert_eq!(new[load..load + 56], old[note..note + 56]);
+    assert_eq!(new[note], 1);
+}
+
+#[test]
 fn a_license_from_outside_the_recipes_folder_is_refused() {
     let bench = Bench::new();
     let secret = Scratch(bench.dir.0.with_extension("secret"));
