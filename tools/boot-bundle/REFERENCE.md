@@ -94,6 +94,10 @@ answered `TMBACKOK`) or `TMSEED01` with its bytes as above (a copy, answered
 `TMSEEDED`). Only then do the stopped processes continue, so none runs in a copy
 on the original's random state.
 
+That is Firecracker, where the host connects. A guest that dials out (HVF) keeps
+its one stream through a save: it answers `TMHELD01` and reads `TMBACK01` or
+`TMSEED01` on the same connection, and neither side reconnects.
+
 The host supplies the overall deadline. This is not a generic guest execution
 service. Building it is not evidence
 that a native launch or readiness exchange has run.
