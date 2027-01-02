@@ -144,6 +144,29 @@ impl Worker {
     }
 }
 
+impl Worker {
+    /// Start a worker that runs a copy of the guest `snapshot` was saved from,
+    /// which has its app already. Returns once the copy has new random state.
+    #[expect(dead_code, reason = "the clone request is not built yet")]
+    pub(crate) fn copy_from(
+        program: &Path,
+        inputs: &BootInputs<'_>,
+        snapshot: &Snapshot<'_>,
+    ) -> io::Result<Self> {
+        let files = [software_file(inputs), Some(Disk::Software(snapshot.file))];
+        let mut worker = Self::spawn(program, files, false)?;
+        // Reading the saved memory grows with its size.
+        worker.wire.set_read_timeout(None)?;
+        worker.wire.write_all(&[COPY])?;
+        write_guest(&mut worker.wire, inputs)?;
+        worker.wire.write_all(snapshot.digest)?;
+        write_disks(&mut worker.wire, inputs)?;
+        read_ack(&mut worker.wire)?;
+        worker.wire.set_read_timeout(Some(IO_TIMEOUT))?;
+        Ok(worker)
+    }
+}
+
 /// Run one builder job in a confined worker and return its unverified result.
 /// Success means the worker also confirmed the guest was shut down.
 ///
@@ -274,7 +297,7 @@ fn run_session(
     let kind = read_byte(&mut input)?;
     let protocol = match kind {
         BUILD => return build(input, output, inherited),
-        SNAPSHOT | RESTORE => read_protocol(&mut input)?,
+        SNAPSHOT | RESTORE | COPY => read_protocol(&mut input)?,
         protocol => read_protocol(&mut [protocol].as_slice())?,
     };
     let count = usize::from(read_byte(&mut input)?);
@@ -284,6 +307,19 @@ fn run_session(
     let mut memory_mib = [0; 4];
     input.read_exact(&mut memory_mib)?;
     let memory_mib = u32::from_be_bytes(memory_mib);
+    if kind == COPY {
+        let digest = read_digest(&mut input)?;
+        let disks = read_disks(&mut input, count, &inherited)?;
+        let file = inherited(SAVED, false)?;
+        let snapshot = Snapshot {
+            file: &file,
+            digest: &digest,
+            hash: crate::disk::hash,
+        };
+        let vm = CheckedSnapshot::open(&snapshot, count, memory_mib)
+            .and_then(|saved| saved.carry_on(software(&disks)));
+        return serve(vm.map_err(io::Error::other)?, input, output);
+    }
     if kind == RESTORE {
         let digest = read_digest(&mut input)?;
         let app_digest = read_digest(&mut input)?;

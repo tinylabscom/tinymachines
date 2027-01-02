@@ -100,6 +100,8 @@ pub struct HvfVm<'a> {
     pub(super) device: BootVsock<'a>,
     pub(super) blocks: Vec<BuilderBlock<'a>>,
     phase: Phase,
+    /// A copy arrives with its mailbox running, and its owner still begins it.
+    carried: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -127,6 +129,9 @@ impl HvfVm<'_> {
     /// # Errors
     /// Requires a successful `wait_ready` and no prior transition to mailbox mode.
     pub fn begin_mailbox(&mut self) -> Result<(), ProbeError> {
+        if std::mem::take(&mut self.carried) && self.phase == Phase::Mailbox {
+            return Ok(());
+        }
         if self.phase != Phase::Ready {
             return Err(failure("mailbox requires observed boot readiness"));
         }
@@ -327,6 +332,7 @@ impl VmBackend for Hvf {
             device,
             blocks,
             phase: Phase::Boot,
+            carried: false,
         })
     }
 
@@ -396,6 +402,7 @@ impl CheckedSnapshot {
             device,
             blocks,
             phase: Phase::Mailbox,
+            carried: true,
         };
         let seed = [
             &b"TMSEED01"[..],

@@ -28,6 +28,9 @@ impl FirecrackerVm<'_> {
     /// # Errors
     /// Requires a ready mailbox VM and a writable boot stream.
     pub fn begin_mailbox(&mut self) -> Result<(), ProbeError> {
+        if std::mem::take(&mut self.carried) && matches!(self.phase, Phase::Mailbox(_)) {
+            return Ok(());
+        }
         let phase = std::mem::replace(&mut self.phase, Phase::Failed);
         let Phase::Ready { mut data, finish } = phase else {
             self.phase = phase;

@@ -149,6 +149,10 @@ fn a_damaged_snapshot_or_an_unknown_session_never_reaches_native_start() -> io::
     frame.extend_from_slice(&crate::disk::hash(b"what was saved"));
     frame.extend_from_slice(&crate::disk::hash(b"app"));
     refused(&frame, &|| File::open(&path));
+    // The same for a copy of a running guest, which is sent no app.
+    let mut frame = [&[COPY, 0, 0][..], &MEMORY].concat();
+    frame.extend_from_slice(&crate::disk::hash(b"what was saved"));
+    refused(&frame, &|| File::open(&path));
     std::fs::remove_file(&path)
 }
 

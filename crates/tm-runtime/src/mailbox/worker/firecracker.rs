@@ -47,6 +47,28 @@ impl Worker {
         inputs: &BootInputs<'_>,
         snapshot: &Snapshot<'_>,
     ) -> io::Result<Self> {
+        Self::saved(RESTORE, program, vmm, inputs, snapshot)
+    }
+
+    /// Start a worker that runs a copy of the guest `snapshot` was saved from,
+    /// which has its app already. Returns once the copy has new random state.
+    #[expect(dead_code, reason = "the clone request is not built yet")]
+    pub(crate) fn copy_from(
+        program: &Path,
+        vmm: &Firecracker,
+        inputs: &BootInputs<'_>,
+        snapshot: &Snapshot<'_>,
+    ) -> io::Result<Self> {
+        Self::saved(COPY, program, vmm, inputs, snapshot)
+    }
+
+    fn saved(
+        session: u8,
+        program: &Path,
+        vmm: &Firecracker,
+        inputs: &BootInputs<'_>,
+        snapshot: &Snapshot<'_>,
+    ) -> io::Result<Self> {
         // The one sandbox that can carry on from a saved guest, and the worker's.
         if vmm.sandbox() != FirecrackerSandbox::Namespaces {
             return Err(invalid());
@@ -85,13 +107,18 @@ impl Worker {
                 .map(|disk| disk.file.as_fd()),
         );
         send_with_files(wire, HELLO, &files)?;
-        wire.write_all(&[RESTORE, protocol_byte(inputs.protocol)?])?;
+        wire.write_all(&[session, protocol_byte(inputs.protocol)?])?;
         wire.write_all(&inputs.memory_mib.to_be_bytes())?;
         wire.write_all(snapshot.digest)?;
         wire.write_all(inputs.application_digest)?;
         write_field(wire, vmm.program())?;
         write_field(wire, vmm.state_root().as_os_str().as_bytes())?;
+        // A copy is running by the time it answers, which grows with its memory.
+        if session == COPY {
+            wire.set_read_timeout(None)?;
+        }
         read_ack(wire)?;
+        wire.set_read_timeout(Some(IO_TIMEOUT))?;
         Ok(worker)
     }
 }
@@ -122,7 +149,8 @@ fn restore(
     file: &File,
     disk: Option<File>,
 ) -> io::Result<()> {
-    if read_byte(&mut input)? != RESTORE {
+    let session = read_byte(&mut input)?;
+    if session != RESTORE && session != COPY {
         return Err(invalid());
     }
     let protocol = read_protocol(&mut input)?;
@@ -137,9 +165,19 @@ fn restore(
         digest: &digest,
         hash: crate::disk::hash,
     };
-    let waiting = Firecracker::new(program, OsStr::from_bytes(&root).into())
+    let mut vmm = Firecracker::new(program, OsStr::from_bytes(&root).into());
+    if session == COPY {
+        // So that a copy can be copied in turn.
+        vmm = vmm.saveable();
+    }
+    let waiting = vmm
         .wait_from(protocol, disk, u32::from_be_bytes(memory_mib), &snapshot)
         .map_err(io::Error::other)?;
+    if session == COPY {
+        // Its app is in its memory, so it gets no other.
+        let vm = waiting.carry_on().map_err(io::Error::other)?;
+        return serve(vm, input, output);
+    }
     output.write_all(&[0])?;
     // Until an app comes, this process holds a paused VM and waits. Its owner
     // going away ends the wait, and with it the VM and its files.
@@ -169,7 +207,8 @@ mod tests {
         };
         let whole = frame(&[RESTORE, 1], b"program");
         for bad in [
-            &frame(&[RESTORE + 1, 1], b"program")[..],
+            &frame(&[RESTORE + 2, 1], b"program")[..],
+            &frame(&[COPY, 1], b"program"),
             &frame(&[RESTORE, 9], b"program"),
             &whole[..whole.len() - 1],
             &whole,

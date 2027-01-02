@@ -162,6 +162,7 @@ impl WaitingFirecracker {
             app,
             phase: Phase::Boot(Box::new(self.state), ApplicationGate::Verify),
             kept: None,
+            carried: false,
         })
     }
 
@@ -203,6 +204,7 @@ impl WaitingFirecracker {
             },
             phase: Phase::Mailbox(Mailbox::new(data, finish)),
             kept: Some(Box::new(self.state)),
+            carried: true,
         })
     }
 }
