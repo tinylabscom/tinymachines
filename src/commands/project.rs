@@ -241,23 +241,32 @@ pub(super) fn run_words(
     fetch_packs(&packs.packs, &config, output)?;
     refuse_early(words, env, &config, packs)?;
     let shown = Path::new(&words[0]).display();
-    announce(&format!("Sealing {shown}"), output);
     let input = input.map(read_input).transpose()?;
     let names = packs.add(&config, output)?;
     let key = app_signing_key()?;
-    let built = Client::local().seal_program(
-        Program::Words { words, env },
-        &config,
-        ProgramSelection {
-            packs: &names,
-            app_signing_key: Some(&key),
-            memory_mib,
-            ..ProgramSelection::default()
-        },
-    )?;
-    refuse_unused_memory(memory_mib, &built)?;
+    let selection = ProgramSelection {
+        packs: &names,
+        app_signing_key: Some(&key),
+        memory_mib,
+        ..ProgramSelection::default()
+    };
+    let dir = developer_dir()?;
+    let last = Client::local().kept_program((words, env), &config, &selection, &dir)?;
+    // Sealing and writing a pack's disk takes far longer than a launch.
+    let (machine, in_use) = match last.reuse()? {
+        Some((machine, in_use)) => (machine, Some(in_use)),
+        None => {
+            announce(&format!("Sealing {shown}"), output);
+            let built =
+                Client::local().seal_program(Program::Words { words, env }, &config, selection)?;
+            refuse_unused_memory(memory_mib, &built)?;
+            let (machine, in_use) = kept(built, &dir)?;
+            last.remember(&machine);
+            (machine, in_use)
+        }
+    };
     launch_built(
-        |dir| kept(built, dir),
+        |_| Ok((machine, in_use)),
         model_credential,
         true,
         &config,

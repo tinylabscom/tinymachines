@@ -467,6 +467,14 @@ Scenario: a script runs with a pack file in one command
   And the output contains "attempt"
   When I run "audit operations"
   Then the output contains "${publisher}"
+  When I run "machine run --config owner/owner-build.toml --pack tools.tinypack --key owner/pack-signer/state/keys/app.public -- script"
+  Then it is refused
+  And the output does not contain "Sealing script"
+  And the output contains "attempt"
+  Given a file "script" containing "#!/bin/dash"
+  When I run "machine run --config owner/owner-build.toml --pack tools.tinypack --key owner/pack-signer/state/keys/app.public -- script"
+  Then it is refused
+  And the output contains "Sealing script"
 
 Scenario: what a script run cannot take is refused before anything is installed
   Given an owner config for a "${arch}" base

@@ -8,15 +8,12 @@ use tm_oci::Image;
 use tm_runtime::disk::Tree;
 use tm_runtime::input::{check_pack, pack_claims};
 
+use crate::kept::{self, Kept, replace};
 use crate::local::{LocalTree, chosen_home, enroll_own, invalid, keep, own_key, root_in};
 use crate::{
     BuildEvidenceError, Client, GuestArch, GuestTarget, ImageRoot, MachineFile, PackContents,
     PackSeal, PackageDigest, Program, ProgramSelection, TrustSource,
 };
-use record::{Kept, replace};
-
-mod record;
-
 /// The publisher name of the images this user pulled.
 const PUBLISHER: &str = "local-image";
 /// The guest finds an image's disk by this name.
@@ -55,19 +52,20 @@ impl Client {
         // Another run of this image waits here, then finds what this one made.
         let turn = File::open(&image.disk).map_err(BuildEvidenceError::Image)?;
         turn.lock().map_err(BuildEvidenceError::Image)?;
-        let kept = Kept::beside(&image.disk);
+        let pack = image.disk.with_file_name("root.tinypack");
+        let kept = Kept {
+            record: image.disk.with_file_name("machine.json"),
+            pack: Some(pack.clone()),
+        };
         // The record keeps paths, which the next run may read from elsewhere.
         let owner_config = fs::canonicalize(owner_config).map_err(BuildEvidenceError::Io)?;
         // Read before building, so that a change made meanwhile builds again.
-        let inputs = record::inputs(image, &owner_config, [&key, &app_key])
-            .map_err(BuildEvidenceError::Io)?;
-        if let Some(machine) = kept.reuse(inputs) {
-            tm_build::check_image_base(&owner_config)?;
-            let in_use = File::open(&machine.archive).map_err(BuildEvidenceError::Image)?;
-            in_use.lock_shared().map_err(BuildEvidenceError::Image)?;
-            return Ok((machine, in_use));
+        let inputs =
+            image_inputs(image, &owner_config, [&key, &app_key]).map_err(BuildEvidenceError::Io)?;
+        if let Some(reused) = kept.reuse(&owner_config, inputs)? {
+            return Ok(reused);
         }
-        let archive = kept.pack.clone();
+        let archive = pack;
         let key_id = PackageDigest::of(signer.public_key().as_slice());
         let pin = self.signed_disk(&image.disk, &archive, &key, key_id)?;
         let sealed = tm_build::seal_program(
@@ -154,6 +152,14 @@ impl Client {
     }
 }
 
+fn image_inputs(image: &Image, config: &Path, keys: [&[u8]; 2]) -> io::Result<PackageDigest> {
+    kept::inputs(
+        config,
+        &[&image.disk],
+        &[image.digest.as_bytes(), &image.record, keys[0], keys[1]],
+    )
+}
+
 /// The guest of this host.
 pub(crate) fn host() -> Result<GuestArch, BuildEvidenceError> {
     GuestArch::ALL
@@ -222,7 +228,7 @@ fn changed(archive: &Path) -> BuildEvidenceError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
 
@@ -231,7 +237,7 @@ mod tests {
     use crate::packs::tests::cpio;
 
     /// A user's directory: a base `image` signed by `boot.key`, and no packs.
-    struct Home(PathBuf, PackageDigest);
+    pub(crate) struct Home(pub(crate) PathBuf, pub(crate) PackageDigest);
 
     impl Drop for Home {
         fn drop(&mut self) {
@@ -240,7 +246,7 @@ mod tests {
     }
 
     impl Home {
-        fn new(label: &str) -> Self {
+        pub(crate) fn new(label: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("tm-image-{}-{label}", std::process::id()));
             private_dir(&dir).unwrap();
             let key = tm_keys::generate().unwrap();
@@ -376,7 +382,7 @@ mod tests {
         let keys = ["image", "app"]
             .map(|name| fs::read(home.0.join(format!("state/keys/{name}.pkcs8"))).unwrap());
         let config = fs::canonicalize(home.0.join("owner.toml")).unwrap();
-        let inputs = record::inputs(&image, &config, [&keys[0], &keys[1]]).unwrap();
+        let inputs = image_inputs(&image, &config, [&keys[0], &keys[1]]).unwrap();
         let path = first.archive.with_file_name("machine.json");
         let mut record: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

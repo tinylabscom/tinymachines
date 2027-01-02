@@ -1209,6 +1209,30 @@ pub fn check_image_base(owner_config: &Path) -> Result<(), BuildEvidenceError> {
     .map(drop)
 }
 
+/// Refuse the base of `owner_config` that `pin` names if it is no longer trusted
+/// now, for a kept machine that was composed on it.
+///
+/// # Errors
+/// Refuses a base the configuration no longer names, and one that does not verify.
+pub fn check_base(owner_config: &Path, pin: PackageDigest) -> Result<(), BuildEvidenceError> {
+    let root = owner_config.parent().ok_or(BuildEvidenceError::Manifest)?;
+    let owner: OwnerConfig = read_toml(owner_config)?;
+    // A named base first, as `launch_trust` looks them up.
+    let default = (
+        owner.workload_base_pin,
+        &owner.workload_base,
+        &owner.workload_base_trust,
+    );
+    let (_, archive, trust) = owner
+        .custom_bases
+        .values()
+        .map(|base| (base.pin, &base.archive, &base.trust))
+        .chain([default])
+        .find(|(own, ..)| *own == pin)
+        .ok_or(BuildEvidenceError::BaseUnavailable)?;
+    verified_base(root, archive, trust, &GuestArch::ALL, unix_now()?).map(drop)
+}
+
 /// Verify the operator's selected base, signing key and packs.
 #[allow(clippy::too_many_arguments)]
 fn select(

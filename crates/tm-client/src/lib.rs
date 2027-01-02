@@ -24,6 +24,8 @@ pub use tm_keys::{
 mod image;
 #[cfg(unix)]
 mod ipc;
+#[cfg(unix)]
+mod kept;
 pub mod local;
 #[cfg(unix)]
 mod managed;
@@ -44,6 +46,8 @@ mod transient;
 mod volumes;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod warm;
+#[cfg(unix)]
+pub use kept::KeptProgram;
 #[cfg(unix)]
 pub use managed::{LogChunk, ManagedRunError, RunHandle, RunState, RunSummary};
 #[cfg(unix)]
