@@ -39,6 +39,10 @@ pub struct Recipe {
     memory_mib: Option<NonZeroU32>,
     /// The Alpine release, such as `3.25`.
     alpine: String,
+    /// Whether packages also come from Alpine's `community` repository, which it
+    /// looks after for a shorter time than `main`.
+    #[serde(default)]
+    community: bool,
     /// The packages wanted. What they need comes along.
     packages: Vec<String>,
     /// Needed packages to leave out.
@@ -220,6 +224,9 @@ impl Recipe {
     /// The fields that decide which packages are taken.
     fn request(&self) -> String {
         let mut request = format!("alpine {}", self.alpine);
+        if self.community {
+            request.push_str(" +community");
+        }
         for name in &self.packages {
             let _ = write!(request, " {name}");
         }
@@ -237,10 +244,7 @@ impl Recipe {
         dir: &Path,
         download: Download,
     ) -> io::Result<(PathBuf, Locked)> {
-        let alpine = format!(
-            "https://dl-cdn.alpinelinux.org/alpine/v{}/main/{arch}",
-            self.alpine
-        );
+        let release = format!("https://dl-cdn.alpinelinux.org/alpine/v{}", self.alpine);
         let mut made = Locked::default();
         let wanted: Vec<(String, Option<&String>)> = match pinned {
             Some(pinned) => pinned
@@ -249,7 +253,20 @@ impl Recipe {
                 .map(|(name, pin)| (name.clone(), Some(pin)))
                 .collect(),
             None => {
-                let index = index(&format!("{alpine}/APKINDEX.tar.gz"), dir, download)?;
+                let mut packages = Vec::new();
+                for repository in ["main", "community"] {
+                    if repository == "community" && !self.community {
+                        continue;
+                    }
+                    let url = format!("{release}/{repository}/{arch}/APKINDEX.tar.gz");
+                    let dir = dir.join(repository);
+                    fs::create_dir(&dir)?;
+                    for mut package in index(&url, &dir, download)? {
+                        package.community = repository == "community";
+                        packages.push(package);
+                    }
+                }
+                let index = packages;
                 resolve(&index, &self.packages, &self.exclude)?
                     .into_iter()
                     .map(|name| (name, None))
@@ -261,8 +278,13 @@ impl Recipe {
         let mut tree = Tree::new(&spool);
         for (name, pin) in wanted {
             let package = dir.join("package");
+            let (repository, file) = match name.strip_prefix("community/") {
+                Some(file) => ("community", file),
+                None => ("main", name.as_str()),
+            };
+            let url = format!("{release}/{repository}/{arch}/{file}");
             let digest = self
-                .fetch(&format!("{alpine}/{name}"), pin, &package, download)
+                .fetch(&url, pin, &package, download)
                 .map_err(|error| invalid(format!("{name}: {error}")))?;
             tree.apply_gzip(File::open(&package)?)
                 .map_err(|error| invalid(format!("{name}: {error}")))?;
@@ -405,6 +427,7 @@ struct Package {
     version: String,
     needs: Vec<String>,
     provides: Vec<String>,
+    community: bool,
 }
 
 /// Download and read a repository's index.
@@ -516,7 +539,10 @@ fn resolve(
     }
     Ok(chosen
         .values()
-        .map(|package| format!("{}-{}.apk", package.name, package.version))
+        .map(|package| {
+            let from = if package.community { "community/" } else { "" };
+            format!("{from}{}-{}.apk", package.name, package.version)
+        })
         .collect())
 }
 
