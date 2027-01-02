@@ -146,7 +146,7 @@ fn ask(asked: &PackPublisher, output: Output) -> io::Result<bool> {
     let nobody = || {
         io::Error::other(format!(
             "publisher {publisher:?} of pack {pack} is not trusted on this machine; \
-             pass --key with its public key file, or add #<key ID> to its URL"
+             pass --key with its public key file to `machine run`, or add #<key ID> to its URL"
         ))
     };
     if !matches!(output, Output::Text) || !io::stderr().is_terminal() {
@@ -157,6 +157,8 @@ fn ask(asked: &PackPublisher, output: Output) -> io::Result<bool> {
         .write(true)
         .open("/dev/tty")
         .map_err(|_| nobody())?;
+    // A `y` typed while the pack downloaded is not an answer to this question.
+    tm_client::discard_typed_ahead(&terminal)?;
     write!(
         terminal,
         "New publisher {publisher:?}, pack {pack} {version}\nkey SHA-384: {key_id}\nTrust it? [y/N] "

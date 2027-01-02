@@ -188,7 +188,11 @@ Scenario: a publisher's pack is installed once its key ID is given
   And a file "script" containing "#!/bin/sh"
   When I run "package seal-pack --pack-version 1 --name tools --publisher tools-publisher --arch x86_64 --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 tools.tinypack"
   And I save the SHA-384 of "owner/pack-signer/state/keys/app.public" as "publisher"
-  And I run "--json package install tools.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
+  And I run "package seal-pack --pack-version 1 --name asks --publisher tools-publisher --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 asks.tinypack"
+  And I run "machine run --pack asks.tinypack --config owner/owner-build.toml -- script"
+  Then it is refused
+  And the output contains "pass --key with its public key file to `machine run`"
+  When I run "--json package install tools.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
   Then it succeeds
   And the field "status" is "installed"
   And the field "version" is "1"
