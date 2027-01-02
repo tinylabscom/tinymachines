@@ -33,6 +33,7 @@ fn scenario(name: &str, drive: impl FnOnce(FirecrackerVm<'_>)) {
         .spawn()
         .expect("start stand-in");
     drive(FirecrackerVm {
+        kept: None,
         process: Process {
             launcher: child,
             guardian: None,
@@ -42,7 +43,7 @@ fn scenario(name: &str, drive: impl FnOnce(FirecrackerVm<'_>)) {
         },
         app: App::new(BootProtocol::Mailbox, APP, &DIGEST, false).expect("app"),
         phase: Phase::Boot(
-            state,
+            Box::new(state),
             if name == "unverified-child" {
                 ApplicationGate::Verify
             } else {

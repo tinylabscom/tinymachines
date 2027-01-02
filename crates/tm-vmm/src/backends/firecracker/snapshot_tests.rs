@@ -206,3 +206,57 @@ fn only_saving_a_guest_may_take_as_long_as_the_drive_needs() {
         assert_eq!(api_timeout(path), Some(API_TIMEOUT));
     }
 }
+
+#[test]
+fn a_copy_of_an_unverified_vmm_is_never_resumed() -> std::io::Result<()> {
+    let mut state = StateDir::for_boot(&std::env::temp_dir())?;
+    state.saveable = true;
+    let listener = UnixListener::bind(state.path.join(API))?;
+    listener.set_nonblocking(true)?;
+    let waiting = WaitingFirecracker {
+        process: Process {
+            launcher: Command::new("sleep").arg("60").spawn()?,
+            guardian: None,
+            namespace_init: None,
+            payload: None,
+            supervisor: None,
+        },
+        state,
+        protocol: BootProtocol::Mailbox,
+    };
+    let refused = waiting.carry_on().err().expect("refusal").to_string();
+    assert!(refused.contains("filters not verified"), "{refused}");
+    let asked = listener.accept().expect_err("the VMM was asked something");
+    assert_eq!(asked.kind(), io::ErrorKind::WouldBlock);
+    Ok(())
+}
+
+#[test]
+fn only_a_guest_of_the_size_given_is_copied_out() -> std::io::Result<()> {
+    let mut state = StateDir::for_boot(&std::env::temp_dir())?;
+    state.memory_mib = 1;
+    let root = StateDir::create(&std::env::temp_dir())?;
+    let file = File::create(root.path.join("saved"))?;
+    let [memory, devices] = SAVED.map(|name| state.path.join(name));
+    let copied = |memory_bytes: u64, device_bytes: u64| {
+        for (path, length) in [(&memory, memory_bytes), (&devices, device_bytes)] {
+            File::create(path)
+                .expect("made")
+                .set_len(length)
+                .expect("sized");
+        }
+        copy_out(&state, &file, hash).is_ok()
+    };
+    assert!(copied(1 << 20, MAX_STATE_BYTES));
+    assert!(!copied((1 << 20) + 1, 1));
+    assert!(!copied((1 << 20) - 1, 1));
+    assert!(!copied(1 << 20, MAX_STATE_BYTES + 1));
+    // The VMM can write that folder, so a link in it is not followed.
+    let target = root.path.join("elsewhere");
+    File::create(&target)?.set_len(1 << 20)?;
+    fs::remove_file(&memory)?;
+    std::os::unix::fs::symlink(&target, &memory)?;
+    assert!(copy_out(&state, &file, hash).is_err());
+    fs::remove_file(&memory)?;
+    fs::remove_file(&devices)
+}

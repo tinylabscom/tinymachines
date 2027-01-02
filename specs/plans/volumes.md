@@ -1,6 +1,6 @@
 # Volumes: named encrypted state that outlives a machine
 
-**Status: proposed. Nothing is built.** Part of [plan.md](../plan.md) slice 7.
+**Status: `volume create`, `ls` and `rm` are built. Nothing attaches a volume yet.** Part of [plan.md](../plan.md) slice 7.
 Packs need it for persistent data ([slice 6b](../plan.md#6b-packs-declared-applications-and-boot-time-choice)).
 
 ## Use
@@ -34,7 +34,7 @@ whether a run holds it and which, and its checkpoints.
 
 ## On disk
 
-`TINYMACHINES_HOME/volumes/<name>/` holds three private files: `volume.toml`
+`TINYMACHINES_HOME/state/volumes/<name>/` holds three private files: `volume.toml`
 (a random `VolumeId`, the size and the format version), `key` (64 random bytes,
 mode 0600) and `disk` (a sparse file of that size).
 
@@ -146,8 +146,8 @@ not only by a mount flag in the guest.
 
 ## Order of work
 
-1. Host only: create, list, remove, lease and checkpoint. Touches no file 6b is
-   changing.
+1. Host only: create, list, remove and the lease. Done. Checkpoints wait until
+   there is a way to restore one, which this design does not yet describe.
 2. Guest kernel and base: dm-crypt and formatting.
 3. Attach on HVF and Firecracker.
 4. Checkpoint and `create --from`.

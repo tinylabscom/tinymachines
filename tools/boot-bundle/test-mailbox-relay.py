@@ -252,6 +252,58 @@ def firecracker_ready(binary, app, active):
             confirm_shutdown(finish, init)
 
 
+def dial(init, port):
+    stream = socket.socket(socket.AF_UNIX)
+    stream.settimeout(5)
+    stream.connect(f"\0tm-init-{init.pid}-{port}")
+    return stream
+
+
+def firecracker_hold(binary, app):
+    """A save drops every connection. Told to hold first, the guest waits for new ones."""
+    with firecracker_session(binary) as (init, boot, finish), boot.makefile("rb") as stream:
+        boot.sendall(b"TMBOOT02" + u32(len(app)) + hashlib.sha384(app).digest() + app)
+        assert stream.read(8) == b"TMREADY2"
+        boot.sendall(b"\xad")
+        submissions(boot, stream)
+        # As the original carries on, then as a copy of it does.
+        words = [(b"TMBACK01", b"TMBACKOK"),
+                 (b"TMSEED01" + bytes(48) + struct.pack("!Q", 1), b"TMSEEDED")]
+        opened = []
+        try:
+            for word, answer in words:
+                boot.sendall(u32(0xffffffff))
+                assert stream.read(8) == b"TMHELD01"
+                assert stream.read(1) == b""
+                stream.close()
+                boot.close()
+                again, boot = dial(init, 4051), dial(init, 4050)
+                stream = boot.makefile("rb")
+                opened += [again, boot, stream]
+                boot.sendall(word)
+                assert stream.read(8) == answer
+                assert finish.recv(1) == b""  # Replaced, and closed by the guest.
+                finish = again
+                submissions(boot, stream)
+            stream.close()
+            boot.close()
+            confirm_shutdown(finish, init)
+        finally:
+            for item in opened:
+                item.close()
+    # Anything else after a hold ends the machine, as does a hangup without one.
+    for word in (b"TMNOPE01", b""):
+        with firecracker_session(binary) as (init, boot, finish), boot.makefile("rb") as stream:
+            boot.sendall(b"TMBOOT02" + u32(len(app)) + hashlib.sha384(app).digest() + app)
+            assert stream.read(8) == b"TMREADY2"
+            boot.sendall(b"\xad" + u32(0xffffffff))
+            assert stream.read(8) == b"TMHELD01"
+            with dial(init, 4050) as again:
+                again.sendall(word)
+                again.shutdown(socket.SHUT_WR)
+                assert finish.recv(1) == b"" and init.wait(timeout=5) == 0
+
+
 def sanitizers(compile_, temp):
     """A 39-bit kernel (Raspberry Pi 4) has no room for AddressSanitizer's heap."""
     probe = Path(temp) / "probe"
@@ -281,7 +333,7 @@ def main():
         subprocess.run(checked + [SOURCE / "guest-init.c",
                        SOURCE / "test-firecracker-syscalls.c", "-lz",
                        "-Wl,--wrap=socket,--wrap=bind,--wrap=accept4,--wrap=reboot,--wrap=fork,"
-                       "--wrap=chmod,--wrap=ioctl",
+                       "--wrap=chmod,--wrap=ioctl,--wrap=mknod,--wrap=clock_settime",
                        "-o", fc], check=True)
         firecracker_shutdown(fc)
         if args.shutdown_only:
@@ -294,6 +346,7 @@ def main():
         app = fixture.read_bytes()
         firecracker_ready(fc, app, active=False)
         firecracker_ready(fc, app, active=True)
+        firecracker_hold(fc, app)
         session(relay, app, submissions, 0)
         service = Path(temp) / "service"
         subprocess.run(compile_ + ["-static",
@@ -301,6 +354,7 @@ def main():
                        check=True)
         session(relay, service.read_bytes(), written_for_calls, 0)
         session(relay, app, lambda host, _: host.sendall(u32(66566)), 1)
+        session(relay, app, lambda host, _: host.sendall(u32(0xffffffff)), 1)
         bad_header_only = u32(128) + b"\x01" + u32(65537)
         session(relay, app, lambda host, _: host.sendall(bad_header_only), 1)
         bad = carrier(b"\x01" + CORRELATION + b"\x01", b"\x00")

@@ -85,6 +85,15 @@ random bytes and the time as big-endian 64-bit nanoseconds since 1970. Every
 guest restored from one snapshot has the same random state and clock, so PID 1
 reseeds the kernel with them, sets the clock, and answers `TMSEEDED`. The host
 sends no part of the app, nor `TMBOOT02`, before that answer. A guest without this step refuses the message and closes the stream.
+While a guest is idle, the host can save it as it runs. It sends the envelope
+length `0xffffffff` in place of a message. PID 1 stops every other process,
+listens on **4051** again and answers `TMHELD01`. From then the closed
+connection is a save, not a lost host. The original and every restored copy
+accept a new 4051 connection, then 4050, and read `TMBACK01` (the original,
+answered `TMBACKOK`) or `TMSEED01` with its bytes as above (a copy, answered
+`TMSEEDED`). Only then do the stopped processes continue, so none runs in a copy
+on the original's random state.
+
 The host supplies the overall deadline. This is not a generic guest execution
 service. Building it is not evidence
 that a native launch or readiness exchange has run.

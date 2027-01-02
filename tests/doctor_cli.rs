@@ -105,3 +105,21 @@ fn hvf_refuses_a_firecracker_sandbox() -> Result<(), Box<dyn std::error::Error>>
     }
     Ok(())
 }
+
+#[test]
+fn version_is_the_package_version() -> Result<(), Box<dyn std::error::Error>> {
+    let output = Command::new(env!("CARGO_BIN_EXE_tinymachine"))
+        .arg("--version")
+        .output()?;
+    let fips = if cfg!(feature = "fips") {
+        " (fips)"
+    } else {
+        ""
+    };
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        format!("tinymachine {}{fips}\n", env!("CARGO_PKG_VERSION"))
+    );
+    Ok(())
+}
