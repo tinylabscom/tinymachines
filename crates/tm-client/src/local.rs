@@ -531,7 +531,7 @@ fn mode_is(info: &Metadata, mask: u32, want: u32) -> bool {
     };
 }
 
-fn private_root(path: &Path) -> io::Result<()> {
+pub(crate) fn private_root(path: &Path) -> io::Result<()> {
     private_root_in(path, chosen_home().is_some())
 }
 

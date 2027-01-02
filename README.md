@@ -136,6 +136,9 @@ other gate before a release.
 | `tinymachine machine wait` | Wait for it to end |
 | `tinymachine machine stop` | Stop it and wait for its receipt |
 | `tinymachine machine inspect` | Explain a run or call from its signed evidence |
+| `tinymachine volume create` | Make a named volume with its own key (`--size`); no machine attaches one yet |
+| `tinymachine volume ls` | List volumes |
+| `tinymachine volume rm` | Destroy a volume, its data and its key |
 | `tinymachine doctor` | Check native backend prerequisites without launching a VM |
 | `tinymachine audit operations` | Verify and list the log of keys, seals, builds and trust |
 | `tinymachine audit verify` | Verify a receipt offline |
