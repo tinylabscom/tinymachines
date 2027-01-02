@@ -70,6 +70,11 @@ enum Command {
     /// The operator enrolls the publisher's key and pins the file in
     /// owner-build.toml independently; signing grants no trust.
     SealPack(SealPackArgs),
+    /// Build the software disk that gzip tar layers give, as a release does to
+    /// learn the disk's pin.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    AssembleDisk(AssembleDiskArgs),
     /// Verify a publisher's `.tinypack` and let builds here select it by name.
     ///
     /// Trusts the publisher's key for packs only, and only if it has the ID you
@@ -328,6 +333,44 @@ impl SealPackArgs {
 
 #[cfg(unix)]
 #[derive(clap::Args)]
+struct AssembleDiskArgs {
+    /// A gzip tar to apply over the earlier ones. Repeat in order.
+    #[arg(long = "layer", value_name = "FILE.tar.gz", required = true)]
+    layers: Vec<PathBuf>,
+    /// New ext4 disk path (must not already exist).
+    output: PathBuf,
+}
+
+#[cfg(unix)]
+impl AssembleDiskArgs {
+    fn run(self, format: Output) -> Result<(), Error> {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        local::unused_output(&self.output)?;
+        // Beside the output, which has room for what the layers unpack to.
+        let mut spool = self.output.clone().into_os_string();
+        spool.push(format!(".spool-{}", std::process::id()));
+        let spool = PathBuf::from(spool);
+        fs::DirBuilder::new().mode(0o700).create(&spool)?;
+        let layers: Vec<&Path> = self.layers.iter().map(PathBuf::as_path).collect();
+        let result = tm_oci::assemble(&layers, &spool, &self.output);
+        let removed = fs::remove_dir_all(&spool);
+        let len = result?;
+        removed?;
+        format.summary(
+            format_args!("assembled {} ({len} bytes)", self.output.display()),
+            || {
+                json!({
+                    "status": "assembled", "artifact": "disk",
+                    "path": self.output.display().to_string(), "bytes": len,
+                })
+            },
+        )
+    }
+}
+
+#[cfg(unix)]
+#[derive(clap::Args)]
 struct InstallArgs {
     /// The publisher's public key file.
     #[arg(long)]
@@ -436,6 +479,8 @@ impl Command {
             }
             Self::Seal(args) => args.run(format),
             Self::SealPack(args) => args.run(format),
+            #[cfg(unix)]
+            Self::AssembleDisk(args) => args.run(format),
             #[cfg(unix)]
             Self::Install(args) => args.run(format),
             Self::Verify(args) => {

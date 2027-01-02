@@ -689,7 +689,7 @@ pub(crate) mod tests {
             Self(tar::Builder::new(Vec::new()))
         }
 
-        fn add(
+        pub(crate) fn add(
             mut self,
             kind: Kind,
             path: impl AsRef<[u8]>,

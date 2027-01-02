@@ -714,3 +714,21 @@ fn refuses_partial_disk_blocks_without_publishing_a_pack() -> Result<(), Box<dyn
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn a_layer_that_is_not_gzip_leaves_no_disk_or_spool() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new()?;
+    fs::write(scratch.0.join("layer.tar.gz"), "not gzip")?;
+    let refused = cli(
+        &scratch,
+        &["assemble-disk", "--layer", "layer.tar.gz", "disk.ext4"],
+        false,
+    )?;
+    assert!(!refused.status.success(), "{refused:?}");
+    let left: Vec<_> = fs::read_dir(&scratch.0)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(left, ["layer.tar.gz"]);
+    Ok(())
+}
