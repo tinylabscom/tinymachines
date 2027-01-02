@@ -9,15 +9,19 @@ Packs need it for persistent data ([slice 6b](../plan.md#6b-packs-declared-appli
 tinymachine volume create notes --size 2G
 tinymachine machine run app.py --volume notes:/data
 tinymachine volume ls
-tinymachine volume checkpoint notes before-upgrade
-tinymachine volume restore notes before-upgrade notes-old
-tinymachine volume rm notes before-upgrade
+tinymachine volume checkpoint notes@before-upgrade
+tinymachine volume create notes-old --from notes@before-upgrade
+tinymachine volume rm notes@before-upgrade
 tinymachine volume rm notes
 ```
 
 The operator names a volume and its mount path. Neither the data, the key nor
 the grant is ever in a `.tinymachine` or a pack. `--size` is required: there is
-no default size and no cap of our own.
+no default size and no cap of our own. With `--from` the size is the
+checkpoint's, so `--size` is not given.
+
+A checkpoint is written `<volume>@<checkpoint>` everywhere. `@` cannot appear in
+a volume name.
 
 ## On disk
 
@@ -72,7 +76,8 @@ refused on a file system without CoW; a full copy is a separate, explicit option
 that says what it did. A checkpoint is read-only, uses the volume's key, and
 lives in the volume's folder as `checkpoints/<checkpoint>`. `volume ls` lists it.
 
-Restore makes a **new** volume from a checkpoint, by the same kind of clone. It
+There is no restore command. `create --from` makes a **new** volume from a
+checkpoint, by the same kind of clone. It
 never writes over an existing volume, so there is nothing to confirm and nothing
 to lose: the operator attaches the new one and removes the old one when done.
 The new volume has its own `VolumeId`, records the volume and checkpoint it came
@@ -98,12 +103,12 @@ need their own format), VM state, and growing a volume.
    there is a way to restore one, which this design does not yet describe.
 2. Guest kernel and base: dm-crypt and formatting.
 3. Attach on HVF and Firecracker.
-4. Checkpoint and restore.
+4. Checkpoint and `create --from`.
 
 Each command gets a passing and a refusing scenario. Refusals to witness: a
 second writer, a missing volume, a missing or wrong key, a mount path that hides
-a system directory, a base without dm-crypt, a checkpoint or restore without
-CoW, a restore onto a name in use, and removing a volume that has checkpoints. Steps
+a system directory, a base without dm-crypt, a checkpoint or `--from`
+without CoW, `--from` onto a name in use, and removing a volume that has checkpoints. Steps
 are done only when they pass on HVF and Firecracker (x86_64 and arm64).
 
 ## Decisions for the owner
