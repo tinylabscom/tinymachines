@@ -516,6 +516,9 @@ static int unmount(const char *path, uid_t unused)
 /* Every program has exited: leave each file system clean before the reset. */
 static int release_volumes(void)
 {
+    /* sync() flushes everything, which costs time where there is nothing to release. */
+    if (access(VOLUME_ROOT, F_OK) != 0)
+        return 0;
     int result = for_each_volume(unmount, 0);
     sync();
     return result;

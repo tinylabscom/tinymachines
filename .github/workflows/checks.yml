@@ -42,9 +42,8 @@ jobs:
             sha256sum --check
           tar -xzf "$archive" just
           echo "$install_dir" >> "$GITHUB_PATH"
+      # Linux coverage runs the tests again with every feature, FIPS included.
       - run: just check
-      - name: Test optional features
-        run: cargo test --workspace --locked --all-features
 
   image-sandbox:
     name: Image sandbox
