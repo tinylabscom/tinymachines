@@ -258,11 +258,11 @@ fn native_sealed_software_fixture(
     };
     let kernel = pinned(
         "Image",
-        "d21bc48e7df42da69b9e4d8c589098e6e4171e3f898543408e7a88f133d5a6f3a9c309480e14f06cde7db713c8d28895".parse()?,
+        "7b7725423cd404d6315020c9a75a3b2c1116611933d0315943e786f9b79a98004dc3efee001444d41c2c96934942ad24".parse()?,
     )?;
     let init = pinned(
         "mailbox-init",
-        "4193f7f91f198b92a085a6f146a5f462bbcb29dbb4d14dc8b2cf04b1ed2bb9bd3a51e2040cb059d15f9f4d3c05a75d4c".parse()?,
+        "4d9eb4aed8353d1878696d2b87cab2db3699f1fb5475ae132251a7b7351e00d01f1b6a7d4d16f49b8176857f990036ab".parse()?,
     )?;
     let scratch = Scratch::new()?;
     let bin = scratch.entitled_cli()?;

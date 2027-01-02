@@ -302,7 +302,8 @@ enum { volume_key_bytes = 64, max_volumes = 8 };
 /* The disk with the given index, and the formatter a formatting launch adds. */
 #ifndef VOLUME_DISK
 #define VOLUME_DISK "/dev/vd%c"
-#define VOLUME_DISK_NAME(index) ('a' + (index))
+/* A lookup, so no byte from the wire ends up in the path. */
+#define VOLUME_DISK_NAME(index) ("abcdefghijklmnopqrstuvwxyz"[index])
 #endif
 #ifndef VOLUME_FORMATTER
 #define VOLUME_FORMATTER "/mke2fs"
@@ -440,6 +441,8 @@ static int format_volume(const char *device)
 static int mount_volume(int index, int format, const char *path, const unsigned char *key)
 {
     char disk[64], plain[64];
+    if (index < 0 || index >= 26)
+        return -1;
     int size = snprintf(disk, sizeof(disk), VOLUME_DISK, VOLUME_DISK_NAME(index));
     if (size < 0 || (size_t)size >= sizeof(disk) || !volume_path(path) ||
         open_encrypted(disk, index, key, plain, sizeof(plain)) != 0 ||
@@ -1273,12 +1276,13 @@ static int run_mailbox(int channel, int app)
     /* Running PID 1 never reopens /init. Keep its TinyMachines implementation
        and protocol strings away from the application. The relay test harness
        has no /init; a real guest must fail closed on other errors. */
-    struct image_launch described;
     uid_t user = 65534;
     if (image) {
-        if (load_launch("TMIMAGE1", app, &described) != 0)
+        /* The record's user, which every launch of it checks again. */
+        unsigned char id[4];
+        if (pread(app, id, sizeof(id), 8) != (ssize_t)sizeof(id))
             return -1;
-        user = described.uid;
+        user = (uid_t)id[0] << 24 | (uid_t)id[1] << 16 | (uid_t)id[2] << 8 | id[3];
     }
     /* A volume's files belong to whoever the program runs as. */
     if ((chmod("/init", 0000) != 0 && errno != ENOENT) ||
