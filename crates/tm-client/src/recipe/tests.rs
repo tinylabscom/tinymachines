@@ -295,6 +295,27 @@ fn a_deleted_package_comes_from_the_mirror_and_must_still_match() {
 }
 
 #[test]
+fn an_excluded_loader_is_on_neither_the_disk_nor_its_lock() {
+    let bench = Bench::new();
+    bench.recipe(&format!("{RECIPE}exclude = ['musl']\n"));
+    let disks = bench.build(LockUse::Keep).unwrap();
+    assert!(holds(&disks[0], b"old tool"));
+    assert!(!holds(&disks[0], b"/software/tool/usr/lib"));
+    let lock = bench.lock().unwrap();
+    assert!(lock.contains("!musl") && !lock.contains("musl-1-r0.apk"));
+}
+
+#[test]
+fn a_deleted_package_with_no_mirror_is_refused() {
+    let bench = Bench::new();
+    bench.recipe(&RECIPE.replace("mirror = 'https://mirror/kept/'\n", ""));
+    bench.build(LockUse::Keep).unwrap();
+    let name = format!("{MAIN}/x86_64/tool-1-r0.apk");
+    bench.files.borrow_mut().remove(&name).unwrap();
+    bench.refused(LockUse::Keep, &format!("no {name}"));
+}
+
+#[test]
 fn a_recipe_with_a_mistake_is_refused() {
     let bench = Bench::new();
     for (from, to) in [
