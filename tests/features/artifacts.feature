@@ -200,6 +200,28 @@ Scenario: a compiled program and a signed pack are sealed without a builder
   When I run "package seal --program script --pack absent --config owner/owner-build.toml other.tinymachine"
   Then it is refused
 
+Scenario: a pack run takes a model key, and refuses a bad one before anything else
+  Given an owner config for a "x86_64" base
+  And a file "token" containing "sk-scenario"
+  When I run "machine run --pack absent --config owner/owner-build.toml --model-credential missing -- app"
+  Then it is refused
+  And the output contains "credential refused"
+  When I run "machine run --pack absent --config owner/owner-build.toml --model-credential token -- app"
+  Then it is refused
+  And the output contains "absent"
+  When I run "machine run --pack absent --config owner/owner-build.toml --model-credential token --max-vcpus 2 -- app"
+  Then it is refused
+  And the output contains "launch settings"
+  When I run "machine run --config owner/owner-build.toml --model-credential token -- app"
+  Then it is refused
+  And the output contains "launch settings"
+  When I run "machine run --pack absent --config owner/owner-build.toml -- app" with "TINYMACHINES_MODEL_CREDENTIAL" set to "missing"
+  Then it is refused
+  And the output contains "credential refused"
+  When I run "machine run owner --pack absent --config owner/owner-build.toml" with "TINYMACHINES_MODEL_CREDENTIAL" set to "missing"
+  Then it is refused
+  And the output contains "credential refused"
+
 Scenario: a publisher's pack is installed once its key ID is given
   Given an owner config for a "x86_64" base
   And a "x86_64" typed pack in that config

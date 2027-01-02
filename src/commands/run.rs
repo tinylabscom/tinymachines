@@ -111,7 +111,12 @@ impl Args {
             )
             .into());
         }
-        if (builds || image.is_some()) && self.settings != Settings::default() {
+        // A pack run takes a model key; every other setting is still for a built file.
+        let mut others = self.settings.clone();
+        if builds && !self.packs.is_empty() {
+            others.model_credential = None;
+        }
+        if (builds || image.is_some()) && others != Settings::default() {
             return Err(
                 "the launch settings take a built .tinymachine file; a folder, a script or an \
                  image takes them from owner-build.toml"
@@ -142,13 +147,22 @@ impl Args {
                     keys: self.keys,
                 };
                 let input = self.input.as_deref();
+                let key = self.settings.model_credential;
                 return if self.words.is_empty() {
                     let memory = self.memory_mib;
-                    super::project::run(&target, self.config, &packs, memory, input, output)
+                    super::project::run(&target, self.config, &packs, memory, key, input, output)
                 } else {
                     let program = (self.words.as_slice(), self.env.as_slice());
                     let memory = self.memory_mib;
-                    super::project::run_words(program, self.config, &packs, memory, input, output)
+                    super::project::run_words(
+                        program,
+                        self.config,
+                        &packs,
+                        memory,
+                        key,
+                        input,
+                        output,
+                    )
                 };
             }
             #[cfg(not(unix))]
