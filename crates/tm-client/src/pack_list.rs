@@ -6,6 +6,9 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
+use tm_contract::workload::valid_artifact_selector;
+use tm_package::PackageDigest;
+use tm_package::pack::{MAX_MANIFEST_BYTES, MAX_SOFTWARE_DISK_BYTES};
 
 use crate::local::{invalid, publish};
 
@@ -30,10 +33,32 @@ pub(crate) struct Listed {
     pub sha384: String,
 }
 
+/// The largest file a pack can be: a full software disk, its manifest, and room
+/// for the header and signature.
+const MAX_FILE: u64 = MAX_SOFTWARE_DISK_BYTES + 2 * MAX_MANIFEST_BYTES as u64;
+
+impl Listed {
+    /// Whether every field is safe to print and could name a pack. Anyone who can
+    /// edit the list writes them.
+    fn plausible(&self) -> bool {
+        let word = |text: &str| {
+            text.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        };
+        valid_artifact_selector(&self.name)
+            && word(&self.version)
+            && word(&self.arch)
+            && self.url.starts_with("https://")
+            && self.url.bytes().all(|b| b.is_ascii_graphic())
+            && self.size <= MAX_FILE
+            && self.sha384.parse::<PackageDigest>().is_ok()
+    }
+}
+
 /// The packs a list names.
 ///
 /// # Errors
-/// Refuses a list that is too long or is not one.
+/// Refuses a list that is too long, is not one, or holds an entry no pack has.
 pub(crate) fn parse(bytes: &[u8]) -> io::Result<Vec<Listed>> {
     #[derive(Deserialize)]
     struct List {
@@ -42,9 +67,13 @@ pub(crate) fn parse(bytes: &[u8]) -> io::Result<Vec<Listed>> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid("the pack list is too long"));
     }
-    toml::from_slice::<List>(bytes)
-        .map(|list| list.pack)
-        .map_err(|error| invalid(format!("the pack list is unreadable: {error}")))
+    let list = toml::from_slice::<List>(bytes)
+        .map_err(|_| invalid("the pack list is unreadable"))?
+        .pack;
+    if !list.iter().all(Listed::plausible) {
+        return Err(invalid("the pack list holds an entry no pack has"));
+    }
+    Ok(list)
 }
 
 /// Whether version `candidate` is higher than `installed`: their runs of digits,
@@ -120,7 +149,7 @@ mod tests {
     use std::path::PathBuf;
 
     const LIST: &str = "[[pack]]\nname = 'python'\nversion = '3.14.11-r3'\narch = 'aarch64'\n\
-                        url = 'https://a/p'\nsize = 4\nsha384 = 'ab'\n";
+                        url = 'https://a/p'\nsize = 4\nsha384 = '000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'\n";
 
     struct Cache(PathBuf);
 
@@ -174,6 +203,23 @@ mod tests {
         assert!(!newer("3.14.11-r3", "3.14.11-r3"));
         assert!(!newer("3.14.11-r03", "3.14.11-r3"));
         assert!(!newer("3.14.11-r2", "3.14.11-r3"));
+    }
+
+    #[test]
+    fn a_list_with_text_or_a_size_no_pack_has_is_refused() {
+        let list = LIST;
+        assert!(parse(list.as_bytes()).is_ok());
+        for (from, to) in [
+            ("'python'", "\"py\\u001b[2J\""),
+            ("'3.14.11-r3'", "\"1\\u001b]0;x\\u0007\""),
+            ("'aarch64'", "\"a\\nb\""),
+            ("'https://a/p'", "\"https://a/\\u001b[1m\""),
+            ("'https://a/p'", "'http://a/p'"),
+            ("size = 4", "size = 1099511627776"),
+        ] {
+            let bad = list.replacen(from, to, 1);
+            assert!(bad != list && parse(bad.as_bytes()).is_err(), "{to}");
+        }
     }
 
     #[test]

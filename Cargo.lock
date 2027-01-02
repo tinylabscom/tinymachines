@@ -736,6 +736,7 @@ dependencies = [
  "serde_json",
  "tm-audit",
  "tm-build",
+ "tm-contract",
  "tm-keys",
  "tm-oci",
  "tm-package",

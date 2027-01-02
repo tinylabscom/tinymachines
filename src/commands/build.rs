@@ -52,6 +52,8 @@ impl Args {
         let key = super::project::default_signing_key(&config)?;
         #[cfg(not(unix))]
         let key: Option<Vec<u8>> = None;
+        #[cfg(unix)]
+        super::project::fetch_project_packs(&self.packs, &self.project, &config, output)?;
         let built = Client::local().build_with(
             &self.project,
             &config,

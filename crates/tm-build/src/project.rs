@@ -575,6 +575,16 @@ pub fn build_project(
     })
 }
 
+/// The pack names `project` asks for, before anything is built.
+///
+/// # Errors
+/// Refuses a project that cannot be read, as [`build_project`] would.
+pub fn project_packs(project: &Path) -> Result<Vec<String>, BuildEvidenceError> {
+    let project = project.canonicalize().map_err(BuildEvidenceError::Io)?;
+    let definition = config::load(&project).map_err(BuildEvidenceError::Config)?;
+    Ok(definition.spec().packs.clone())
+}
+
 /// What to seal around an already compiled program.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProgramSelection<'a> {
@@ -1560,6 +1570,18 @@ fn verify_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_packs_a_project_asks_for_are_read_before_it_is_built() {
+        let dir = std::env::temp_dir().join(format!("tm-project-packs-{}", std::process::id()));
+        init_project(&dir).unwrap();
+        assert!(project_packs(&dir).unwrap().is_empty());
+        let file = dir.join("tinymachine.toml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("packs = [\"python\"]\n{text}")).unwrap();
+        assert_eq!(project_packs(&dir).unwrap(), ["python"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_configuration_without_a_builder_names_the_command_that_adds_one() {
