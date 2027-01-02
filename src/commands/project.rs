@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, BufRead, IsTerminal as _, Write};
+use std::io::{self, BufRead, IsTerminal as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -138,10 +138,7 @@ fn downloading(pack: &str, url: &str, size: u64, output: Output) {
 /// itself is read, so what is piped to the program is left to the program.
 fn ask(asked: &PackPublisher, output: Output) -> io::Result<bool> {
     let PackPublisher {
-        pack,
-        version,
-        publisher,
-        key_id,
+        pack, publisher, ..
     } = asked;
     let nobody = || {
         io::Error::other(format!(
@@ -159,6 +156,17 @@ fn ask(asked: &PackPublisher, output: Output) -> io::Result<bool> {
         .map_err(|_| nobody())?;
     // A `y` typed while the pack downloaded is not an answer to this question.
     tm_client::discard_typed_ahead(&terminal)?;
+    question(&mut terminal, asked)
+}
+
+/// Ask whether to trust the publisher; anything but a yes is a no.
+fn question(terminal: &mut (impl io::Read + io::Write), asked: &PackPublisher) -> io::Result<bool> {
+    let PackPublisher {
+        pack,
+        version,
+        publisher,
+        key_id,
+    } = asked;
     write!(
         terminal,
         "New publisher {publisher:?}, pack {pack} {version}\nkey SHA-384: {key_id}\nTrust it? [y/N] "
@@ -520,6 +528,66 @@ fn has_image_base(config: &[u8]) -> Result<bool, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unknown() -> PackPublisher {
+        PackPublisher {
+            pack: "tools".into(),
+            version: "2".into(),
+            publisher: "someone".into(),
+            key_id: PackageDigest::of(b"key"),
+        }
+    }
+
+    /// A terminal where `typed` is waiting to be read.
+    struct Typed(&'static [u8], Vec<u8>);
+
+    impl io::Read for Typed {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            io::Read::read(&mut self.0, into)
+        }
+    }
+
+    impl io::Write for Typed {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.1.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_a_yes_trusts_a_publisher() {
+        let asked = unknown();
+        for (typed, trusted) in [
+            ("y\n", true),
+            ("Y\n", true),
+            ("yes\n", true),
+            ("n\n", false),
+            ("\n", false),
+            ("yep\n", false),
+            ("", false),
+        ] {
+            let mut terminal = Typed(typed.as_bytes(), Vec::new());
+            assert_eq!(
+                question(&mut terminal, &asked).unwrap(),
+                trusted,
+                "{typed:?}"
+            );
+            let shown = String::from_utf8(terminal.1).unwrap();
+            assert!(shown.contains("\"someone\", pack tools 2"), "{shown}");
+            assert!(shown.contains(&asked.key_id.to_string()), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_machine_readable_run_is_never_asked() {
+        let refused = ask(&unknown(), Output::Json).unwrap_err().to_string();
+        assert!(refused.contains("is not trusted"), "{refused}");
+        assert!(refused.contains("#<key ID>"), "{refused}");
+    }
     use std::fs;
     use tm_client::{FirecrackerSandbox, LocalBackend};
 
