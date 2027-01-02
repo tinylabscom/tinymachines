@@ -52,16 +52,13 @@ Scenario: a program written for calls is not run as a filter
   Then it exits with status "141"
   And it is refused
 
-Scenario: --json holds 64 MiB of output and no more
+Scenario: --json reports output of any size
   Given a built machine from the "flood" project
-  And a file "fits" containing "67108864"
-  And a file "over" containing "200000000"
-  When I run "machine run owner/app.tinymachine --input fits --json"
+  And a file "input" containing "200000000"
+  When I run "machine run owner/app.tinymachine --input input --json"
   Then it succeeds
-  When I run "machine run owner/app.tinymachine --input over --json"
-  Then it is refused
-  And the field "output_complete" is "false"
-  And the output contains "machine run without --json to stream it"
+  And the field "output_complete" is "true"
+  And the field "stdout" is "200000000" bytes long
 
 @macos
 Scenario: a reader that stops partway ends the run quietly on a Mac

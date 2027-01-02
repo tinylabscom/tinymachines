@@ -186,8 +186,9 @@ tinymachine machine run ./checker.tinymachine --input artifact
 - Its stdout and stderr are the command's, as they arrive, and so is its exit
   status; a signal reads as 128 plus its number. TinyMachines' own messages,
   including the receipt, go to stderr. `--json` prints one object holding both
-  streams and the status instead. It holds at most 64 MiB of output; a program
-  that writes more is stopped and the run fails.
+  streams and the status instead. It keeps the output in private files beside
+  the run's receipt until the program exits, so the disk is what limits it. If
+  the output cannot be kept, the run fails and says it is not complete.
 - `--input FILE` or piped data becomes stdin, at most 65,495 bytes. With
   neither, a mailbox machine run from a project folder gets empty input.
 - Output must be text (UTF-8). Anything else is withheld and the run fails.
