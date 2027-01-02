@@ -367,6 +367,7 @@ fn verify_waitable(identity: &OwnedFd) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn invalid_listener_reports_are_refused_before_handoff() -> io::Result<()> {
