@@ -1080,9 +1080,9 @@ not prove branch coverage or native backend conformance.
 
 ### Commit and merge checks
 
-Run `just check` before committing. GitHub Actions runs it and the locked
-all-features workspace tests, which use the FIPS build, on pull requests, merge queues, and updates to
-`main` after merging. It also runs `just coverage-check` there, on Linux. Feature-branch pushes do not run a second copy of the
+Run `just check` before committing. GitHub Actions runs it and, on Linux,
+`just coverage-check`, whose all-features tests use the FIPS build, on pull requests,
+merge queues, and updates to `main` after merging. Feature-branch pushes do not run a second copy of the
 checks; open a draft PR for early feedback.
 
 Protect `main` with an active branch ruleset that requires a pull request and
@@ -1116,13 +1116,13 @@ too: a pull request can edit the workflow that routes it.
 
 The **ARM64 Linux** workflow runs the workspace tests. On GitHub's runners it also
 runs the `landlock` fixture; Raspberry Pi OS builds its kernel without Landlock, so
-a self-hosted Raspberry Pi skips that step. Pull requests use GitHub's
-`ubuntu-24.04-arm` runners, which count towards the account's Actions minutes, so
-they do not queue behind each other. Updates to `main` use a self-hosted ARM64
-machine such as a Raspberry Pi, set up the same way. To send pull requests there
-too, set the repository Actions variable `TM_ARM64_RUNNER` to
-`["self-hosted", "Linux", "ARM64"]`. Do not make it a required check: GitHub cannot
-skip an offline runner, so the job waits, and a merge must not wait with it.
+a self-hosted Raspberry Pi skips that step. Pull requests and the merge queue use
+GitHub's `ubuntu-24.04-arm` runners, which count towards the account's Actions
+minutes, so they do not queue behind each other. Updates to `main` use a self-hosted
+ARM64 machine such as a Raspberry Pi, set up the same way. To send pull requests and
+the queue there too, set the repository Actions variable `TM_ARM64_RUNNER` to
+`["self-hosted", "Linux", "ARM64"]`. The check is required, and GitHub cannot skip
+an offline runner, so a merge then waits for that machine.
 
 The **KVM ARM64** workflow boots guests in the namespace sandbox on a Raspberry Pi 5 labelled
 `tinymachines-kvm-arm64`, for updates to `main` and for pull requests that change

@@ -1,8 +1,7 @@
 name: ARM64 Linux
 
-# Pull requests use GitHub's ARM64 runners, one each, so they do not queue. Main
-# uses our one Raspberry Pi. Not a required check: the Pi may be offline, and the job
-# then waits for it.
+# Pull requests and the merge queue use GitHub's ARM64 runners, one each: they do
+# not queue and are faster than our Raspberry Pis, which test main.
 on:
   push:
     branches: [main]
@@ -26,10 +25,10 @@ jobs:
       github.event_name != 'pull_request' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login != 'dependabot[bot]')
-    # To send pull requests to our own machine too, set the variable TM_ARM64_RUNNER
+    # To send those to our own machines too, set the variable TM_ARM64_RUNNER
     # to ["self-hosted", "Linux", "ARM64"].
     runs-on: >-
-      ${{ fromJSON(github.event_name == 'pull_request' &&
+      ${{ fromJSON(github.event_name != 'push' &&
       (vars.TM_ARM64_RUNNER || '"ubuntu-24.04-arm"') ||
       '["self-hosted", "Linux", "ARM64"]') }}
     timeout-minutes: 60
@@ -43,8 +42,8 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/self-hosted-linux
       - run: cargo test --workspace --locked
-      # Pull requests run this on GitHub's machines. Raspberry Pi OS builds its kernel
-      # without Landlock, so our own machine cannot run it.
+      # Raspberry Pi OS builds its kernel without Landlock, so only GitHub's machines
+      # run this.
       - name: Run the Landlock fixture
         if: runner.environment == 'github-hosted'
         run: sh tools/firecracker/linux-fixtures.sh landlock
