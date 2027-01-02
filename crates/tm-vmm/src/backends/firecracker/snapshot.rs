@@ -1,19 +1,23 @@
-//! Save a guest that waits for its app, and carry on from one.
+//! Save a guest and carry on from one: a guest that waits for its app, or a
+//! running one that was started [saveable](Firecracker::saveable).
 //!
 //! Only the namespace sandbox is qualified for this. Both VMs run under the same
 //! confinement as any other, plus Firecracker's API socket, which only this host
-//! can reach and which is gone before a restored guest is sent anything.
+//! can reach. It is gone before a warm guest is sent anything, and stays for as
+//! long as a saveable guest runs.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::confine::Payload;
+use super::mailbox::{self, Mailbox};
 use super::{
     App, ApplicationGate, BOOT_TIMEOUT, DeadlineIo, Firecracker, FirecrackerSandbox, FirecrackerVm,
-    Phase, Process, StateDir, connect_unix, dial, disk, validate,
+    Phase, Process, STOP_TIMEOUT, StateDir, confine, connect_unix, dial, disk, reseed, validate,
 };
 use crate::{BootInputs, BootProtocol, DISK_HASH_BYTES, DiskHash, ProbeError, Snapshot};
 
@@ -69,26 +73,14 @@ impl Firecracker {
         process.connect(deadline, || dial(&socket, WAITING_PORT, deadline))?;
         let api = state.path.join(API);
         request(&api, "PATCH", "/vm", r#"{"state":"Paused"}"#)?;
-        request(
-            &api,
-            "PUT",
-            "/snapshot/create",
-            r#"{"snapshot_type":"Full","mem_file_path":"sockets/memory","snapshot_path":"sockets/state"}"#,
-        )?;
+        request(&api, "PUT", "/snapshot/create", CREATE)?;
         process
             .destroy()
             .map_err(|_| ProbeError::new("could not confirm Firecracker exit"))?;
-        let copy = || {
-            let mut saved = Vec::new();
-            for name in ["sockets/memory", "sockets/state"] {
-                File::open(state.path.join(name))?.read_to_end(&mut saved)?;
-            }
-            write_sparse(file, &saved)?;
-            // Now, or the drive stores it later and holds up a launch meanwhile.
-            file.sync_data()?;
-            Ok(hash(&saved))
-        };
-        copy().map_err(failed)
+        let digest = copy_out(&state, file, hash).map_err(failed)?;
+        // Now, or the drive stores it later and holds up a launch meanwhile.
+        file.sync_data().map_err(failed)?;
+        Ok(digest)
     }
 
     /// Start a VMM and load `snapshot` into it, without running the guest. `disk`
@@ -123,9 +115,15 @@ impl Firecracker {
         drop(saved);
         state.drive = disk.map(disk::Drive::attach);
         state.memory_mib = memory_mib;
+        state.saveable = self.saveable;
+        let payload = if self.saveable {
+            Payload::Copy
+        } else {
+            Payload::Restore
+        };
         let mut process = self
             .sandbox
-            .confined(&state, &self.setup, Payload::Restore)
+            .confined(&state, &self.setup, payload)
             .map_err(failed)?;
         let api = state.path.join(API);
         let deadline = Instant::now() + BOOT_TIMEOUT;
@@ -162,9 +160,154 @@ impl WaitingFirecracker {
         Ok(FirecrackerVm {
             process: self.process,
             app,
-            phase: Phase::Boot(self.state, ApplicationGate::Verify),
+            phase: Phase::Boot(Box::new(self.state), ApplicationGate::Verify),
+            kept: None,
         })
     }
+
+    /// Run a copy of a guest that [`FirecrackerVm::save`] saved. It has its app
+    /// already. It takes messages once it confirms new random state.
+    ///
+    /// # Errors
+    /// Refuses a VM not loaded by a saveable backend, and a guest that does not
+    /// come back or confirm.
+    pub fn carry_on(mut self) -> Result<FirecrackerVm<'static>, ProbeError> {
+        if !self.state.saveable {
+            return Err(ProbeError::new("only a saveable backend runs a copy"));
+        }
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        // The app is already in its memory, so the checks come before it runs.
+        confine::verify_application_gate(&self.process, true, deadline)
+            .map_err(|e| ProbeError::reported(format!("VMM thread filters not verified: {e}")))?;
+        request(
+            &self.state.path.join(API),
+            "PATCH",
+            "/vm",
+            r#"{"state":"Resumed"}"#,
+        )?;
+        let (mut data, finish) = reconnect(&mut self.process, &self.state, deadline)?;
+        reseed(&mut DeadlineIo(&mut data, deadline))
+            .and_then(|()| data.set_nonblocking(true))
+            .map_err(|_| ProbeError::new("the copy did not confirm new random state"))?;
+        if let Some(vmm) = &self.process.payload {
+            let _ = crate::cores::use_every_core(vmm.pid);
+        }
+        Ok(FirecrackerVm {
+            process: self.process,
+            // Never sent: the guest's app is in its saved memory.
+            app: App {
+                protocol: self.protocol,
+                bytes: &[],
+                digest: &[0; 48],
+                restored: true,
+            },
+            phase: Phase::Mailbox(Mailbox::new(data, finish)),
+            kept: Some(Box::new(self.state)),
+        })
+    }
+}
+
+impl FirecrackerVm<'_> {
+    /// Pause this VM, save it to the empty `file` and let it carry on. Returns
+    /// the digest of what was saved, for [`Firecracker::wait_from`].
+    ///
+    /// Call it between submissions: the guest takes the word to hold only then.
+    /// A failure after that word leaves a VM that can only be stopped.
+    ///
+    /// # Errors
+    /// Refuses a VM not started saveable or not idle in its mailbox, and fails
+    /// if it cannot be saved or does not come back.
+    pub fn save(
+        &mut self,
+        file: &File,
+        hash: DiskHash,
+    ) -> Result<[u8; DISK_HASH_BYTES], ProbeError> {
+        if self.kept.is_none() {
+            return Err(ProbeError::new("this VM was not started to be saved"));
+        }
+        let Phase::Mailbox(mailbox) = std::mem::replace(&mut self.phase, Phase::Failed) else {
+            return Err(ProbeError::new("mailbox is not running"));
+        };
+        let Some(state) = &self.kept else {
+            unreachable!("checked above")
+        };
+        let failed = |_| ProbeError::new("the guest did not hold for a save");
+        let mut data = mailbox.into_idle_data().map_err(failed)?;
+        let mut held = [0; 8];
+        let mut io = DeadlineIo(&mut data, Instant::now() + STOP_TIMEOUT);
+        io.write_all(&HOLD).map_err(failed)?;
+        io.read_exact(&mut held).map_err(failed)?;
+        if &held != b"TMHELD01" {
+            return Err(ProbeError::new("the guest did not hold for a save"));
+        }
+        drop(data);
+        let api = state.path.join(API);
+        request(&api, "PATCH", "/vm", r#"{"state":"Paused"}"#)?;
+        let created = request(&api, "PUT", "/snapshot/create", CREATE);
+        // It carries on even if it could not be saved.
+        request(&api, "PATCH", "/vm", r#"{"state":"Resumed"}"#)?;
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        let (mut data, finish) = reconnect(&mut self.process, state, deadline)?;
+        let mut back = [0; 8];
+        let mut io = DeadlineIo(&mut data, deadline);
+        io.write_all(b"TMBACK01")
+            .and_then(|()| io.read_exact(&mut back))
+            .map_err(failed)?;
+        if &back != b"TMBACKOK" {
+            return Err(ProbeError::new("the guest did not carry on"));
+        }
+        data.set_nonblocking(true).map_err(failed)?;
+        self.phase = Phase::Mailbox(Mailbox::new(data, finish));
+        created?;
+        let digest = copy_out(state, file, hash);
+        for name in SAVED {
+            let _ = fs::remove_file(state.path.join(name));
+        }
+        digest.map_err(|_| ProbeError::new("Firecracker could not save the guest"))
+    }
+}
+
+/// The word to hold: a length no mailbox frame has.
+const HOLD: [u8; 4] = [0xff; 4];
+const SAVED: [&str; 2] = ["sockets/memory", "sockets/state"];
+const CREATE: &str =
+    r#"{"snapshot_type":"Full","mem_file_path":"sockets/memory","snapshot_path":"sockets/state"}"#;
+
+/// Write what Firecracker saved to `file`, and return its digest.
+fn copy_out(state: &StateDir, file: &File, hash: DiskHash) -> io::Result<[u8; DISK_HASH_BYTES]> {
+    let memory = u64::from(state.memory_mib) << 20;
+    let mut saved = Vec::new();
+    // The VMM writes these, so neither its sizes nor what a name is are taken on trust.
+    for (name, sizes) in SAVED
+        .into_iter()
+        .zip([memory..=memory, 0..=MAX_STATE_BYTES])
+    {
+        let source = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(state.path.join(name))?;
+        let regular = source.metadata()?.is_file();
+        let read = source.take(sizes.end() + 1).read_to_end(&mut saved)?;
+        if !regular || !sizes.contains(&(read as u64)) {
+            return Err(io::Error::other("the VMM saved something else"));
+        }
+    }
+    write_sparse(file, &saved)?;
+    Ok(hash(&saved))
+}
+
+/// New data and finish streams to a guest that holds, whose old ones are gone.
+fn reconnect(
+    process: &mut Process,
+    state: &StateDir,
+    deadline: Instant,
+) -> Result<(UnixStream, UnixStream), ProbeError> {
+    let socket = state.path.join("sockets/v.sock");
+    let mut finish = process.connect(deadline, || dial(&socket, 4051, deadline))?;
+    let data = process.connect(deadline, || dial(&socket, 4050, deadline))?;
+    mailbox::require_idle(&mut finish)
+        .map_err(|_| ProbeError::new("invalid mailbox finish channel after a save"))?;
+    Ok((data, finish))
 }
 
 /// Write `bytes` to an empty file, leaving out blocks of zeros. Those are most of a

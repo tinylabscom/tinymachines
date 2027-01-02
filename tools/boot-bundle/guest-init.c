@@ -662,7 +662,8 @@ static unsigned char input[max_decoded + 1];
 static unsigned char output[max_decoded];
 static unsigned char effect_response[max_decoded + 1];
 
-/* Returns 1 for a complete invocation, 0 for clean carrier EOF, -1 on error. */
+/* Returns 1 for a complete invocation, 0 for clean carrier EOF, -1 on error, and
+ * 2 for the host's word to hold: a length no frame can have. */
 static int read_envelope(int channel, unsigned char *message, size_t *length)
 {
     ssize_t n;
@@ -674,6 +675,8 @@ static int read_envelope(int channel, unsigned char *message, size_t *length)
     if (read_exact(channel, frame + 1, 3) != 0)
         return -1;
     uint32_t size = load_be32(frame);
+    if (size == UINT32_MAX)
+        return 2;
     if (size <= frame_header || size > max_frame ||
         read_exact(channel, frame, frame_header) != 0 || frame[0] != frame_version)
         return -1;
@@ -700,7 +703,7 @@ static int read_envelope(int channel, unsigned char *message, size_t *length)
 static int read_submission(int channel, size_t *length)
 {
     int result = read_envelope(channel, input, length);
-    if (result <= 0)
+    if (result != 1)
         return result;
     if (input[0] != app_call && input[0] != app_cast && input[0] != app_run)
         return -1;
@@ -1023,6 +1026,47 @@ static int run_submission(int channel, int app, size_t length)
     return report(channel, exited, 4);
 }
 
+enum { control_port = 4051, waiting_port = 4052 };
+
+static int listener(unsigned int port);
+static int accept_host(int fd);
+
+/* In the relay of a guest the host connects to, its line to PID 1. */
+static int keeper = -1;
+
+/* The host is about to save this guest, which drops every connection, so listen
+ * again before saying so. The host then says whether this guest carried on or is
+ * a copy. A copy gets new random state and the time before it does anything else,
+ * which only PID 1 may set. Returns the new channel, or -1. */
+static int hold(int channel)
+{
+    unsigned char word[8], seed[48 + 8];
+    const unsigned char holding = 'H';
+    if (keeper < 0 || send_exact(keeper, &holding, 1, 0) != 0 || read_exact(keeper, word, 1) != 0)
+        return -1;
+    int data = listener(host_port);
+    if (data < 0 || send_exact(channel, (const unsigned char *)"TMHELD01", 8, 0) != 0)
+        return -1;
+    close(channel);
+    channel = accept_host(data);
+    if (channel < 0 || read_exact(channel, word, sizeof(word)) != 0)
+        return -1;
+    const int copy = memcmp(word, "TMSEED01", sizeof(word)) == 0;
+    if (!copy && memcmp(word, "TMBACK01", sizeof(word)) != 0)
+        return -1;
+    const unsigned char kind = copy ? 'S' : 'B';
+    if (copy && read_exact(channel, seed, sizeof(seed)) != 0)
+        return -1;
+    if (send_exact(keeper, &kind, 1, 0) != 0 ||
+        (copy && send_exact(keeper, seed, sizeof(seed), 0) != 0))
+        return -1;
+    explicit_bzero(seed, sizeof(seed));
+    if (read_exact(keeper, word, sizeof(word)) != 0 ||
+        send_exact(channel, word, sizeof(word), 0) != 0)
+        return -1;
+    return channel;
+}
+
 static int run_mailbox(int channel, int app)
 {
     /* An image program's sandbox needs root to build. The program itself is in
@@ -1053,6 +1097,12 @@ static int run_mailbox(int channel, int app)
         int next = read_submission(channel, &length);
         if (next <= 0)
             return next;
+        if (next == 2) {
+            channel = hold(channel);
+            if (channel < 0)
+                return -1;
+            continue;
+        }
         if (image && input[0] != app_run)
             return -1; /* it has no descriptors to acknowledge or reply on */
         if (report(channel, delivered, 0) != 0 || run_submission(channel, app, length) != 0)
@@ -1177,8 +1227,6 @@ static int mount_software(void)
 
 /* Opened last and never answered: once the host can reach it, the others are
    open and this guest is only waiting. The host may then save it. */
-enum { waiting_port = 4052 };
-
 static int listener(unsigned int port)
 {
     const struct sockaddr_vm address = {
@@ -1193,8 +1241,8 @@ static int listener(unsigned int port)
     return fd;
 }
 
-/* Consume the listener, even if the single peer fails authentication. */
-static int accept_host(int fd)
+/* The next connection, if it is the host's. */
+static int accept_peer(int fd)
 {
     struct sockaddr_vm peer = {0};
     socklen_t length;
@@ -1203,7 +1251,6 @@ static int accept_host(int fd)
         length = sizeof(peer);
         stream = accept4(fd, (struct sockaddr *)&peer, &length, SOCK_CLOEXEC);
     } while (stream < 0 && errno == EINTR);
-    close(fd);
     if (stream >= 0 && (length != sizeof(peer) || peer.svm_family != AF_VSOCK ||
                         peer.svm_cid != VMADDR_CID_HOST)) {
         close(stream);
@@ -1212,15 +1259,98 @@ static int accept_host(int fd)
     return stream;
 }
 
-static int run_relay(int finish, int channel)
+/* Consume the listener, even if the single peer fails authentication. */
+static int accept_host(int fd)
 {
+    int stream = accept_peer(fd);
+    close(fd);
+    return stream;
+}
+
+static void child_ended(int signal)
+{
+    (void)signal;
+}
+
+/* Stop every process but PID 1 and the relay, or continue them. A save takes
+ * place in between, so one the app left running draws nothing in a copy before
+ * the copy has new random state. One the app had stopped itself is continued too.
+ * Only in a guest: anywhere else -1 is every process of the machine. */
+static void others(pid_t relay, int signal)
+{
+    if (getpid() != 1)
+        return;
+    kill(-1, signal);
+    if (signal == SIGSTOP)
+        kill(relay, SIGCONT);
+}
+
+/* Serve the relay until it ends. Before a save it says so, and the control port
+ * listens again; after one the host has connected there anew, and a copy needs
+ * its random state and time set here. */
+static void keep(pid_t relay, int line, int *finish)
+{
+    /* Without SA_RESTART, so that an ending child interrupts the read. */
+    const struct sigaction woken = { .sa_handler = child_ended };
+    if (sigaction(SIGCHLD, &woken, NULL) != 0)
+        return;
+    int control = -1;
+    for (;;) {
+        /* Reap the app's orphans, but leave the relay for the one who judges it. */
+        siginfo_t ended = {0};
+        while (waitid(P_ALL, 0, &ended, WEXITED | WNOHANG | WNOWAIT) == 0 && ended.si_pid != 0 &&
+               ended.si_pid != relay) {
+            waitpid(ended.si_pid, NULL, 0);
+            ended.si_pid = 0;
+        }
+        unsigned char kind;
+        ssize_t n = read(line, &kind, 1);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n != 1)
+            break;
+        if (kind == 'H' && control < 0) {
+            others(relay, SIGSTOP);
+            control = listener(control_port);
+            if (control < 0 || send_exact(line, &kind, 1, 0) != 0)
+                break;
+            continue;
+        }
+        if ((kind != 'S' && kind != 'B') || control < 0)
+            break;
+        int again = accept_host(control);
+        control = -1;
+        if (again < 0)
+            break;
+        close(*finish);
+        *finish = again;
+        if (kind == 'S' ? reseed(line) != 0
+                        : send_exact(line, (const unsigned char *)"TMBACKOK", 8, 0) != 0)
+            break;
+        others(relay, SIGCONT);
+    }
+    if (control >= 0)
+        close(control);
+}
+
+static int run_relay(int *finish, int channel)
+{
+    int line[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, line) != 0)
+        return -1;
     pid_t relay = fork();
     if (relay == 0) {
-        close(finish);
+        close(*finish);
+        close(line[0]);
+        keeper = line[1];
         int app = receive_app(channel);
         _exit(app >= 0 && run_mailbox(channel, app) == 0 ? 0 : 125);
     }
     close(channel);
+    close(line[1]);
+    if (relay > 0)
+        keep(relay, line[0], finish);
+    close(line[0]);
     return wait_for_success(relay);
 }
 
@@ -1241,7 +1371,7 @@ static void boot(void)
     int data = listener(host_port);
     if (data < 0)
         return;
-    int control = listener(4051);
+    int control = listener(control_port);
     int waiting = control < 0 ? -1 : listener(waiting_port);
     int finish = waiting < 0 ? -1 : accept_host(control);
     close(waiting);
@@ -1250,7 +1380,7 @@ static void boot(void)
         return;
     }
     int channel = accept_host(data);
-    if (channel >= 0 && run_relay(finish, channel) == 0)
+    if (channel >= 0 && run_relay(&finish, channel) == 0)
         confirm_finish(finish);
     close(finish);
 }
