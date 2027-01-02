@@ -98,7 +98,7 @@ A recipe can also have:
 | `memory_mib` | Default and least memory |
 | `exclude` | Needed packages to leave out |
 | `remove` | Files and directories to leave out; `*` stands for part of a name |
-| `licenses` | License texts to put in `/licenses`, relative to the recipe |
+| `licenses` | License texts to put in `/licenses`, from the recipe's folder or below it |
 | `mirror` | URL under which packages Alpine has deleted are kept, each named by its SHA-256 |
 
 Programs are changed to use the loader and libraries on the pack's own disk, so they
