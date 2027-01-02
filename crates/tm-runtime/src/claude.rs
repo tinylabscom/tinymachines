@@ -411,6 +411,28 @@ mod tests {
             )?;
             return Ok(());
         };
+        check_capture(std::path::Path::new(&path))
+    }
+
+    /// The same check on a capture written here, so it runs without a live one.
+    #[test]
+    fn a_capture_of_the_expected_shape_is_accepted() -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("tm-capture-{}", std::process::id()));
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "method": "POST",
+                "route": ROUTE,
+                "headers": HEADERS,
+                "body": serde_json::from_str::<serde_json::Value>(BODY)?,
+            }))?,
+        )?;
+        let checked = check_capture(&path);
+        std::fs::remove_file(&path)?;
+        checked
+    }
+
+    fn check_capture(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         #[derive(Deserialize)]
         struct Captured {
             method: String,
@@ -418,10 +440,8 @@ mod tests {
             headers: Vec<(String, String)>,
             body: serde_json::Value,
         }
-        let request: Captured = serde_json::from_slice(&crate::input::read_bounded(
-            std::path::Path::new(&path),
-            MAX_REQUEST_BYTES,
-        )?)?;
+        let request: Captured =
+            serde_json::from_slice(&crate::input::read_bounded(path, MAX_REQUEST_BYTES)?)?;
         let headers: Vec<_> = request
             .headers
             .iter()
