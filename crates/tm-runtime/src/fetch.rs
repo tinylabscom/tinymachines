@@ -33,6 +33,34 @@ pub fn download(url: &str, size: u64, out: &mut dyn Write) -> io::Result<()> {
     .download(url, size, out)
 }
 
+/// [`download`], given up on after `limit` in all: name lookup and connecting,
+/// which take no timeout of their own, count too.
+///
+/// # Errors
+/// As [`download`], and `TimedOut` once `limit` has passed. The request is then
+/// left behind on its thread until this process ends.
+pub fn download_within(url: &str, size: u64, limit: Duration) -> io::Result<Vec<u8>> {
+    let url = url.to_owned();
+    within(limit, move || {
+        let mut out = Vec::new();
+        download(&url, size, &mut out).map(|()| out)
+    })
+}
+
+fn within(
+    limit: Duration,
+    fetch: impl FnOnce() -> io::Result<Vec<u8>> + Send + 'static,
+) -> io::Result<Vec<u8>> {
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Nobody listens once the limit has passed.
+        let _ = answer.send(fetch());
+    });
+    answered
+        .recv_timeout(limit)
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+}
+
 /// Whom to believe and where to connect. Tests stand in for both.
 struct Server {
     roots: RootCertStore,
@@ -197,6 +225,19 @@ mod tests {
 
     const MOVED: &str = "HTTP/1.1 302 Found\r\nLocation: https://api.anthropic.com/there\r\n\r\n";
     const FILE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npack";
+
+    #[test]
+    fn a_silent_server_is_given_up_on() {
+        let started = std::time::Instant::now();
+        let silent = within(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(60));
+            Ok(Vec::new())
+        });
+        assert_eq!(silent.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(30));
+        let prompt = within(Duration::from_secs(60), || Ok(b"pack".to_vec()));
+        assert_eq!(prompt.unwrap(), b"pack");
+    }
 
     #[test]
     fn a_download_follows_one_redirect_and_no_more() {

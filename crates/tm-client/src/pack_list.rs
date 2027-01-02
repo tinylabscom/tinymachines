@@ -1,0 +1,231 @@
+//! The list of official packs, kept in their repository.
+
+use std::fs::{self, File};
+use std::io;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use serde::Deserialize;
+
+use crate::local::{invalid, publish};
+
+/// Where the official packs are listed. A list older programs cannot read is `v2`.
+pub(crate) const URL: &str =
+    "https://raw.githubusercontent.com/tinylabscom/tinymachines-packs/main/index-v1.toml";
+/// The most of a list that is read.
+pub(crate) const MAX_BYTES: u64 = 64 * 1024;
+const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// A check that may be skipped is not waited on for longer than this.
+const CHECK_WITHIN: Duration = Duration::from_secs(2);
+
+/// One published pack, for one architecture.
+#[derive(Deserialize)]
+pub(crate) struct Listed {
+    pub name: String,
+    pub version: String,
+    pub arch: String,
+    pub url: String,
+    pub size: u64,
+    /// SHA-384 of the file.
+    pub sha384: String,
+}
+
+/// The packs a list names.
+///
+/// # Errors
+/// Refuses a list that is too long or is not one.
+pub(crate) fn parse(bytes: &[u8]) -> io::Result<Vec<Listed>> {
+    #[derive(Deserialize)]
+    struct List {
+        pack: Vec<Listed>,
+    }
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(invalid("the pack list is too long"));
+    }
+    toml::from_slice::<List>(bytes)
+        .map(|list| list.pack)
+        .map_err(|error| invalid(format!("the pack list is unreadable: {error}")))
+}
+
+/// Whether version `candidate` is higher than `installed`: their runs of digits,
+/// compared as numbers of any length, left to right.
+pub(crate) fn newer(candidate: &str, installed: &str) -> bool {
+    fn runs(version: &str) -> Vec<(usize, &str)> {
+        version
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|run| !run.is_empty())
+            .map(|run| run.trim_start_matches('0'))
+            .map(|run| (run.len(), run))
+            .collect()
+    }
+    runs(candidate) > runs(installed)
+}
+
+/// The list kept at `cache`, and whether this call fetched it.
+///
+/// With nothing `installed` to fall back on, it is always fetched. Otherwise it
+/// is fetched once a day, under a deadline, and any failure keeps the old one.
+/// The file's time says when it was last tried.
+///
+/// # Errors
+/// With nothing installed, a list that cannot be fetched or read.
+pub(crate) fn current(
+    cache: &Path,
+    installed: bool,
+    now: SystemTime,
+    get: &dyn Fn(Option<Duration>) -> io::Result<Vec<u8>>,
+) -> io::Result<(Vec<Listed>, bool)> {
+    let tried = fs::metadata(cache).and_then(|found| found.modified()).ok();
+    // A time in the future counts as due.
+    let recent = tried.is_some_and(|tried| {
+        now.duration_since(tried)
+            .is_ok_and(|age| age < CHECK_EVERY)
+    });
+    if !(installed && recent) {
+        let fetched = get(installed.then_some(CHECK_WITHIN))
+            .and_then(|bytes| parse(&bytes).map(|list| (bytes, list)));
+        match fetched {
+            Ok((bytes, list)) => {
+                replace(cache, &bytes)?;
+                return Ok((list, true));
+            }
+            Err(error) if !installed => return Err(error),
+            Err(_) => touch(cache, now)?,
+        }
+    }
+    let kept = fs::read(cache).unwrap_or_default();
+    Ok((parse(&kept).unwrap_or_default(), false))
+}
+
+fn replace(cache: &Path, bytes: &[u8]) -> io::Result<()> {
+    let staged = cache.with_extension(format!("{}.new", std::process::id()));
+    match fs::remove_file(&staged) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    publish(&staged, bytes)?;
+    fs::rename(staged, cache)
+}
+
+fn touch(cache: &Path, now: SystemTime) -> io::Result<()> {
+    if fs::symlink_metadata(cache).is_err() {
+        replace(cache, b"")?;
+    }
+    File::options().write(true).open(cache)?.set_modified(now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::path::PathBuf;
+
+    const LIST: &str = "[[pack]]\nname = 'python'\nversion = '3.14.11-r3'\narch = 'aarch64'\n\
+                        url = 'https://a/p'\nsize = 4\nsha384 = 'ab'\n";
+
+    struct Cache(PathBuf);
+
+    impl Cache {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("tm-list-{}-{label}", std::process::id()));
+            crate::local::private_dir(&dir).unwrap();
+            Self(dir.join("pack-index.toml"))
+        }
+
+        /// Keep `body`, last tried `age` before `now`.
+        fn keep(&self, body: &str, now: SystemTime, age: u64) {
+            fs::write(&self.0, body).unwrap();
+            let file = File::options().write(true).open(&self.0).unwrap();
+            file.set_modified(now - Duration::from_secs(age)).unwrap();
+        }
+
+        /// What `current` gives when the server answers `answer`, and the
+        /// deadline it was asked under, if it was asked.
+        #[allow(clippy::type_complexity)]
+        fn current(
+            &self,
+            installed: bool,
+            now: SystemTime,
+            answer: Option<&str>,
+        ) -> (io::Result<(Vec<Listed>, bool)>, Option<Option<Duration>>) {
+            let asked = Cell::new(None);
+            let got = current(&self.0, installed, now, &|within| {
+                asked.set(Some(within));
+                answer
+                    .map(|body| body.as_bytes().to_vec())
+                    .ok_or_else(|| io::Error::other("offline"))
+            });
+            (got, asked.get())
+        }
+    }
+
+    impl Drop for Cache {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+
+    const DAY: u64 = 24 * 60 * 60;
+
+    #[test]
+    fn a_higher_version_is_one_whose_numbers_are_higher() {
+        assert!(newer("3.14.11-r10", "3.14.11-r9"));
+        assert!(newer("3.15.0-r0", "3.14.11-r9"));
+        assert!(newer("99999999999999999999999-r0", "3-r0"));
+        assert!(!newer("3.14.11-r3", "3.14.11-r3"));
+        assert!(!newer("3.14.11-r03", "3.14.11-r3"));
+        assert!(!newer("3.14.11-r2", "3.14.11-r3"));
+    }
+
+    #[test]
+    fn with_nothing_installed_the_list_is_fetched_without_a_deadline() {
+        let (cache, now) = (Cache::new("first"), SystemTime::now());
+        cache.keep("", now, 0);
+        let (got, asked) = cache.current(false, now, Some(LIST));
+        let (list, fresh) = got.unwrap();
+        assert_eq!((list[0].name.as_str(), fresh, asked), ("python", true, Some(None)));
+        assert_eq!(fs::read_to_string(&cache.0).unwrap(), LIST);
+    }
+
+    #[test]
+    fn a_list_tried_within_a_day_is_not_fetched_again() {
+        let (cache, now) = (Cache::new("recent"), SystemTime::now());
+        cache.keep(LIST, now, DAY - 60);
+        let (got, asked) = cache.current(true, now, None);
+        let (list, fresh) = got.unwrap();
+        assert_eq!((list.len(), fresh, asked), (1, false, None));
+        cache.keep(LIST, now, DAY + 60);
+        let (_, asked) = cache.current(true, now, Some(LIST));
+        assert_eq!(asked, Some(Some(Duration::from_secs(2))));
+    }
+
+    #[test]
+    fn a_failed_or_unreadable_answer_keeps_the_old_list_and_counts_as_a_try() {
+        let now = SystemTime::now();
+        let long = format!("{LIST}#{}", "x".repeat(65536));
+        for (label, answer) in [
+            ("offline", None),
+            ("page", Some("<html>not found</html>")),
+            ("cut", Some("[[pack]]\nname = 'pyth")),
+            ("long", Some(long.as_str())),
+        ] {
+            let cache = Cache::new(label);
+            cache.keep(LIST, now, 2 * DAY);
+            let (list, fresh) = cache.current(true, now, answer).0.unwrap();
+            assert_eq!((list.len(), fresh), (1, false), "{label}");
+            assert_eq!(fs::read_to_string(&cache.0).unwrap(), LIST, "{label}");
+            assert_eq!(cache.current(true, now, answer).1, None, "{label}");
+        }
+        // With no list kept there is still a try to remember.
+        let cache = Cache::new("never");
+        assert!(cache.current(true, now, None).0.unwrap().0.is_empty());
+        assert_eq!(cache.current(true, now, None).1, None);
+    }
+
+    #[test]
+    fn a_first_fetch_that_fails_is_an_error_and_writes_nothing() {
+        let cache = Cache::new("nothing");
+        assert!(cache.current(false, SystemTime::now(), None).0.is_err());
+        assert!(!cache.0.exists());
+    }
+}

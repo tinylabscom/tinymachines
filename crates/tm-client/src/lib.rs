@@ -30,6 +30,8 @@ mod managed;
 #[cfg(unix)]
 mod names;
 #[cfg(unix)]
+mod pack_list;
+#[cfg(unix)]
 mod packs;
 #[cfg(unix)]
 mod senders;
