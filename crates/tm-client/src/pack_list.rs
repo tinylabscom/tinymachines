@@ -36,7 +36,7 @@ pub(crate) struct Listed {
 
 /// The largest file a pack can be: a full software disk, its manifest, and room
 /// for the header and signature.
-const MAX_FILE: u64 = MAX_SOFTWARE_DISK_BYTES + 2 * MAX_MANIFEST_BYTES as u64;
+pub(crate) const MAX_FILE: u64 = MAX_SOFTWARE_DISK_BYTES + 2 * MAX_MANIFEST_BYTES as u64;
 
 impl Listed {
     /// Whether every field is safe to print and could name a pack. Anyone who can
