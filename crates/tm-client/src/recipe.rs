@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -56,11 +56,48 @@ pub struct Recipe {
     licenses: Vec<PathBuf>,
     /// Where a package Alpine has deleted is kept, named by its SHA-256.
     mirror: Option<String>,
+    /// Tarballs from elsewhere, unpacked after everything else.
+    #[serde(default, rename = "source")]
+    sources: Vec<Source>,
     #[serde(default, rename = "application")]
     applications: Vec<Application>,
     /// The recipe's own file.
     #[serde(skip)]
     path: PathBuf,
+}
+
+/// A `.tar.gz` from a URL, one for each architecture, unpacked into `into`. Its
+/// files are not changed, and nothing of it is kept on the mirror.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Source {
+    into: String,
+    aarch64: String,
+    x86_64: String,
+}
+
+impl Source {
+    fn url(&self, arch: GuestArch) -> &str {
+        match arch {
+            GuestArch::Aarch64 => &self.aarch64,
+            GuestArch::X86_64 => &self.x86_64,
+        }
+    }
+
+    /// An absolute folder below the root, and HTTPS URLs, all of which a lock
+    /// can hold.
+    fn is_plain(&self) -> bool {
+        let text = |text: &str| {
+            text.bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+        };
+        let folder = self.into.strip_prefix('/').is_some_and(|into| {
+            into.split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..")
+        });
+        let url = |url: &str| url.starts_with("https://") && text(url);
+        folder && text(&self.into) && url(&self.aarch64) && url(&self.x86_64)
+    }
 }
 
 /// What to do with the lock beside a recipe.
@@ -90,6 +127,9 @@ struct Locked {
     disk: String,
     /// SHA-256 of each package, by file name.
     packages: BTreeMap<String, String>,
+    /// SHA-256 of each tarball, by URL.
+    #[serde(default)]
+    sources: BTreeMap<String, String>,
 }
 
 /// Disks a recipe made, removed when this is dropped.
@@ -131,6 +171,11 @@ impl Recipe {
         if recipe.name.is_empty() || recipe.name.contains(['/', '.', '\0']) {
             return Err(named(&"bad pack name"));
         }
+        if !recipe.sources.iter().all(Source::is_plain) {
+            return Err(named(
+                &"a source needs an absolute folder as into, and https URLs",
+            ));
+        }
         recipe.path = path.to_owned();
         Ok(recipe)
     }
@@ -144,6 +189,13 @@ impl Recipe {
         self.disks_from(lock, &|url, size, out| {
             tm_runtime::fetch::download(url, size, out)
         })
+    }
+
+    /// Whether the disk may be published. One holding a tarball from elsewhere
+    /// may not: only what signs it may, and each machine builds the disk itself.
+    #[must_use]
+    pub fn publishes_disk(&self) -> bool {
+        self.sources.is_empty()
     }
 
     /// What to sign, for `arch` and its disk.
@@ -233,6 +285,14 @@ impl Recipe {
         for name in &self.exclude {
             let _ = write!(request, " !{name}");
         }
+        for source in &self.sources {
+            let Source {
+                into,
+                aarch64,
+                x86_64,
+            } = source;
+            let _ = write!(request, " [{into} {aarch64} {x86_64}]");
+        }
         request
     }
 
@@ -295,6 +355,8 @@ impl Recipe {
         nodes.retain(|node| !path_of(node).starts_with("/."));
         self.remove_from(&mut nodes)?;
         self.relocate(&mut nodes, arch, dir)?;
+        // After the edits above, so that none of them touches a source's files.
+        self.add_sources(&mut nodes, arch, pinned, dir, download, &mut made)?;
         self.add_licenses(&mut nodes)?;
 
         let disk = dir.join("disk.ext4");
@@ -335,6 +397,61 @@ impl Recipe {
             Some(pin) if *pin != digest => Err(invalid("it does not match the lock")),
             _ => Ok(digest),
         }
+    }
+
+    fn add_sources(
+        &self,
+        nodes: &mut Vec<Node>,
+        arch: GuestArch,
+        pinned: Option<&Locked>,
+        dir: &Path,
+        download: Download,
+        made: &mut Locked,
+    ) -> io::Result<()> {
+        for (number, source) in self.sources.iter().enumerate() {
+            let url = source.url(arch);
+            let named = |error: &dyn std::fmt::Display| invalid(format!("{url}: {error}"));
+            let archive = dir.join(format!("source-{number}"));
+            download(url, MAX_DOWNLOAD, &mut File::create(&archive)?)
+                .map_err(|error| named(&error))?;
+            let digest = sha256(&archive)?;
+            if pinned.is_some_and(|pinned| pinned.sources.get(url) != Some(&digest)) {
+                return Err(named(&"it does not match the lock"));
+            }
+            made.sources.insert(url.to_owned(), digest);
+            let spool = dir.join(format!("source-{number}-spool"));
+            fs::create_dir(&spool)?;
+            let mut tree = Tree::new(&spool);
+            tree.apply_gzip(File::open(&archive)?)
+                .map_err(|error| named(&error))?;
+            let mut folder = String::new();
+            for part in source.into.split('/').skip(1) {
+                folder = format!("{folder}/{part}");
+                add_dir(nodes, &folder);
+            }
+            let mut taken: BTreeMap<String, bool> = nodes
+                .iter()
+                .map(|node| (path_of(node).to_owned(), matches!(node, Node::Dir { .. })))
+                .collect();
+            if taken.get(&source.into) != Some(&true) {
+                return Err(named(&format!("{} is not a folder", source.into)));
+            }
+            for mut node in tree.into_nodes() {
+                if path_of(&node) == "/" {
+                    continue;
+                }
+                place_in(&mut node, &source.into);
+                let is_dir = matches!(node, Node::Dir { .. });
+                match taken.insert(path_of(&node).to_owned(), is_dir) {
+                    None => nodes.push(node),
+                    Some(true) if is_dir => {}
+                    Some(_) => {
+                        return Err(named(&format!("it would replace {}", path_of(&node))));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn remove_from(&self, nodes: &mut Vec<Node>) -> io::Result<()> {
@@ -424,6 +541,12 @@ impl Lock {
             );
             for (name, digest) in &locked.packages {
                 let _ = writeln!(text, "\"{name}\" = \"{digest}\"");
+            }
+            if !locked.sources.is_empty() {
+                let _ = write!(text, "\n[{arch}.sources]\n");
+                for (url, digest) in &locked.sources {
+                    let _ = writeln!(text, "\"{url}\" = \"{digest}\"");
+                }
             }
         }
         text
@@ -554,6 +677,54 @@ fn resolve(
             format!("{from}{}-{}.apk", package.name, package.version)
         })
         .collect())
+}
+
+/// Move an unpacked node below `folder`, and make it root's.
+fn place_in(node: &mut Node, folder: &str) {
+    let below = |path: &mut String| *path = format!("{folder}{path}");
+    match node {
+        Node::Dir { path, owner, .. }
+        | Node::FileFromHost { path, owner, .. }
+        | Node::Symlink { path, owner, .. } => {
+            below(path);
+            *owner = Owner::ROOT;
+        }
+        Node::HardLink { path, target } => {
+            below(path);
+            below(target);
+        }
+    }
+}
+
+/// Write what of the pack at `pack` comes before its disk: the part that names
+/// and signs the disk, and holds none of it.
+///
+/// # Errors
+/// Refuses a pack that does not end with `disk`, writing nothing.
+pub fn write_prefix(pack: &Path, disk: &Path, out: &mut dyn Write) -> io::Result<()> {
+    let mut whole = File::open(pack)?;
+    let mut disk = File::open(disk)?;
+    let not_its_end = || invalid("the pack does not end with its disk");
+    let prefix = whole
+        .metadata()?
+        .len()
+        .checked_sub(disk.metadata()?.len())
+        .ok_or_else(not_its_end)?;
+    whole.seek(SeekFrom::Start(prefix))?;
+    let (mut ours, mut theirs) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+    loop {
+        let read = disk.read(&mut ours)?;
+        if read == 0 {
+            break;
+        }
+        whole.read_exact(&mut theirs[..read])?;
+        if ours[..read] != theirs[..read] {
+            return Err(not_its_end());
+        }
+    }
+    whole.seek(SeekFrom::Start(0))?;
+    io::copy(&mut whole.take(prefix), out)?;
+    Ok(())
 }
 
 fn path_of(node: &Node) -> &str {
