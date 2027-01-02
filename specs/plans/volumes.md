@@ -29,6 +29,34 @@ a volume name.
 (a random `VolumeId`, the size and the format version), `key` (64 random bytes,
 mode 0600) and `disk` (a sparse file of that size).
 
+## Mount paths
+
+A volume carries whatever one run wrote into the next, so it may not sit where
+Linux or our guest looks for programs, libraries or configuration. A mount path
+is refused when it is `/`, or when its first part is one of:
+
+- Linux: `bin`, `boot`, `dev`, `etc`, `home`, `lib`, `lib32`, `lib64`,
+  `libx32`, `lost+found`, `opt`, `proc`, `root`, `run`, `sbin`, `srv`, `sys`,
+  `tmp`, `usr`, `var`
+- our guest: `app`, `image`, `init`, `software`, `tm-random`, `upper`, `work`
+
+So `/data`, `/volumes/notes` and `/mnt/notes` work and `/var/lib/notes` does
+not. The path is absolute and already normal (no `.`, `..`, `//` or trailing
+`/`), one volume's path is not inside another's, and the guest refuses rather
+than follow a symbolic link on the way there. The host checks the path before
+admission and the guest checks it again before mounting.
+
+A volume is mounted `nosuid,nodev`. Programs can still run from it, since an app
+may install software there. A new volume's files belong to the user the app runs
+as.
+
+## Formatting
+
+The host records in `volume.toml` that a volume has been formatted, and it is
+formatted only while that record is absent. The guest never decides from what is
+on the disk: with a wrong key a formatted volume looks blank. A volume that will
+not open is refused, never formatted.
+
 ## One writer
 
 A `WriteLease` is an exclusive OS lock on `volume.toml`. The process that runs
@@ -59,13 +87,18 @@ host, or detect altered ciphertext (XTS has no integrity check).
 
 ## Attaching
 
-- HVF: a writable virtio-blk device over `disk`, with flush passed to the host.
+- HVF: a writable virtio-blk device over `disk`. A guest flush calls
+  `sync_data`, which on macOS makes the drive write its cache.
 - Firecracker: a second drive with `cache_type` `Writeback`. Its default ignores
   the guest's flushes and would lose acknowledged writes.
 - On stop the guest unmounts before it resets. After a crash the journal is
   replayed at the next attach.
 - A run with a volume boots cold at first, and `--require-warm` refuses it: a
   warm VM was saved without the drive.
+- The disk is sparse and no space is reserved, so a full host disk gives the app
+  write errors before its volume looks full.
+- TRIM is not passed through: it would show which parts of a volume are in use.
+  The cost is that `disk` never shrinks.
 - The receipt records the `VolumeId`, name, mount path, attach and detach.
 
 ## Checkpoints
@@ -89,7 +122,9 @@ after a crash holds an unplayed journal, which is replayed when the restored
 volume is first attached.
 
 Not in this design: compressed exports (ciphertext does not compress, so they
-need their own format), VM state, and growing a volume.
+need their own format), VM state, growing a volume, moving one to another
+machine, and read-only attach. Read-only would have to be enforced by the host,
+not only by a mount flag in the guest.
 
 ## What slice 6b has to leave room for
 
@@ -106,8 +141,8 @@ need their own format), VM state, and growing a volume.
 4. Checkpoint and `create --from`.
 
 Each command gets a passing and a refusing scenario. Refusals to witness: a
-second writer, a missing volume, a missing or wrong key, a mount path that hides
-a system directory, a base without dm-crypt, a checkpoint or `--from`
+second writer, a missing volume, a missing or wrong key, a refused mount path, a
+volume that does not open (it is not formatted), a base without dm-crypt, a checkpoint or `--from`
 without CoW, `--from` onto a name in use, and removing a volume that has checkpoints. Steps
 are done only when they pass on HVF and Firecracker (x86_64 and arm64).
 
