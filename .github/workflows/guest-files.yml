@@ -141,7 +141,8 @@ jobs:
             --title "Guest files ($tag)" \
             --notes "What tinymachine downloads to set a machine up. The kernels are GPL-2.0 with the Linux syscall note, not Apache 2.0; their source, configuration and build script are attached. NOTICE.md covers the rest. Publish with immutable releases on, and never delete it." \
             out/* source/*
-          gh release edit "$tag" --draft=false
+          # Publishing takes the "Latest" label, which the install link follows, unless refused here.
+          gh release edit "$tag" --draft=false --latest=false
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
