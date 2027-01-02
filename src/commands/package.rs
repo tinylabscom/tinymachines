@@ -143,14 +143,16 @@ impl SealArgs {
         #[cfg(not(unix))]
         let key: Option<Vec<u8>> = None;
         #[cfg(unix)]
-        super::project::fetch_packs(&self.packs, &config, format)?;
+        let packs = super::project::fetch_packs(&self.packs, &[], &config, format)?;
+        #[cfg(not(unix))]
+        let packs = self.packs;
         let mut sealed = Client::local().seal_program(
             program,
             &config,
             ProgramSelection {
                 memory_mib: self.memory_mib,
                 base: self.base.as_deref(),
-                packs: &self.packs,
+                packs: &packs,
                 app_signing_key: key.as_deref(),
                 image_root: None,
             },

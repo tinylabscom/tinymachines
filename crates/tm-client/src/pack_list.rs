@@ -16,6 +16,8 @@ use crate::local::{invalid, publish};
 /// Where the official packs are listed. A list older programs cannot read is `v2`.
 pub(crate) const URL: &str =
     "https://raw.githubusercontent.com/tinylabscom/tinymachines-packs/main/index-v1.toml";
+/// How the config names a pack fetched by URL; no pack's own name starts so.
+pub(crate) const URL_ENTRY: &str = "url-";
 /// The most of a list that is read.
 pub(crate) const MAX_BYTES: u64 = 64 * 1024;
 pub(crate) const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -47,6 +49,7 @@ impl Listed {
                 .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
         };
         valid_artifact_selector(&self.name)
+            && !self.name.starts_with(URL_ENTRY)
             && word(&self.version)
             && word(&self.arch)
             && self.url.starts_with("https://")
@@ -218,6 +221,7 @@ mod tests {
     fn an_entry_no_pack_has_is_skipped_and_the_others_are_kept() {
         for (from, to) in [
             ("'python'", "\"py\\u001b[2J\""),
+            ("'python'", "'url-0123456789abcdef'"),
             ("'3.14.11-r3'", "\"1\\u001b]0;x\\u0007\""),
             ("'aarch64'", "\"a\\nb\""),
             ("'https://a/p'", "\"https://a/\\u001b[1m\""),

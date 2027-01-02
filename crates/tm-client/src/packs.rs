@@ -331,12 +331,20 @@ pub fn parse_url(spec: &str) -> io::Result<Option<(&str, Option<PackageDigest>)>
     Ok(Some((url, Some(id))))
 }
 
-/// The config entry for the pack at `url`: no pack's own name, so it takes none.
+/// The config entry for the pack at `url`.
 pub fn url_name(url: &str) -> String {
-    format!(
-        "url-{}",
-        &PackageDigest::of(url.as_bytes()).to_string()[..16]
-    )
+    let digest = PackageDigest::of(url.as_bytes()).to_string();
+    format!("{}{}", pack_list::URL_ENTRY, &digest[..16])
+}
+
+/// No pack may call itself what a URL's entry is called, or it would pass for it.
+fn own_name(name: &str) -> io::Result<()> {
+    if name.starts_with(pack_list::URL_ENTRY) {
+        return Err(invalid(format!(
+            "no pack may be named {name}: names starting url- are for packs fetched by URL"
+        )));
+    }
+    Ok(())
 }
 
 /// Where the pack `name` with the digest `pin` is copied, beside the config.
@@ -542,6 +550,7 @@ fn add(
 ) -> io::Result<String> {
     let (claims, pin) = pack_claims(pack)?;
     let publisher = claims.publisher.name;
+    own_name(&claims.name)?;
     let name = entry_name.map_or_else(|| claims.name.clone(), str::to_owned);
     let key_id = claims.publisher.key_id;
     let text = fs::read_to_string(owner_config)
@@ -673,6 +682,7 @@ fn install(
         )));
     }
     let publisher = claims.publisher.name;
+    own_name(&claims.name)?;
     let name = entry_name.map_or(claims.name, str::to_owned);
     if claims.publisher.key_id != key_id {
         return Err(invalid(format!("pack {name} was signed with another key")));
@@ -1380,6 +1390,18 @@ pub(crate) mod tests {
         assert_eq!(scratch.text(), before);
         scratch.add_from(AT, keys, Some(&bytes)).0.unwrap();
         assert!(scratch.add_from(&wrong, &[], None).0.is_err());
+    }
+
+    #[test]
+    fn no_pack_can_take_the_entry_a_url_would_have() {
+        let scratch = Scratch::new("squat");
+        let (pack, public) = scratch.pack(&url_name(AT), "acme", &key(), b"one");
+        let before = scratch.text();
+        let (added, asked) = scratch.add(&pack, std::slice::from_ref(&public), true);
+        assert!(added.unwrap_err().to_string().contains("url-"));
+        let id = PackageDigest::of(&public);
+        assert!(install_pack(&pack, &public, id, &scratch.config()).is_err());
+        assert_eq!((asked, scratch.text()), (0, before));
     }
 
     #[test]
