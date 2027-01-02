@@ -314,11 +314,12 @@ fn body(
     let trust = "snapshot = \"builder/boot-trust.toml\"\npublisher = \"boot-fixture\"\n\
                  minimum_generation = 1\n";
     // A base that mounts disk packs takes no program without a pack, so it is
-    // not the default. `image` is for programs that run on a container image.
+    // not the default. Packs hold ordinary programs, so `disk-packs` has the same
+    // guest as `image`, which runs programs on a container image.
     let mut pinned = Vec::new();
     for (base, guest, mounts) in [
         ("fixture", "", false),
-        ("disk-packs", "", true),
+        ("disk-packs", "image-", true),
         ("image", "image-", true),
     ] {
         let seal = if mounts {
@@ -631,6 +632,9 @@ mod tests {
         for base in ["fixture", "disk-packs", "image"] {
             assert!(home.folder(&pins).join(format!("{base}.boot")).is_file());
         }
+        // Ordinary programs, in a pack too, need the image guest's `epoll` and `futex`.
+        let disks = home.read(&format!("{}/disk-packs.boot", pins.digest));
+        assert!(disks.windows(14).any(|bytes| bytes == b"image-kernel 1"));
         assert_eq!(
             home.read(&format!("{}/firecracker", pins.digest)),
             b"firecracker 1"

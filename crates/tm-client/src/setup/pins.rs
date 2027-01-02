@@ -69,6 +69,9 @@ pub(super) fn guest_pins(
     if files.len() != wanted.len() {
         return Err(malformed(&format!("not every file is pinned for {arch}")));
     }
+    // Setup runs again when this changes: raise it when the bases it writes from
+    // the same files change.
+    lines.push_str("bases 2\n");
     Ok(Some(GuestPins {
         arch,
         files,
