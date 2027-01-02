@@ -80,7 +80,8 @@ invocation). Name the end-user's key file with `--model-credential`, in the run
 configuration, in `installed.toml`, or in `owner-build.toml` for `run <folder>`, with
 `model_credential` (a path under the owner directory; the file must be a
 regular file with mode 0600 holding one token).
-A run with `--pack` takes the flag, or `TINYMACHINES_MODEL_CREDENTIAL`, too. Every
+A run with `--pack` takes the flag, or `TINYMACHINES_MODEL_CREDENTIAL`, too; for a
+folder, a key in `owner-build.toml` is used before the variable's. Every
 program it starts may use the key, so name it only with packs you trust with it. A
 `model_credential` in a run configuration or `installed.toml` is not applied to it.
 The host reads it, connects to `api.anthropic.com` over certificate-verified

@@ -161,7 +161,9 @@ pub(super) fn run(
     input: Option<&Path>,
     output: Output,
 ) -> Result<(), Error> {
-    check_model_credential(model_credential.as_deref())?;
+    // `owner-build.toml` may still name another key than the environment's.
+    let environment = environment_model_credential(packs);
+    check_model_credential(model_credential.as_deref().or(environment.as_deref()))?;
     announce(
         &format!("Building {} from source", project.display()),
         output,
@@ -185,9 +187,7 @@ pub(super) fn run(
     refuse_unused_memory(memory_mib, &built.machine)?;
     launch_built(
         |dir| kept(built.machine, dir),
-        model_credential
-            .or(built.model_credential)
-            .or_else(|| environment_model_credential(packs)),
+        model_credential.or(built.model_credential).or(environment),
         &config,
         input,
         output,
