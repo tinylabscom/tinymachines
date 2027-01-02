@@ -100,12 +100,19 @@ A recipe can also have:
 | `remove` | Files and directories to leave out; `*` stands for part of a name |
 | `licenses` | License texts to put in `/licenses`, from the recipe's folder or below it |
 | `mirror` | URL under which packages Alpine has deleted are kept, each named by its SHA-256 |
+| `[[source]]` | A `.tar.gz` from a URL: `into`, the folder to unpack it in, and an `aarch64` and an `x86_64` HTTPS URL |
 
 Programs are changed to use the loader and libraries on the pack's own disk, so they
 start from `/software/NAME`. Other absolute paths in a package are not changed.
 When several packages provide what one needs, name the one to use in `packages`.
 Only Alpine's `main` repository is read, and install scripts are not run. Alpine's
 signature on its index is not checked when a lock is written, so review what it pins.
+
+A source is for software you may use but not redistribute. The lock holds each
+download's SHA-256, nothing of it goes to the `mirror`, and its files are not
+changed: `remove` and the loader change do not reach them. The build then also
+writes `NAME-ARCH.tinypack-prefix`, the signature without the disk. Publish that
+and the recipe and lock, never the pack.
 
 To sign contents made another way, use `package seal-pack`.
 

@@ -50,7 +50,7 @@ pub use packs::{
     pack_names, search_packs,
 };
 #[cfg(unix)]
-pub use recipe::{LockUse, Recipe, RecipeDisks};
+pub use recipe::{LockUse, Recipe, RecipeDisks, write_prefix};
 #[cfg(unix)]
 pub use senders::SenderList;
 #[cfg(unix)]

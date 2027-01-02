@@ -99,3 +99,20 @@ Scenario: public packages: Python starts by name and for a script from a recipe'
   When I run "machine run --pack python-${arch}.tinypack --key home/state/keys/pack.public -- main.py"
   Then it succeeds
   And the output contains "script ran OpenSSL 3."
+
+Scenario: public packages: a pack holding a downloaded tarball gives a prefix to publish
+  Given a file "web.toml" containing "name = 'web'"
+  And I add "version = '1'" to "web.toml"
+  And I add "publisher = 'me'" to "web.toml"
+  And I add "alpine = '3.25'" to "web.toml"
+  And I add "packages = []" to "web.toml"
+  And I add "[[source]]" to "web.toml"
+  And I add "into = '/lib'" to "web.toml"
+  And I add "aarch64 = 'https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz'" to "web.toml"
+  And I add "x86_64 = 'https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz'" to "web.toml"
+  When I run "package build web.toml"
+  Then it succeeds
+  And the output contains "never a pack"
+  And the output contains "web-aarch64.tinypack-prefix"
+  When I run "package build --check web.toml"
+  Then it succeeds

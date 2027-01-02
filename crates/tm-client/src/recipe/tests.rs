@@ -406,3 +406,114 @@ fn a_license_from_outside_the_recipes_folder_is_refused() {
         bench.refused(LockUse::Keep, "outside the recipe's folder");
     }
 }
+
+const SOURCES: &str = "[[source]]\ninto = '/vendor'\n\
+    aarch64 = 'https://vendor/arm.tgz'\nx86_64 = 'https://vendor/x86.tgz'\n";
+
+impl Bench {
+    /// Serve both tarballs, holding a program that names the usual loader.
+    fn vendor(&self, body: &[u8]) {
+        for (file, arch) in ["arm", "x86"].into_iter().zip(GuestArch::ALL) {
+            let mut program = program(&format!("/lib/ld-musl-{arch}.so.1"));
+            program.extend(body);
+            self.files.borrow_mut().insert(
+                format!("https://vendor/{file}.tgz"),
+                package(&[("package/tool", &program)]),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_tarball_is_added_unchanged_and_pinned() {
+    let bench = Bench::new();
+    bench.vendor(b"vendor build");
+    let without = bench.build(LockUse::Keep).unwrap();
+    assert!(!holds(&without[0], b"vendor build"));
+
+    bench.recipe(&format!("{RECIPE}{SOURCES}"));
+    bench.refused(LockUse::Keep, "--update");
+    let first = bench.build(LockUse::Update).unwrap();
+    for (disk, arch) in first.iter().zip(GuestArch::ALL) {
+        let mut program = program(&format!("/lib/ld-musl-{arch}.so.1"));
+        program.extend(b"vendor build");
+        // Byte for byte: it still names the loader it was built with.
+        assert!(holds(disk, &program));
+    }
+    let lock: Lock = toml::from_str(&bench.lock().unwrap()).unwrap();
+    assert_eq!(lock.aarch64.sources.len(), 1);
+    assert!(lock.x86_64.sources.contains_key("https://vendor/x86.tgz"));
+    assert_eq!(bench.build(LockUse::Check).unwrap(), first);
+
+    bench.vendor(b"other build");
+    bench.refused(LockUse::Keep, "does not match the lock");
+}
+
+#[test]
+fn a_tarball_never_comes_from_the_mirror() {
+    let bench = Bench::new();
+    bench.vendor(b"vendor build");
+    bench.recipe(&format!("{RECIPE}{SOURCES}"));
+    bench.build(LockUse::Keep).unwrap();
+    let kept = bench
+        .files
+        .borrow_mut()
+        .remove("https://vendor/arm.tgz")
+        .unwrap();
+    let lock: Lock = toml::from_str(&bench.lock().unwrap()).unwrap();
+    let digest = &lock.aarch64.sources["https://vendor/arm.tgz"];
+    bench
+        .files
+        .borrow_mut()
+        .insert(format!("https://mirror/kept/{digest}"), kept);
+    bench.refused(LockUse::Keep, "no https://vendor/arm.tgz");
+}
+
+#[test]
+fn a_tarball_replaces_nothing_and_stays_inside_the_disk() {
+    let bench = Bench::new();
+    bench.vendor(b"vendor build");
+    bench.files.borrow_mut().insert(
+        "https://vendor/arm.tgz".into(),
+        package(&[("bin/tool", b"replacement")]),
+    );
+    bench.recipe(&format!("{RECIPE}{}", SOURCES.replace("/vendor'", "/usr'")));
+    bench.refused(LockUse::Keep, "/usr/bin/tool");
+    for (from, to) in [
+        ("'/vendor'", "'vendor'"),
+        ("'/vendor'", "'/vendor/..'"),
+        ("'/vendor'", "'/'"),
+        ("https://vendor/arm.tgz", "http://vendor/arm.tgz"),
+        ("https://vendor/arm.tgz", "https://vendor/a\"b"),
+    ] {
+        bench.recipe(&format!("{RECIPE}{}", SOURCES.replace(from, to)));
+        bench.refused(LockUse::Keep, "tool.toml");
+    }
+}
+
+#[test]
+fn only_a_disk_without_tarballs_may_be_published() {
+    let bench = Bench::new();
+    let recipe = || Recipe::load(&bench.dir.0.join("tool.toml")).unwrap();
+    assert!(recipe().publishes_disk());
+    bench.recipe(&format!("{RECIPE}{SOURCES}"));
+    assert!(!recipe().publishes_disk());
+}
+
+#[test]
+fn a_prefix_is_the_pack_without_its_disk() {
+    let bench = Bench::new();
+    let (pack, disk) = (bench.dir.0.join("pack"), bench.dir.0.join("disk"));
+    fs::write(&pack, b"signaturedisk").unwrap();
+    fs::write(&disk, b"disk").unwrap();
+    let mut prefix = Vec::new();
+    write_prefix(&pack, &disk, &mut prefix).unwrap();
+    assert_eq!(prefix, b"signature");
+    // Nothing is written unless the pack really ends with that disk.
+    for other in [&b"dusk"[..], b"longer than the whole pack"] {
+        fs::write(&disk, other).unwrap();
+        let mut prefix = Vec::new();
+        assert!(write_prefix(&pack, &disk, &mut prefix).is_err());
+        assert!(prefix.is_empty());
+    }
+}

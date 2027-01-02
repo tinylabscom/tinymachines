@@ -17,7 +17,7 @@ use tm_client::{
 };
 
 #[cfg(unix)]
-use tm_client::{LockUse, Recipe};
+use tm_client::{LockUse, Recipe, write_prefix};
 
 use crate::{error::Error, local, output::Output};
 
@@ -365,6 +365,9 @@ impl BuildArgs {
             fs::create_dir_all(&self.output)?;
             for output in &outputs {
                 local::unused_output(output)?;
+                if !recipe.publishes_disk() {
+                    local::unused_output(&prefix_of(output))?;
+                }
             }
         }
         let built = recipe.disks(lock)?;
@@ -380,12 +383,26 @@ impl BuildArgs {
                 let pin = local::publish_with(output, |file| sealed.write(file))?;
                 key_id = sealed.key_id.to_string();
                 let _ = write!(lines, "\nsealed {}\n  archive pin: {pin}", output.display());
+                let prefix = if recipe.publishes_disk() {
+                    None
+                } else {
+                    let prefix = prefix_of(output);
+                    local::publish_with(&prefix, |file| write_prefix(output, disk, file))?;
+                    let _ = write!(lines, "\n  to publish: {}", prefix.display());
+                    Some(prefix.display().to_string())
+                };
                 packs.push(json!({
                     "arch": arch.as_str(), "path": output.display().to_string(),
                     "archive_pin": pin.to_string(), "manifest": sealed.manifest.to_string(),
+                    "prefix": prefix,
                 }));
             }
             let _ = write!(lines, "\npublisher key id: {key_id}");
+            if !recipe.publishes_disk() {
+                lines.push_str(
+                    "\nthe packs hold software from elsewhere: publish the prefix, never a pack",
+                );
+            }
             if let Some(public) = own_public {
                 let _ = write!(lines, "\npublisher public key: {}", public.display());
             }
@@ -397,6 +414,14 @@ impl BuildArgs {
             })
         })
     }
+}
+
+/// Where the part of `pack` that may be published goes.
+#[cfg(unix)]
+fn prefix_of(pack: &Path) -> PathBuf {
+    let mut name = pack.as_os_str().to_owned();
+    name.push("-prefix");
+    name.into()
 }
 
 /// The key file's bytes, or this machine's own pack key and its public half's path.
