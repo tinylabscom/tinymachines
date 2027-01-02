@@ -7,6 +7,7 @@ mod error;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod host_page;
 mod image;
+mod launcher;
 #[cfg(unix)]
 pub mod local_peer;
 #[cfg(unix)]
@@ -18,6 +19,7 @@ mod typed_ahead;
 pub use cores::use_fast_cores;
 pub use error::ProbeError;
 pub use image::{BootImage, ImageHash};
+pub use launcher::command;
 #[cfg(unix)]
 pub use own_memory::protect_own_memory;
 #[cfg(unix)]

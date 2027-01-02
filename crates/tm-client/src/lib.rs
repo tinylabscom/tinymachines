@@ -72,7 +72,9 @@ pub use tm_runtime::launch::{
     LaunchTrust, LocalBackend, LocalPolicy, LocalRun, ReadAhead, Readiness, ReadinessRefusal,
     RunMessage, RunMessages, SOFTWARE_MEMORY_MIB, TrustSource, VerifyLaunchError, WarmStart,
 };
-pub use tm_runtime::launch::{WARM_JANITOR_ARG, enroll_key, reset_clock, run_warm_janitor};
+pub use tm_runtime::launch::{
+    WARM_JANITOR_ARG, command, enroll_key, reset_clock, run_warm_janitor,
+};
 pub use tm_runtime::mailbox::{
     AttachResult, CallResult, CancelResult, CastResult, Enrolled, LiveEvent, LocalBrokerOptions,
     LocalEndpoint, MAX_BODY_LEN, MailboxPeer, ModelGrant, OutputSource, Rights, Senders,

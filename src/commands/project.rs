@@ -232,9 +232,13 @@ pub(super) fn run(
     config: Option<PathBuf>,
     packs: &Packs,
     memory_mib: Option<NonZeroU32>,
+    model_credential: Option<PathBuf>,
     input: Option<&Path>,
     output: Output,
 ) -> Result<(), Error> {
+    // `owner-build.toml` may still name another key than the environment's.
+    let environment = environment_model_credential(packs);
+    check_model_credential(model_credential.as_deref().or(environment.as_deref()))?;
     announce(
         &format!("Building {} from source", project.display()),
         output,
@@ -261,9 +265,11 @@ pub(super) fn run(
         },
     )?;
     refuse_unused_memory(memory_mib, &built.machine)?;
+    let added = model_credential.is_some() || built.model_credential.is_none();
     launch_built(
         |dir| kept(built.machine, dir),
-        built.model_credential,
+        model_credential.or(built.model_credential).or(environment),
+        added,
         &config,
         input,
         output,
@@ -276,9 +282,12 @@ pub(super) fn run_words(
     config: Option<PathBuf>,
     packs: &Packs,
     memory_mib: Option<NonZeroU32>,
+    model_credential: Option<PathBuf>,
     input: Option<&Path>,
     output: Output,
 ) -> Result<(), Error> {
+    let model_credential = model_credential.or_else(|| environment_model_credential(packs));
+    check_model_credential(model_credential.as_deref())?;
     if config.is_none() && !packs.packs.is_empty() {
         set_up()?;
     }
@@ -305,7 +314,43 @@ pub(super) fn run_words(
         },
     )?;
     refuse_unused_memory(memory_mib, &built)?;
-    launch_built(|dir| kept(built, dir), None, &config, input, output)
+    launch_built(
+        |dir| kept(built, dir),
+        model_credential,
+        true,
+        &config,
+        input,
+        output,
+    )
+}
+
+/// What a receipt records as the policy: the owner file's digest, unless the run
+/// was also granted a key that the file does not name.
+fn policy_digest(owner: &[u8], added_key: Option<&Path>) -> PackageDigest {
+    match added_key {
+        None => PackageDigest::of(owner),
+        Some(key) => PackageDigest::of(
+            &[
+                owner,
+                b"\0model_credential=",
+                key.as_os_str().as_encoded_bytes(),
+            ]
+            .concat(),
+        ),
+    }
+}
+
+/// `TINYMACHINES_MODEL_CREDENTIAL`, which a run gets only when it names a pack.
+fn environment_model_credential(packs: &Packs) -> Option<PathBuf> {
+    std::env::var_os("TINYMACHINES_MODEL_CREDENTIAL")
+        .filter(|path| !packs.packs.is_empty() && !path.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Refuse a bad key file before anything is downloaded, built or trusted.
+fn check_model_credential(path: Option<&Path>) -> Result<(), Error> {
+    path.map(ModelGrant::anthropic).transpose()?;
+    Ok(())
 }
 
 /// A machine without a software disk boots one size only.
@@ -385,6 +430,7 @@ pub(super) fn run_image(
     launch_built(
         |_| Ok((machine, Some(in_use))),
         None,
+        false,
         &config,
         input,
         output,
@@ -429,12 +475,15 @@ fn kept(mut built: SealedMachine, dir: &Path) -> Result<(MachineFile, Option<Fil
 fn launch_built(
     machine: impl FnOnce(&Path) -> Result<(MachineFile, Option<File>), Error>,
     model_credential: Option<PathBuf>,
+    // Whether the key, if any, was named outside `config`.
+    added: bool,
     config: &Path,
     input: Option<Vec<u8>>,
     output: Output,
 ) -> Result<(), Error> {
     let worker = std::env::current_exe()?;
     let owner = read_bounded(config, 64 * 1024)?;
+    let policy = policy_digest(&owner, model_credential.as_deref().filter(|_| added));
     let root = config
         .parent()
         .ok_or("the build configuration has no directory")?;
@@ -475,7 +524,7 @@ fn launch_built(
                     boot_bundle: source(&machine.base_trust),
                 },
                 policy: LocalPolicy {
-                    digest: PackageDigest::of(&owner),
+                    digest: policy,
                     max_vcpus: 1,
                     max_memory_mib: machine.memory_mib,
                     backend,
@@ -570,6 +619,13 @@ mod tests {
         let refused = ask(&unknown(), Output::Json).unwrap_err().to_string();
         assert!(refused.contains("is not trusted"), "{refused}");
         assert!(refused.contains("#<key ID>"), "{refused}");
+    }
+
+    #[test]
+    fn a_key_the_owner_file_does_not_name_changes_the_policy_digest() {
+        let alone = policy_digest(b"owner", None);
+        assert_eq!(alone, PackageDigest::of(b"owner"));
+        assert_ne!(policy_digest(b"owner", Some(Path::new("key"))), alone);
     }
     use std::fs;
     use tm_client::{FirecrackerSandbox, LocalBackend};

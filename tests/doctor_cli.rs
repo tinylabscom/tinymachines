@@ -53,6 +53,13 @@ fn firecracker_reports_the_selected_probe() -> Result<(), Box<dyn std::error::Er
             .output()?;
         let body: serde_json::Value = serde_json::from_slice(&run.stdout)?;
         assert_eq!(body["firecracker_sandbox"], provider.as_str());
+        // The AppArmor advice is for a namespace refusal, not for every refusal.
+        let message = body["message"].as_str().unwrap_or_default();
+        assert_eq!(
+            message.contains("AppArmor"),
+            message.contains("namespace confinement"),
+            "{message}"
+        );
         // Our sandbox is set up by the program that asks, which a test cannot be.
         if provider == Namespaces {
             continue;

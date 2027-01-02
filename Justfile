@@ -81,6 +81,8 @@ fmt:
 # Run clippy across the workspace
 lint:
     cargo clippy --workspace --locked --all-targets {{all_features}} -- -D warnings
+    # Shipped code starts processes in one place (tools/launch-lint/clippy.toml).
+    CLIPPY_CONF_DIR="{{justfile_directory()}}/tools/launch-lint" cargo clippy --workspace --locked --lib --bins {{all_features}} -- -A warnings -A clippy::all -D clippy::disallowed_methods
 
 # Run workspace tests
 test:

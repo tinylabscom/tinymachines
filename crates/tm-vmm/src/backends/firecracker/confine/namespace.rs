@@ -389,6 +389,8 @@ fn install_filter(fd: RawFd) -> io::Result<()> {
 }
 
 /// Become the payload. Runs as PID 1 and returns only on failure.
+// The sandbox replaces itself with the Firecracker we staged.
+#[allow(clippy::disallowed_methods)]
 fn enter(
     request: &Request,
     supervisor: &OwnedFd,
