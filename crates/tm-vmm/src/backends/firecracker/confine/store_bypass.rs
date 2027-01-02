@@ -49,7 +49,8 @@ pub(in super::super) fn check_host() -> Result<(), ProbeError> {
     match checked {
         Ok(true) => Ok(()),
         _ => Err(ProbeError::new(
-            "host cannot enforce speculative store bypass protection",
+            "host cannot enforce speculative store bypass protection; no setting turns this \
+             check off; see the operator guide",
         )),
     }
 }

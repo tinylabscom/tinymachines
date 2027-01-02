@@ -639,11 +639,14 @@ pub fn doctor_with_sandbox(
                 .map(|()| Readiness::Firecracker(sandbox))
                 .map_err(|error| {
                     let advice = match sandbox {
-                        FirecrackerSandbox::Namespaces => "A host that restricts user namespaces needs the AppArmor profile; see the operator guide.",
-                        FirecrackerSandbox::Builtin => "To check the default sandbox instead, rerun doctor without --sandbox.",
+                        FirecrackerSandbox::Namespaces => "",
+                        FirecrackerSandbox::Builtin => {
+                            " To check the default sandbox instead, rerun doctor without --sandbox."
+                        }
                     };
                     ReadinessRefusal::FirecrackerUnavailable(format!(
-                        "Firecracker probe (sandbox={}): {error}. {advice}", sandbox.as_str()
+                        "Firecracker probe (sandbox={}): {error}.{advice}",
+                        sandbox.as_str()
                     ))
                 })
         }

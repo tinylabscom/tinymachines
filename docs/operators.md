@@ -214,6 +214,9 @@ Some Linux hosts are refused, in either sandbox unless noted:
 - **Any arm64 host** whose kernel cannot rule out or force the mitigation for
   speculative store bypass. A Raspberry Pi 4 on older boot firmware is one; newer
   firmware forces the mitigation and the board is accepted.
+  A Lima machine on an M4 Mac, using Apple's virtualization, is another, and
+  nothing set inside it changes that. No TinyMachines setting turns this check
+  off.
 - **Kernels newer than we have reviewed.** The built-in sandbox accepts Landlock
   ABI 2 to 12. Both sandboxes refuse a VM process with a thread name they do not
   know, which a kernel update can add. After a kernel update, run `doctor` for
