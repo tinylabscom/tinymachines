@@ -59,6 +59,8 @@ jobs:
             cp "$from/boot.provenance" "out/${as}boot.provenance-$ARCH"
           done
           cp "$work/fixtures/firecracker" "out/firecracker-$ARCH"
+          cp "$work/fixtures/format/format.cpio" "out/format.cpio-$ARCH"
+          cp "$work"/downloads/e2fsprogs-*.tar.xz tools/boot-bundle/build-format.sh source/
           # Committed with the pins, so CI sees when the pinned archive moves on.
           {
             awk -v name="firecracker/linux-$ARCH" '$1 == name { sub(/^sha256:/, "source_sha256=", $3); print $3 }' tools/pins.txt

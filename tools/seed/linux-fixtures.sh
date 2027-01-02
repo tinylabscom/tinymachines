@@ -81,6 +81,12 @@ bash "$boot/build-initramfs.sh" "$out/kernel-$key" "$out/fixtures/mailbox"
 cp "$out/kernel-$key/$image" "$out/fixtures/mailbox/kernel"
 bash "$boot/build-initramfs.sh" "$out/image-kernel-$key" "$out/fixtures/image"
 cp "$out/image-kernel-$key/$image" "$out/fixtures/image/kernel"
+# The formatter a new volume's first launch appends; one serves both guests.
+version=$(version_of e2fsprogs)
+fetch "$dl/e2fsprogs-$version.tar.xz" \
+    "https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v$version/e2fsprogs-$version.tar.xz" \
+    "$(digest e2fsprogs)"
+bash "$boot/build-format.sh" "$out/kernel-$key" "$dl/e2fsprogs-$version.tar.xz" "$out/fixtures/format"
 # The name the scenarios use on every host.
 ln "$out/fixtures/mailbox/kernel" "$out/fixtures/mailbox/Image"
 "$cc" -std=c17 -Os -Wall -Wextra -Werror -static -s \
