@@ -38,6 +38,25 @@ fn a_package_that_is_missing_ambiguous_or_excluded_for_nothing_is_refused() {
 }
 
 #[test]
+fn a_recipe_decides_between_packages_that_provide_the_same() {
+    let index = parse_index(&format!("P:sh-app\nV:1-r0\nD:either\n\n{INDEX}"));
+    for (wanted, exclude, chosen) in [
+        (
+            &["sh-app", "two"][..],
+            &[][..],
+            &["sh-app-1-r0.apk", "two-1-r0.apk"][..],
+        ),
+        (&["sh-app"], &["two"], &["one-1-r0.apk", "sh-app-1-r0.apk"]),
+        (&["sh-app"], &["one", "two"], &["sh-app-1-r0.apk"]),
+    ] {
+        let found = resolve(&index, &names(wanted), &names(exclude)).unwrap();
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), chosen);
+    }
+    let error = resolve(&index, &names(&["sh-app", "one", "two"]), &[]).unwrap_err();
+    assert!(error.to_string().contains("one, two"), "{error}");
+}
+
+#[test]
 fn a_removal_names_whole_path_parts() {
     for (pattern, path, is) in [
         ("usr/lib", "/usr/lib", true),

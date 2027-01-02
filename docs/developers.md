@@ -103,6 +103,7 @@ A recipe can also have:
 
 Programs are changed to use the loader and libraries on the pack's own disk, so they
 start from `/software/NAME`. Other absolute paths in a package are not changed.
+When several packages provide what one needs, name the one to use in `packages`.
 Only Alpine's `main` repository is read, and install scripts are not run. Alpine's
 signature on its index is not checked when a lock is written, so review what it pins.
 

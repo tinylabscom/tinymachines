@@ -472,28 +472,41 @@ fn resolve(
             continue;
         }
         let need = bare(need);
-        let package = match index.iter().find(|package| package.name == need) {
-            Some(package) => package,
-            None => {
-                let mut offers = index
-                    .iter()
-                    .filter(|package| package.provides.iter().any(|name| bare(name) == need));
-                match (offers.next(), offers.next()) {
-                    (Some(package), None) => package,
-                    (None, _) => return Err(invalid(format!("no package provides {need}"))),
-                    (Some(one), Some(two)) => {
-                        return Err(invalid(format!(
-                            "{need} is provided by {}, {} and maybe others",
-                            one.name, two.name
-                        )));
-                    }
+        let named = index.iter().find(|package| package.name == need);
+        let offers: Vec<&Package> = match named {
+            Some(package) => vec![package],
+            None => index
+                .iter()
+                .filter(|package| package.provides.iter().any(|name| bare(name) == need))
+                .collect(),
+        };
+        if offers.is_empty() {
+            return Err(invalid(format!("no package provides {need}")));
+        }
+        let (left_out, mut offers): (Vec<&Package>, Vec<&Package>) = offers
+            .into_iter()
+            .partition(|package| exclude.contains(&package.name));
+        for package in left_out {
+            unused.remove(package.name.as_str());
+        }
+        // Of several, the recipe decides by naming one.
+        if offers.len() > 1 && offers.iter().any(|package| wanted.contains(&package.name)) {
+            offers.retain(|package| wanted.contains(&package.name));
+        }
+        match offers[..] {
+            [] => {}
+            [package] => {
+                if chosen.insert(&package.name, package).is_none() {
+                    open.extend(package.needs.iter().map(String::as_str));
                 }
             }
-        };
-        if exclude.contains(&package.name) {
-            unused.remove(package.name.as_str());
-        } else if chosen.insert(&package.name, package).is_none() {
-            open.extend(package.needs.iter().map(String::as_str));
+            _ => {
+                let names: Vec<&str> = offers.iter().map(|offer| offer.name.as_str()).collect();
+                return Err(invalid(format!(
+                    "{need} is provided by {}; name one of them in packages",
+                    names.join(", ")
+                )));
+            }
         }
     }
     if let Some(name) = unused.first() {
