@@ -525,11 +525,7 @@ copied; these are the rules for messages.
 - On HVF the registers, timer and interrupt controller have to be saved and put
   back in a fixed order.
 
-```text
-tinymachine snapshot <name>
-tinymachine clone <snapshot> --name <new-name>
-tinymachine restore <snapshot>
-```
+[clone.md](clone.md) owns the commands and how the saved state is kept.
 
 ## Risks and how to meet them
 
