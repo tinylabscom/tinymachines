@@ -1,6 +1,6 @@
 # Clone and checkpoint: copies of a running machine
 
-**Status: proposed. Nothing is built.** Part of [plan.md](../plan.md) slice 7.
+**Status: agreed. Nothing is built.** Part of [plan.md](../plan.md) slice 7.
 [mailbox-messages.md](mailbox-messages.md#snapshots-and-clones) holds the rules
 a clone follows. [warm-launch.md](warm-launch.md) is the save and restore this
 reuses, and how it holds a saved VM. [volumes.md](volumes.md) owns disks, and
@@ -166,12 +166,12 @@ For scale: saving 4096 MiB took 10 s on an x86_64 NVMe host and 86 s on a
 Raspberry Pi 5's SD card, both synced to the drive. The original is paused for
 the save. Step 1 measures it without the sync.
 
-## Decisions for the owner
+## Decided by the owner
 
-1. **Is a clone between calls worth shipping first?** It copies files, not a
-   running program. If the running program is the point, steps 4 and 5 ship
-   together.
-2. **A clone's memory may reach the drive unencrypted** (proposed, as warm does),
-   against encrypting every clone, which pays for the format on each one.
-3. **Key in a file**, as volumes proposes. Both would move to a passphrase or
-   hardware wrapping together.
+1. **A clone between calls ships first**, then a clone during a call.
+2. **A clone's memory may reach the drive unencrypted**, as with a warm snapshot,
+   although a clone's holds app data. Encrypting every clone would pay for the
+   format on each one.
+3. **A checkpoint's key is a file**, as volumes proposes. It protects only a copy
+   made without the key, and a backup of the whole state folder holds both. Both
+   would move to a passphrase or hardware wrapping together.

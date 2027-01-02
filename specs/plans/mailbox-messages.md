@@ -498,8 +498,9 @@ copied; these are the rules for messages.
   new session and epoch; it does not carry over grants.
 - An app that knows nothing about us keeps what it had in memory. Clones share
   its random state and any secret typed into `stdin`.
-- A snapshot holds all guest memory, so it is encrypted at rest. Credentials
-  the host substitutes are never in it.
+- A snapshot holds all guest memory, so one that is kept is encrypted at rest;
+  [clone.md](clone.md#the-saved-state) covers a clone, which keeps none.
+  Credentials the host substitutes are never in it.
 - A snapshot restores only on the backend and architecture that made it.
   Anything else is refused.
 - **Every backend.** `pause`, `snapshot` and `restore` join the backend trait.
@@ -517,7 +518,7 @@ copied; these are the rules for messages.
   carry IDs, so a reconnect cannot repeat one.
 - Memory is mapped privately from the saved file, which stays unchanged while in
   use. A disk with clones layered on it is not deleted.
-- Memory, processor state and disks are encrypted and authenticated.
+- Kept memory, processor state and disks are encrypted and authenticated.
 - A restore is refused if the backend, architecture, processor features or
   format differ, or if the machine holds state bound to its host.
 - Booting from scratch always remains possible; a changed image or app discards
