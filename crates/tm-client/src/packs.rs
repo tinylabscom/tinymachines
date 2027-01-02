@@ -50,7 +50,7 @@ pub struct PackPublisher {
 const OFFICIAL: &str = "tinylabscom";
 /// SHA-384 of its public key, so a new key needs a new release.
 const OFFICIAL_KEY: &str = "0daed2c999c1bd612b2a8560cbd80ad298ee08e548224a289034193fea2d0e257154375e915f5d53c87486e09f9a504a";
-/// The entry for `name` and this host in the list.
+/// The entry for `name` and this host in the list, which is newest first.
 fn published<'a>(list: &'a [Listed], name: &str) -> Option<&'a Listed> {
     list.iter()
         .find(|pack| pack.name == name && pack.arch == std::env::consts::ARCH)
@@ -59,8 +59,7 @@ fn published<'a>(list: &'a [Listed], name: &str) -> Option<&'a Listed> {
 /// The official list as `pack_list::current` gives it; `always` fetches it.
 fn official_list(installed: bool, always: bool) -> io::Result<Vec<Listed>> {
     let state = local_root(LocalTree::State)?;
-    // Failing to make it shows when the list is kept.
-    let _ = private_root(&state);
+    private_root(&state)?;
     let now = std::time::SystemTime::now();
     let now = if always {
         // Due, whenever it was last tried.

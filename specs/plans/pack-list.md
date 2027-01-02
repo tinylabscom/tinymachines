@@ -34,7 +34,10 @@ size = 67119318
 sha384 = "25e4…"
 ```
 
-The list is read up to 64 KiB. `PUBLISHED` is deleted; the official key ID stays
+The list is read up to 64 KiB. For one name and architecture it is newest first:
+the first entry wins. An entry no pack has, such as one with a missing field, an
+impossible size or unprintable text, is skipped; a document that is not a list is
+refused whole. `PUBLISHED` is deleted; the official key ID stays
 built in.
 
 A listed download is installed only if its size and digest match the list, and

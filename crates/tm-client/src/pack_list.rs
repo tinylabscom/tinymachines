@@ -56,25 +56,27 @@ impl Listed {
     }
 }
 
-/// The packs a list names.
+/// The packs a list names. An entry no pack has is skipped, so one this program
+/// cannot read does not hide the others.
 ///
 /// # Errors
-/// Refuses a list that is too long, is not one, or holds an entry no pack has.
+/// Refuses a list that is too long or is not one.
 pub(crate) fn parse(bytes: &[u8]) -> io::Result<Vec<Listed>> {
     #[derive(Deserialize)]
     struct List {
-        pack: Vec<Listed>,
+        pack: Vec<toml::Value>,
     }
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid("the pack list is too long"));
     }
-    let list = toml::from_slice::<List>(bytes)
-        .map_err(|_| invalid("the pack list is unreadable"))?
-        .pack;
-    if !list.iter().all(Listed::plausible) {
-        return Err(invalid("the pack list holds an entry no pack has"));
-    }
-    Ok(list)
+    let list =
+        toml::from_slice::<List>(bytes).map_err(|_| invalid("the pack list is unreadable"))?;
+    Ok(list
+        .pack
+        .into_iter()
+        .filter_map(|entry| entry.try_into().ok())
+        .filter(Listed::plausible)
+        .collect())
 }
 
 /// Whether version `candidate` is higher than `installed`: their runs of digits,
@@ -213,9 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn a_list_with_text_or_a_size_no_pack_has_is_refused() {
-        let list = LIST;
-        assert!(parse(list.as_bytes()).is_ok());
+    fn an_entry_no_pack_has_is_skipped_and_the_others_are_kept() {
         for (from, to) in [
             ("'python'", "\"py\\u001b[2J\""),
             ("'3.14.11-r3'", "\"1\\u001b]0;x\\u0007\""),
@@ -223,9 +223,14 @@ mod tests {
             ("'https://a/p'", "\"https://a/\\u001b[1m\""),
             ("'https://a/p'", "'http://a/p'"),
             ("size = 4", "size = 1099511627776"),
+            ("size = 4\n", ""),
+            ("size = 4", "size = 'four'"),
         ] {
-            let bad = list.replacen(from, to, 1);
-            assert!(bad != list && parse(bad.as_bytes()).is_err(), "{to}");
+            let bad = LIST.replacen(from, to, 1);
+            assert!(bad != LIST, "{to}");
+            let list = parse(format!("{bad}{LIST}").as_bytes()).unwrap();
+            assert_eq!(list.len(), 1, "{to}");
+            assert_eq!(list[0].url, "https://a/p", "{to}");
         }
     }
 
