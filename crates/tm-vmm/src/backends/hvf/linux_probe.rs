@@ -67,6 +67,10 @@ const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
 const PSCI_FEATURES: u64 = 0x8400_000a;
 const MAILBOX_QUANTUM: Duration = Duration::from_millis(5);
 const MAILBOX_EXIT_BUDGET: usize = 64;
+/// How long a guest may take to answer about a save: as long as it may to boot.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(8);
+/// The word to hold: a length no mailbox frame has.
+const HOLD: [u8; 4] = [0xff; 4];
 
 /// Direct Apple Hypervisor.framework cold backend for the Slice 4 arm64 profile.
 pub struct Hvf;
@@ -151,6 +155,50 @@ impl HvfVm<'_> {
             return Err(failure("mailbox is not available"));
         }
         self.device.read_mailbox_rx(out).map_err(failure)
+    }
+
+    /// Pause this VM, save it to the empty `file` and let it carry on. Returns
+    /// the digest of what was saved, for [`CheckedSnapshot::carry_on`].
+    ///
+    /// Call it between submissions: the guest takes the word to hold only then.
+    ///
+    /// # Errors
+    /// Requires an idle mailbox, and fails if the guest cannot be saved or does
+    /// not answer.
+    pub fn save(
+        &mut self,
+        file: &std::fs::File,
+        hash: crate::DiskHash,
+    ) -> Result<[u8; crate::DISK_HASH_BYTES], ProbeError> {
+        self.ask(&HOLD, b"TMHELD01")?;
+        let digest = snapshot::write(self, file, hash);
+        // It carries on even if it could not be saved.
+        self.ask(b"TMBACK01", b"TMBACKOK")?;
+        digest
+    }
+
+    /// Send `word` on the mailbox and require `answer`. A guest that does not
+    /// give it can only be stopped.
+    fn ask(&mut self, word: &[u8], answer: &[u8; 8]) -> Result<(), ProbeError> {
+        let deadline = Instant::now() + ANSWER_TIMEOUT;
+        let (mut sent, mut got, mut received) = (0, [0; 8], 0);
+        while received < got.len() {
+            if sent < word.len() {
+                sent += self.queue_mailbox_tx(&word[sent..])?;
+            }
+            let progress = self.run_mailbox_slice()?;
+            received += self.read_mailbox_rx(&mut got[received..])?;
+            if received < got.len()
+                && (progress != MailboxProgress::Running || Instant::now() >= deadline)
+            {
+                break;
+            }
+        }
+        if &got != answer {
+            self.phase = Phase::MailboxFailed;
+            return Err(failure("the guest did not answer about a save"));
+        }
+        Ok(())
     }
 
     /// Run the mailbox VM for one fixed time and exit budget, then return it paused.
@@ -321,6 +369,42 @@ impl VmBackend for Hvf {
             inputs.application_digest,
             inputs.software_disks,
         )
+    }
+}
+
+impl CheckedSnapshot {
+    /// Run a copy of a guest that [`HvfVm::save`] saved. It has its app already.
+    /// It takes messages once it confirms new random state.
+    ///
+    /// # Errors
+    /// Refuses a guest saved before it had its app, other software disks, and a
+    /// guest that does not confirm.
+    pub fn carry_on<'a>(
+        self,
+        software_disks: crate::SoftwareDisks<'a>,
+    ) -> Result<HvfVm<'a>, ProbeError> {
+        // Never sent: the guest's app is in its saved memory.
+        let (mut device, mut blocks) =
+            devices(BootProtocol::Mailbox, &[0], &[0; 48], software_disks)?;
+        self.check_disks(blocks.len())?;
+        if !self.is_running() {
+            return Err(failure("snapshot is of a waiting guest"));
+        }
+        let cpu = self.resume(&mut device, &mut blocks)?;
+        let mut vm = HvfVm {
+            cpu,
+            device,
+            blocks,
+            phase: Phase::Mailbox,
+        };
+        let seed = [
+            &b"TMSEED01"[..],
+            &host_entropy::<48>()?,
+            &snapshot::unix_nanos()?.to_be_bytes(),
+        ]
+        .concat();
+        vm.ask(&seed, b"TMSEEDED")?;
+        Ok(vm)
     }
 }
 

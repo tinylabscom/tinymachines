@@ -247,6 +247,12 @@ proxy, or guest trust authority for upstream connections.
   uses. No approval means no send. Revocation must prevent new effects under
   the old grant; define the disposition of in-flight work for each connector.
   A cancelled wait is not proof that an effect did not occur.
+- The host gives each request an ID and records it durably before sending
+  anything. Every record and reply about that request names it. Where the action's
+  service accepts an idempotency key, the host sends this ID. The guest cannot
+  choose it. A request that may have been sent is `unknown` and is not sent
+  again by the host; asking again is a new request with a new ID and needs its
+  own grant or approval.
 
 The existing model connector is a narrower preview, not evidence that this
 general contract is implemented. Resource policy for external effects needs

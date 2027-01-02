@@ -43,6 +43,12 @@ A program with no note after its loaded segments is refused.
 - Alpine's index is trusted as HTTPS serves it; its signature is not checked.
 - Dependency versions are not compared, and install scripts do not run.
 
+## To do
+
+- [ ] Check Alpine's signature on the index against release keys built in, and each
+  new package against the index's checksum, before a lock pins it. Builds from an
+  existing lock already check every package against its SHA-256.
+
 ## Evidence
 
 2027-01-02, x86_64 Linux. `python` 3.14.11 with the packages of the published `r3`:

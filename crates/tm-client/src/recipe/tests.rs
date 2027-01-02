@@ -391,3 +391,18 @@ fn a_note_before_the_loaded_segments_moves_after_them() {
     assert_eq!(new[load..load + 56], old[note..note + 56]);
     assert_eq!(new[note], 1);
 }
+
+#[test]
+fn a_license_from_outside_the_recipes_folder_is_refused() {
+    let bench = Bench::new();
+    let secret = Scratch(bench.dir.0.with_extension("secret"));
+    fs::create_dir(&secret.0).unwrap();
+    let key = secret.0.join("key");
+    fs::write(&key, "private").unwrap();
+    std::os::unix::fs::symlink(&key, bench.dir.0.join("texts/link")).unwrap();
+    let up = format!("../{}/key", secret.0.file_name().unwrap().to_str().unwrap());
+    for license in [key.to_str().unwrap(), &up, "texts/link"] {
+        bench.recipe(&RECIPE.replace("texts/MIT", license));
+        bench.refused(LockUse::Keep, "outside the recipe's folder");
+    }
+}
