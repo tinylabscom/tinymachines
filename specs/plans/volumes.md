@@ -112,6 +112,9 @@ host, or detect altered ciphertext (XTS has no integrity check).
 - TRIM is not passed through: it would show which parts of a volume are in use.
   The cost is that `disk` never shrinks.
 - The receipt records the `VolumeId`, name, mount path, attach and detach.
+- The receipt also records, apart from the exit status, whether each volume was
+  unmounted: `clean` only when the guest reported that the unmount succeeded,
+  otherwise `unknown`. An app that exits 0 does not show its writes were saved.
 
 ## Checkpoints
 
@@ -155,7 +158,8 @@ not only by a mount flag in the guest.
 Each command gets a passing and a refusing scenario. Refusals to witness: a
 second writer, a missing volume, a missing or wrong key, a mount path outside
 `/data`, removing a formatted volume without `--force`, a
-volume that does not open (it is not formatted), a base without dm-crypt, a checkpoint or `--from`
+volume that does not open (it is not formatted), a run whose unmount fails or is
+never reported (its receipt says `unknown`), a base without dm-crypt, a checkpoint or `--from`
 without CoW, `--from` onto a name in use, and removing a volume that has checkpoints. Steps
 are done only when they pass on HVF and Firecracker (x86_64 and arm64).
 
