@@ -1279,9 +1279,12 @@ static int accept_host(int fd);
 
 /* In the relay of a guest the host connects to, its line to PID 1. */
 static int keeper = -1;
+/* Whether the host connects to this guest (Firecracker) or is dialed (HVF). */
+static int host_connects;
 
-/* The host is about to save this guest, which drops every connection, so listen
- * again before saying so. The host then says whether this guest carried on or is
+/* The host is about to save this guest. Firecracker drops every connection as it
+ * does, so a guest it connects to listens again before saying so; HVF keeps the
+ * stream, so a guest that dialed carries on with it. The host then says whether this guest carried on or is
  * a copy. A copy gets new random state and the time before it does anything else,
  * which only PID 1 may set. Returns the new channel, or -1. */
 static int hold(int channel)
@@ -1290,11 +1293,14 @@ static int hold(int channel)
     const unsigned char holding = 'H';
     if (keeper < 0 || send_exact(keeper, &holding, 1, 0) != 0 || read_exact(keeper, word, 1) != 0)
         return -1;
-    int data = listener(host_port);
-    if (data < 0 || send_exact(channel, (const unsigned char *)"TMHELD01", 8, 0) != 0)
+    int data = -1;
+    if ((host_connects && (data = listener(host_port)) < 0) ||
+        send_exact(channel, (const unsigned char *)"TMHELD01", 8, 0) != 0)
         return -1;
-    close(channel);
-    channel = accept_host(data);
+    if (host_connects) {
+        close(channel);
+        channel = accept_host(data);
+    }
     if (channel < 0 || read_exact(channel, word, sizeof(word)) != 0)
         return -1;
     const int copy = memcmp(word, "TMSEED01", sizeof(word)) == 0;
@@ -1541,16 +1547,17 @@ static void others(pid_t relay, int signal)
         kill(relay, SIGCONT);
 }
 
-/* Serve the relay until it ends. Before a save it says so, and the control port
- * listens again; after one the host has connected there anew, and a copy needs
- * its random state and time set here. */
+/* Serve the relay until it ends. Before a save it says so, and the app's
+ * processes stop; after one a copy needs its random state and time set here. A
+ * guest the host connects to also listens on its control port again, where the
+ * host connects anew. */
 static void keep(pid_t relay, int line, int *finish)
 {
     /* Without SA_RESTART, so that an ending child interrupts the read. */
     const struct sigaction woken = { .sa_handler = child_ended };
     if (sigaction(SIGCHLD, &woken, NULL) != 0)
         return;
-    int control = -1;
+    int control = -1, held = 0;
     for (;;) {
         /* Reap the app's orphans, but leave the relay for the one who judges it. */
         siginfo_t ended = {0};
@@ -1565,21 +1572,25 @@ static void keep(pid_t relay, int line, int *finish)
             continue;
         if (n != 1)
             break;
-        if (kind == 'H' && control < 0) {
+        if (kind == 'H' && !held) {
+            held = 1;
             others(relay, SIGSTOP);
-            control = listener(control_port);
-            if (control < 0 || send_exact(line, &kind, 1, 0) != 0)
+            if ((host_connects && (control = listener(control_port)) < 0) ||
+                send_exact(line, &kind, 1, 0) != 0)
                 break;
             continue;
         }
-        if ((kind != 'S' && kind != 'B') || control < 0)
+        if ((kind != 'S' && kind != 'B') || !held)
             break;
-        int again = accept_host(control);
-        control = -1;
-        if (again < 0)
-            break;
-        close(*finish);
-        *finish = again;
+        held = 0;
+        if (host_connects) {
+            int again = accept_host(control);
+            control = -1;
+            if (again < 0)
+                break;
+            close(*finish);
+            *finish = again;
+        }
         if (kind == 'S' ? reseed(line) != 0
                         : send_exact(line, (const unsigned char *)"TMBACKOK", 8, 0) != 0)
             break;
@@ -1589,6 +1600,7 @@ static void keep(pid_t relay, int line, int *finish)
         close(control);
 }
 
+/* Fork the relay, which takes the app and serves `channel`, and keep it. */
 static int run_relay(int *finish, int channel)
 {
     int line[2];
@@ -1645,7 +1657,8 @@ static void boot(void)
 int main(void)
 {
     /* The kernel hands PID 1 unknown NAME=value boot arguments as environment. */
-    if (getenv("TM_HOST_CONNECTS") != NULL) {
+    host_connects = getenv("TM_HOST_CONNECTS") != NULL;
+    if (host_connects) {
         if (keep_stdio() == 0 && prepare_machine() == 0 && mount_software() == 0)
             boot();
         reboot(RB_AUTOBOOT);
@@ -1655,23 +1668,9 @@ int main(void)
         reboot(RB_AUTOBOOT);
         return 125;
     }
-    int channel = host_channel();
-    int app = channel < 0 ? -1 : receive_app(channel);
-    int result = -1;
-    if (app >= 0) {
-        /* PID 1 keeps shutdown authority, not the mailbox descriptors. */
-        pid_t relay_child = fork();
-        if (relay_child == 0)
-            _exit(run_mailbox(channel, app) == 0 ? 0 : 125);
-        close(app);
-        close(channel);
-        channel = -1;
-        result = wait_for_success(relay_child);
-        if (release_volumes() != 0)
-            result = -1;
-    }
-    if (channel >= 0)
-        close(channel);
+    /* There is no second stream to close here: the reset says how it ended. */
+    int channel = host_channel(), none = -1;
+    int result = channel < 0 ? -1 : run_relay(&none, channel);
     if (result != 0) {
         reboot(RB_AUTOBOOT);
         return 125;

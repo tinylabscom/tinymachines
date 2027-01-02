@@ -2,12 +2,14 @@
 #define _GNU_SOURCE
 #include <poll.h>
 #include <dirent.h>
+#include <signal.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -17,7 +19,7 @@ enum {
     list_root = 1, follow_log = 2, follow_for_attach = 3, invalid_output = 4,
     split_secret = 5, flood_output = 6, route_peer_call = 7, route_peer_cast = 8,
     route_peer_secret = 9,
-    timing_stream = 10, domain_events = 11,
+    timing_stream = 10, domain_events = 11, keep_note = 12,
 };
 
 /* Disposable witness value; never an operator credential. */
@@ -259,6 +261,56 @@ error:
     return -1;
 }
 
+/* Witnesses of what two copies of one machine share. */
+static void continued(int signal)
+{
+    (void)signal;
+    unsigned char random[16];
+    int woken = open("/tmp/woken", O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (woken >= 0 && getrandom(random, sizeof(random), 0) == sizeof(random))
+        for (size_t i = 0; i < sizeof(random); ++i)
+            dprintf(woken, "%02x", random[i]);
+    close(woken);
+}
+
+/* A process left running, which notes random bytes whenever it is continued. */
+static int stay(void)
+{
+    const struct sigaction action = { .sa_handler = continued };
+    if (sigaction(SIGCONT, &action, NULL) != 0)
+        return -1;
+    pid_t child = fork();
+    if (child != 0)
+        return child < 0 ? -1 : 0;
+    /* It must not hold the pipes the run is waiting to see end. */
+    for (int fd = 0; fd < 1024; ++fd)
+        close(fd);
+    for (;;)
+        pause();
+}
+
+/* Keeps the byte in /tmp/notes, and prints some random bytes, everything kept and
+ * what a process left behind has noted. Given "s", leaves that process. */
+static int note(char given)
+{
+    char kept[4096];
+    unsigned char random[16];
+    int notes = open("/tmp/notes", O_RDWR | O_CREAT | O_APPEND, 0600);
+    ssize_t n;
+    if (notes < 0 || write(notes, &given, 1) != 1 || (n = pread(notes, kept, sizeof(kept), 0)) <= 0 ||
+        getrandom(random, sizeof(random), 0) != sizeof(random))
+        return -1;
+    for (size_t i = 0; i < sizeof(random); ++i)
+        printf("%02x", random[i]);
+    printf(" %.*s|", (int)n, kept);
+    if (given == 's' && stay() != 0)
+        return -1;
+    int woken = open("/tmp/woken", O_RDONLY);
+    if (woken >= 0 && (n = read(woken, kept, sizeof(kept))) > 0)
+        printf("%.*s", (int)n, kept);
+    return fflush(stdout);
+}
+
 int main(void)
 {
     uid_t uid, euid, suid;
@@ -271,7 +323,7 @@ int main(void)
         prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1)
         return 125;
 
-    unsigned char kind, opcode, extra, timing_mode = 0, ack = app_ack;
+    unsigned char kind, opcode, extra, timing_mode = 0, given = 0, ack = app_ack;
     unsigned char target[peer_address_bytes];
     /* Run as a plain program, fd 3 has no reader and stdin is the body alone. */
     struct pollfd replies = { app_reply_fd, POLLOUT, 0 };
@@ -284,7 +336,8 @@ int main(void)
     if ((!plain && (read_once(STDIN_FILENO, &kind, 1) != 1 ||
                     (kind != app_call && kind != app_cast))) ||
         (plain ? first != 1 : read_once(STDIN_FILENO, &opcode, 1) != 1) ||
-        (opcode < list_root || opcode > domain_events) ||
+        (opcode < list_root || opcode > keep_note) ||
+        (opcode == keep_note && read_once(STDIN_FILENO, &given, 1) != 1) ||
         (opcode >= route_peer_call && opcode <= route_peer_secret &&
          read_all(STDIN_FILENO, target, sizeof(target)) != 0) ||
         (opcode == timing_stream &&
@@ -317,11 +370,15 @@ int main(void)
         if (write_timing_stream(timing_mode) != 0)
             return 1;
         length = 0;
+    } else if (opcode == keep_note) {
+        if (note((char)given) != 0)
+            return 1;
+        length = 0;
     } else if (opcode == domain_events) {
         length = domain_witness(result);
         if (length < 0)
             return 1;
-    } else if (opcode >= route_peer_call) {
+    } else if (opcode >= route_peer_call && opcode <= route_peer_secret) {
         unsigned char peer_input = opcode == route_peer_cast ? follow_for_attach :
                                   opcode == route_peer_secret ? split_secret : list_root;
         length = peer_exchange(opcode == route_peer_cast ? app_cast : app_call,
