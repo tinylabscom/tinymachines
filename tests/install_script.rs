@@ -86,6 +86,11 @@ impl Sandbox {
                  [ -n \"${SUDO_FAILS:-}\" ] && exit 1\n\
                  chmod u+w \"$BIN_DIR\"\n\"$@\"",
             ),
+            ("id", "echo \"${ID:-0}\""),
+            (
+                "apparmor_parser",
+                "echo \"apparmor_parser $*\" >>\"$LOG\"\nexit \"${PARSER:-0}\"",
+            ),
         ] {
             let path = sandbox.root.join("path").join(name);
             write(&path, &format!("#!/bin/sh\n{body}\n"), 0o755)?;
@@ -111,9 +116,30 @@ impl Sandbox {
             .output()?;
         assert!(output.status.success(), "{}", text(&output));
         let script = String::from_utf8(output.stdout)?;
-        let line = "bin_dir=/usr/local/bin\n";
-        assert_eq!(script.matches(line).count(), 1);
-        let script = script.replace(line, &format!("bin_dir={}\n", self.bin_dir().display()));
+        let mut script = script;
+        for (name, real, stand_in) in [
+            ("bin_dir", "/usr/local/bin", self.bin_dir()),
+            (
+                "restricted",
+                "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+                self.root.join("restricted"),
+            ),
+            (
+                "unconfined",
+                "/proc/sys/kernel/apparmor_restrict_unprivileged_unconfined",
+                self.root.join("unconfined"),
+            ),
+            (
+                "profile",
+                "/etc/apparmor.d/tinymachine",
+                self.root.join("profile"),
+            ),
+            ("tty", "/dev/tty", self.root.join("tty")),
+        ] {
+            let line = format!("{name}={real}\n");
+            assert_eq!(script.matches(&line).count(), 1, "{name}");
+            script = script.replace(&line, &format!("{name}={}\n", stand_in.display()));
+        }
         fs::write(self.root.join("install.sh"), script)?;
         Ok(())
     }
@@ -332,5 +358,88 @@ fn stamp_refuses_a_missing_file() -> Test {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(text(&output).contains("tinymachine-aarch64-linux-fips"));
+    Ok(())
+}
+
+/// A host that restricts user namespaces, where `doctor` fails until the
+/// profile is in.
+fn restricted(name: &str, answer: Option<&str>) -> Result<Sandbox, Box<dyn std::error::Error>> {
+    let sandbox = Sandbox::new(name)?;
+    fs::write(sandbox.root.join("restricted"), "1\n")?;
+    if let Some(answer) = answer {
+        fs::write(sandbox.root.join("tty"), answer)?;
+    }
+    Ok(sandbox)
+}
+
+const REFUSED: (&str, &str) = ("DOCTOR", "1");
+
+#[test]
+fn offers_the_profile_and_installs_it_on_yes() -> Test {
+    let sandbox = restricted("profile-yes", Some("y\n"))?;
+    let output = sandbox.run(LINUX, &[], &[REFUSED])?;
+    assert!(text(&output).contains("any local user create user namespaces"));
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/apparmor/tinymachine");
+    assert_eq!(
+        fs::read_to_string(sandbox.root.join("profile"))?,
+        fs::read_to_string(shipped)?
+    );
+    assert!(sandbox.log().contains("apparmor_parser -r "));
+    // `doctor` runs again; the stand-in still refuses.
+    assert_eq!(sandbox.log().matches("program doctor").count(), 2);
+    assert_eq!(output.status.code(), Some(1));
+    Ok(())
+}
+
+#[test]
+fn no_answer_changes_nothing() -> Test {
+    for (name, answer) in [("profile-no", Some("n\n")), ("profile-no-tty", None)] {
+        let sandbox = restricted(name, answer)?;
+        let output = sandbox.run(LINUX, &[], &[REFUSED])?;
+        assert_eq!(output.status.code(), Some(1));
+        let said = text(&output);
+        assert!(said.contains("sudo install -m 0644 tinymachine "), "{said}");
+        assert!(said.contains("sudo apparmor_parser -r "), "{said}");
+        assert!(!sandbox.root.join("profile").exists());
+        assert!(!sandbox.log().contains("apparmor_parser"));
+    }
+    Ok(())
+}
+
+#[test]
+fn no_offer_where_it_would_not_be_safe_or_useful() -> Test {
+    let unconfined = restricted("profile-unconfined", Some("y\n"))?;
+    fs::write(unconfined.root.join("unconfined"), "1\n")?;
+    let macos = restricted("profile-macos", Some("y\n"))?;
+    let present = restricted("profile-present", Some("y\n"))?;
+    fs::write(present.root.join("profile"), "kept")?;
+    // The profile trusts its path, so that path must be root's.
+    let writable = restricted("profile-writable", Some("y\n"))?;
+    for (sandbox, host, uid) in [
+        (&unconfined, LINUX, "0"),
+        (&macos, MAC, "0"),
+        (&present, LINUX, "0"),
+        (&writable, LINUX, "1000"),
+    ] {
+        let output = sandbox.run(host, &[], &[REFUSED, ("ID", uid)])?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            !sandbox.log().contains("apparmor_parser"),
+            "{}",
+            text(&output)
+        );
+    }
+    assert_eq!(fs::read_to_string(present.root.join("profile"))?, "kept");
+    Ok(())
+}
+
+#[test]
+fn a_profile_that_will_not_load_is_removed() -> Test {
+    let sandbox = restricted("profile-broken", Some("y\n"))?;
+    let output = sandbox.run(LINUX, &[], &[REFUSED, ("PARSER", "1")])?;
+    assert_eq!(output.status.code(), Some(1));
+    // Left in place, it would not be offered again.
+    assert!(!sandbox.root.join("profile").exists(), "{}", text(&output));
+    assert_eq!(sandbox.log().matches("program doctor").count(), 1);
     Ok(())
 }

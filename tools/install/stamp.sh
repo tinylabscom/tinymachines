@@ -20,4 +20,6 @@ for pair in AARCH64_MACOS:aarch64-macos X86_64_LINUX:x86_64-linux AARCH64_LINUX:
     fi
     edits="$edits;s/@SHA_${pair%:*}@/${sum%% *}/"
 done
-sed "$edits" "$(dirname "$0")/install.sh"
+tools=$(dirname "$0")
+sed -e "$edits" -e '/^@APPARMOR_PROFILE@$/{' -e "r $tools/../apparmor/tinymachine" -e d -e '}' \
+    "$tools/install.sh"

@@ -9,6 +9,65 @@ fail() {
     exit 1
 }
 
+# What lets TinyMachines create user namespaces where the host restricts them.
+apparmor_profile() {
+    cat <<'PROFILE'
+@APPARMOR_PROFILE@
+PROFILE
+}
+
+# After a refusal by `doctor`: offer the profile if that is what is missing.
+offer_profile() {
+    restricted=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+    unconfined=/proc/sys/kernel/apparmor_restrict_unprivileged_unconfined
+    profile=/etc/apparmor.d/tinymachine
+    tty=/dev/tty
+
+    [ "$(uname -s)" = Linux ] && [ "$(cat "$restricted" 2>/dev/null)" = 1 ] || return 1
+    # The profile would open a way that this host has closed.
+    [ "$(cat "$unconfined" 2>/dev/null)" != 1 ] || return 1
+    [ ! -e "$profile" ] || return 1
+    # It trusts whatever is at this path.
+    if [ "$(id -u)" != 0 ] && [ -w "$bin_dir" ]; then
+        echo "This host restricts user namespaces. No AppArmor profile is offered, because"
+        echo "$bin_dir is writable without root."
+        return 1
+    fi
+    sudo=
+    [ "$(id -u)" = 0 ] || sudo=sudo
+
+    echo
+    echo "This host restricts user namespaces, which TinyMachines needs for its sandbox."
+    echo "An AppArmor profile allows them for $bin. It also lets"
+    echo "any local user create user namespaces through this program, by injecting code"
+    echo "into it. It does not give root or weaken the sandbox around a VM."
+    answer=
+    # Stdin is this script, so the question goes to the terminal.
+    if (: <"$tty") 2>/dev/null; then
+        printf 'Install the profile with %s? [y/N] ' "${sudo:-root}"
+        read -r answer <"$tty" || answer=
+    fi
+    case $answer in
+    y | Y | yes)
+        # `set -e` does not apply here, so each step is checked.
+        apparmor_profile >"$tmp/profile" &&
+            $sudo install -m 0644 "$tmp/profile" "$profile" || return 1
+        $sudo apparmor_parser -r "$profile" || {
+            # Left in place, it would not be offered again.
+            $sudo rm -f "$profile"
+            return 1
+        }
+        ;;
+    *)
+        echo "Nothing changed. To install it yourself:"
+        echo "  curl -fsSLO https://raw.githubusercontent.com/tinylabscom/tinymachines/v$version/tools/apparmor/tinymachine"
+        echo "  sudo install -m 0644 tinymachine $profile"
+        echo "  sudo apparmor_parser -r $profile"
+        return 1
+        ;;
+    esac
+}
+
 main() {
     version='@VERSION@'
     bin_dir=/usr/local/bin
@@ -68,7 +127,9 @@ main() {
     $sudo mv -f "$new" "$bin"
     echo "Installed $bin"
 
-    "$bin" doctor || exit 1
+    if ! "$bin" doctor; then
+        offer_profile && "$bin" doctor || exit 1
+    fi
     echo "Next: tinymachine machine run python:3.12-slim"
 }
 
