@@ -866,6 +866,14 @@ pub(super) mod local {
             either!(self, vm => RunningVm::run_mailbox_slice(vm))
         }
 
+        fn save(
+            &mut self,
+            file: &File,
+            hash: DiskHash,
+        ) -> Result<[u8; DISK_HASH_BYTES], ProbeError> {
+            either!(self, vm => RunningVm::save(vm, file, hash))
+        }
+
         fn stop(self, mode: Stop) -> Result<Stopped, ProbeError> {
             either!(self, vm => RunningVm::stop(vm, mode))
         }
@@ -895,6 +903,16 @@ pub(super) mod local {
         fn run_mailbox_slice(&mut self) -> Result<MailboxProgress, ProbeError> {
             Worker::run_mailbox_slice(self)
                 .map_err(|_| ProbeError::new("native worker mailbox slice unconfirmed"))
+        }
+
+        fn save(
+            &mut self,
+            file: &File,
+            _hash: DiskHash,
+        ) -> Result<[u8; DISK_HASH_BYTES], ProbeError> {
+            // The worker hashes what it writes itself.
+            Worker::save(self, file)
+                .map_err(|_| ProbeError::new("native worker could not save the VM"))
         }
 
         fn vtimer_offset(&mut self) -> Result<Option<u64>, ProbeError> {

@@ -318,7 +318,8 @@ fn save_a_guest_while_it_runs(
     assert_eq!(parts(&note(&mut original, 1, b's')?).1, "s");
     let first = create("first")?;
     let started = std::time::Instant::now();
-    let saved = original.save(&first, hash)?;
+    // As a machine's owner saves it.
+    let saved = tm_vmm::RunningVm::save(&mut original, &first, hash)?;
     println!("paused and saved in {} ms", started.elapsed().as_millis());
     let after = note(&mut original, 2, b'b')?;
     original.stop(Stop::Abort)?;

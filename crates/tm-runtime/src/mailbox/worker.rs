@@ -11,6 +11,7 @@ mod native;
 #[path = "../../tests/support/mailbox_worker.rs"]
 pub(crate) mod tests;
 
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
@@ -18,8 +19,10 @@ use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
 use tm_package::MAX_MEMBER_BYTES;
-use tm_vmm::local_peer::send_with_files;
-use tm_vmm::{BootInputs, BootProtocol, MailboxProgress, RunningVm, Stop, Stopped};
+use tm_vmm::local_peer::{receive_with_files, send_with_files};
+use tm_vmm::{
+    BootInputs, BootProtocol, DISK_HASH_BYTES, MailboxProgress, RunningVm, Stop, Stopped,
+};
 
 use native::NativeChild;
 pub use native::run;
@@ -38,6 +41,8 @@ const PUMP: u8 = 4;
 const READ_RX: u8 = 5;
 const STOP: u8 = 6;
 const TIMER_OFFSET: u8 = 7;
+/// Save the running VM into the file that follows.
+const SAVE: u8 = 8;
 /// Carry on from a saved guest that waits for its app.
 const RESTORE: u8 = 4;
 /// The reply to a stop whose VM may still exist.
@@ -228,6 +233,26 @@ impl Worker {
         })
     }
 
+    /// Have the worker save its running VM into the empty `file`. It may hold
+    /// no other file than those it was started with, so this one is sent to it.
+    pub(crate) fn save(&mut self, file: &File) -> io::Result<[u8; DISK_HASH_BYTES]> {
+        let saved = self.exchange(|wire| {
+            wire.write_all(&[SAVE])?;
+            send_with_files(wire, &[SAVE], &[file.as_fd()])?;
+            // How long it takes grows with the guest's memory.
+            let limit = wire.read_timeout()?;
+            wire.set_read_timeout(None)?;
+            let saved = match read_byte(wire)? {
+                0 => Some(read_digest(wire)?),
+                1 => None,
+                _ => return Err(invalid()),
+            };
+            wire.set_read_timeout(limit)?;
+            Ok(saved)
+        })?;
+        saved.ok_or_else(|| io::Error::other("the worker could not save the VM"))
+    }
+
     pub(crate) fn vtimer_offset(&mut self) -> io::Result<Option<u64>> {
         self.exchange(|wire| {
             wire.write_all(&[TIMER_OFFSET])?;
@@ -285,8 +310,36 @@ fn parent() -> io::Result<(UnixStream, UnixStream)> {
     Ok((input, output))
 }
 
+/// What the parent sends: bytes, and now and then a file.
+trait Wire: Read {
+    fn file(&mut self) -> io::Result<File>;
+}
+
+impl Wire for UnixStream {
+    fn file(&mut self) -> io::Result<File> {
+        let mut files = receive_with_files(self, &mut [0])?;
+        match (files.pop(), files.is_empty()) {
+            (Some(file), true) => Ok(file.into()),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+impl Wire for &UnixStream {
+    fn file(&mut self) -> io::Result<File> {
+        self.try_clone()?.file()
+    }
+}
+
+/// Bytes held in memory carry no file.
+impl Wire for &[u8] {
+    fn file(&mut self) -> io::Result<File> {
+        Err(invalid())
+    }
+}
+
 /// Serve the parent until it is done with the VM, and report the teardown.
-fn serve(mut vm: impl RunningVm, mut input: impl Read, mut output: impl Write) -> io::Result<()> {
+fn serve(mut vm: impl RunningVm, mut input: impl Wire, mut output: impl Write) -> io::Result<()> {
     let result = drive(&mut vm, &mut input, &mut output);
     // Anything but an explicit stop destroys the guest without acknowledging it.
     let authorization = *result
@@ -314,7 +367,7 @@ fn serve(mut vm: impl RunningVm, mut input: impl Read, mut output: impl Write) -
 /// Serve the parent until it asks to stop, or goes away.
 fn drive(
     vm: &mut impl RunningVm,
-    input: &mut impl Read,
+    input: &mut impl Wire,
     output: &mut impl Write,
 ) -> io::Result<Option<Stop>> {
     let mut buffer = [0; CHUNK];
@@ -350,6 +403,19 @@ fn drive(
                     1 => Ok(Some(Stop::AcknowledgeReady)),
                     _ => Err(invalid()),
                 };
+            }
+            Ok(SAVE) => {
+                let file = input.file()?;
+                match vm.save(&file, crate::disk::hash) {
+                    Ok(digest) => {
+                        output.write_all(&[0])?;
+                        output.write_all(&digest)?;
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "the VM was not saved");
+                        output.write_all(&[1])?;
+                    }
+                }
             }
             Ok(TIMER_OFFSET) => match RunningVm::vtimer_offset(vm) {
                 Ok(Some(offset)) => {

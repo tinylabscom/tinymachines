@@ -414,6 +414,14 @@ impl Firecracker {
 }
 
 impl RunningVm for FirecrackerVm<'_> {
+    fn save(
+        &mut self,
+        file: &std::fs::File,
+        hash: crate::DiskHash,
+    ) -> Result<[u8; crate::DISK_HASH_BYTES], ProbeError> {
+        FirecrackerVm::save(self, file, hash)
+    }
+
     fn wait_ready(&mut self) -> Result<(), ProbeError> {
         if matches!(self.phase, Phase::Ready { .. } | Phase::Mailbox(_)) {
             return Ok(());

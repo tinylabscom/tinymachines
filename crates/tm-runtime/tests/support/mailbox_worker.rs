@@ -1,8 +1,9 @@
 //! The worker protocol, which is the same on every host, driven without a VM.
 
+use std::fs::File;
 use std::sync::mpsc::{Sender, channel};
 
-use tm_vmm::ProbeError;
+use tm_vmm::{DiskHash, ProbeError};
 
 use super::*;
 use crate::mailbox::owner::scripted::{Guest, echo};
@@ -67,6 +68,15 @@ impl RunningVm for StandIn {
 
     fn vtimer_offset(&mut self) -> Result<Option<u64>, ProbeError> {
         self.guest.vtimer_offset().map_err(failed)
+    }
+
+    // Only a VM that is ready can be saved here.
+    fn save(&mut self, mut file: &File, hash: DiskHash) -> Result<[u8; 48], ProbeError> {
+        if !self.ready {
+            return Err(ProbeError::new("scripted save failed"));
+        }
+        file.write_all(b"saved").map_err(failed)?;
+        Ok(hash(b"saved"))
     }
 
     fn stop(self, mode: Stop) -> Result<Stopped, ProbeError> {
@@ -163,6 +173,74 @@ fn restored_child_process() -> io::Result<()> {
         return Ok(()); // app received, but caller cannot know whether it started
     }
     serve(StandIn::new(true, channel().0), &wire, &wire)
+}
+
+#[test]
+fn a_worker_saves_its_vm_into_a_file_it_is_handed() -> io::Result<()> {
+    for saves in [true, false] {
+        let (wire, served) = UnixStream::pair()?;
+        let serving =
+            std::thread::spawn(move || serve(StandIn::new(saves, channel().0), &served, &served));
+        let mut worker = Worker {
+            owner: Owner::Us(child("/usr/bin/true")?),
+            wire,
+            synchronized: true,
+        };
+        read_ack(&mut worker.wire)?;
+        let path = std::env::temp_dir().join(format!("tm-save-{}-{saves}", std::process::id()));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        std::fs::remove_file(&path)?;
+        // As a machine's owner asks it.
+        let saved =
+            RunningVm::save(&mut worker, &file, crate::disk::hash).map_err(io::Error::other);
+        if saves {
+            assert_eq!(saved?, crate::disk::hash(b"saved"));
+            assert_eq!(file.metadata()?.len(), 5);
+        } else {
+            assert!(saved.is_err());
+        }
+        // Either way the exchange is whole, and the VM can still be stopped.
+        assert_eq!(worker.stop(Stop::Abort)?, Stopped::HostDestroyed);
+        serving.join().expect("served")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_save_takes_one_file_and_only_a_known_answer() -> io::Result<()> {
+    assert!((&b""[..]).file().is_err(), "bytes in memory carry no file");
+    let (mut sender, mut receiver) = UnixStream::pair()?;
+    let file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))?;
+    send_with_files(&mut sender, &[SAVE], &[file.as_fd(), file.as_fd()])?;
+    assert!(receiver.file().is_err(), "two files");
+
+    let (mut worker, mut peer) = wire_peer("/usr/bin/true")?;
+    peer.write_all(&[7])?;
+    assert_eq!(
+        worker.save(&file).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    Ok(())
+}
+
+#[test]
+fn the_parent_is_told_how_the_guest_is_running() -> io::Result<()> {
+    // Before a submission, an unready guest reads as one that closed.
+    let mut vm = StandIn::new(true, channel().0);
+    vm.guest = Guest::unready();
+    let mut output = Vec::new();
+    assert_eq!(drive(&mut vm, &mut [PUMP].as_slice(), &mut output)?, None);
+    assert_eq!(output, [0, 1]);
+    // A wire that fails, rather than ends, is an error.
+    let (mut silent, _peer) = UnixStream::pair()?;
+    silent.set_nonblocking(true)?;
+    let error = drive(&mut vm, &mut silent, &mut Vec::new()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    Ok(())
 }
 
 #[test]

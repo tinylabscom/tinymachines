@@ -284,6 +284,18 @@ pub trait RunningVm {
         Ok(None)
     }
 
+    /// Save this running VM to the empty `file` and let it carry on. Returns the
+    /// digest of what was saved. Call it between submissions.
+    ///
+    /// # Errors
+    /// Refuses a VM that cannot be saved. A failure may leave one that can only
+    /// be stopped.
+    fn save(
+        &mut self,
+        file: &std::fs::File,
+        hash: DiskHash,
+    ) -> Result<[u8; DISK_HASH_BYTES], ProbeError>;
+
     /// Stop and confirm native destruction. Acknowledge readiness only if the host recorded it.
     ///
     /// # Errors

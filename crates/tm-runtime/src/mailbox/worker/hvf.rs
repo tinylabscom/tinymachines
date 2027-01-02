@@ -6,7 +6,6 @@
 mod tests;
 
 use std::ffi::CString;
-use std::fs::File;
 use std::path::Path;
 
 pub(super) use tm_vmm::backends::NativeChild;
@@ -263,7 +262,7 @@ pub fn run() -> io::Result<()> {
 }
 
 fn run_session(
-    mut input: impl Read,
+    mut input: impl Wire,
     mut output: impl Write,
     inherited: impl Fn(usize, bool) -> io::Result<File>,
 ) -> io::Result<()> {
