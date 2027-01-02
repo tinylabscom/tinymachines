@@ -443,3 +443,95 @@ fn a_profile_that_will_not_load_is_removed() -> Test {
     assert_eq!(sandbox.log().matches("program doctor").count(), 1);
     Ok(())
 }
+
+/// Stand-ins for the programs the owner's signing script uses.
+fn finishing(name: &str) -> Result<Sandbox, Box<dyn std::error::Error>> {
+    let sandbox = Sandbox::new(name)?;
+    for (name, body) in [
+        (
+            "gh",
+            "echo \"gh $*\" >>\"$LOG\"\n\
+             case \"$1 $2\" in\n\
+             'release view') echo \"${DRAFT:-true} abc123\" ;;\n\
+             'release download') while [ $# -gt 1 ]; do [ \"$1\" = -D ] && to=$2; shift; done\n\
+             cp \"$SERVE\"/tinymachine-* \"$to\" ;;\n\
+             'attestation verify') exit \"${ATTEST:-0}\" ;;\n\
+             'release upload') shift 2; mkdir -p \"$SERVE/../uploaded\"\n\
+             for file; do [ -f \"$file\" ] && cp \"$file\" \"$SERVE/../uploaded\"; done ;;\n\
+             esac",
+        ),
+        (
+            "git",
+            "case \"$*\" in *rev-parse*) echo \"${HEAD:-abc123}\" ;; esac",
+        ),
+        (
+            "codesign",
+            "for file; do :; done; echo '# signed' >>\"$file\"",
+        ),
+        ("ditto", "for file; do :; done; : >\"$file\""),
+        ("xcrun", "echo \"  status: ${NOTARY:-Accepted}\""),
+    ] {
+        let path = sandbox.root.join("path").join(name);
+        write(&path, &format!("#!/bin/sh\n{body}\n"), 0o755)?;
+    }
+    Ok(sandbox)
+}
+
+impl Sandbox {
+    fn finish(&self, env: &[(&str, &str)]) -> std::io::Result<Output> {
+        let path = format!("{}:/usr/bin:/bin", self.root.join("path").display());
+        Command::new("sh")
+            .arg(tool("finish-release.sh"))
+            .arg("v1.2.3")
+            .env_clear()
+            .env("PATH", path)
+            .env("TMPDIR", self.root.join("tmp"))
+            .env("SERVE", self.root.join("release"))
+            .env("LOG", self.root.join("log"))
+            .env("TM_SIGN_IDENTITY", "Developer ID")
+            .env("TM_NOTARY_PROFILE", "notary")
+            .envs(env.iter().copied())
+            .output()
+    }
+}
+
+#[test]
+fn finishes_a_draft() -> Test {
+    let sandbox = finishing("finish")?;
+    let output = sandbox.finish(&[])?;
+    assert!(output.status.success(), "{}", text(&output));
+    let uploaded = sandbox.root.join("uploaded");
+    let mac = fs::read_to_string(uploaded.join("tinymachine-aarch64-macos"))?;
+    assert!(mac.ends_with("# signed\n"));
+    let sums = fs::read_to_string(uploaded.join("SHA256SUMS"))?;
+    assert_eq!(sums.lines().count(), 5);
+    // The installer pins the signed file, not the one the workflow built.
+    let digest = Command::new("shasum")
+        .args(["-a", "256"])
+        .arg(uploaded.join("tinymachine-aarch64-macos"))
+        .output()?;
+    let digest = String::from_utf8(digest.stdout)?;
+    let digest = digest.split(' ').next().ok_or("no digest")?;
+    assert!(sums.contains(digest));
+    assert!(fs::read_to_string(uploaded.join("install.sh"))?.contains(digest));
+    assert_eq!(sandbox.log().matches("gh attestation verify").count(), 5);
+    assert!(!sandbox.log().contains("release edit"));
+    Ok(())
+}
+
+#[test]
+fn uploads_nothing_when_anything_is_wrong() -> Test {
+    for (name, wrong, said) in [
+        ("finish-published", ("DRAFT", "false"), "not a draft"),
+        ("finish-attestation", ("ATTEST", "1"), "not built by"),
+        ("finish-notary", ("NOTARY", "Invalid"), "notar"),
+        ("finish-checkout", ("HEAD", "def456"), "check out abc123"),
+    ] {
+        let sandbox = finishing(name)?;
+        let output = sandbox.finish(&[wrong])?;
+        assert!(!output.status.success(), "{name}");
+        assert!(text(&output).contains(said), "{name}: {}", text(&output));
+        assert!(!sandbox.log().contains("release upload"), "{name}");
+    }
+    Ok(())
+}
