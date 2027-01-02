@@ -76,3 +76,26 @@ Scenario: public packages: a recipe makes the same signed packs again from its l
   And the field "status" is "sealed"
   When I run "package build tool.toml"
   Then it is refused
+
+Scenario: public packages: Python starts by name and for a script from a recipe's pack
+  Given a file "python.toml" containing "name = 'python'"
+  And I add "version = '1'" to "python.toml"
+  And I add "publisher = 'me'" to "python.toml"
+  And I add "memory_mib = 512" to "python.toml"
+  And I add "alpine = '3.25'" to "python.toml"
+  And I add "packages = ['python3']" to "python.toml"
+  And I add "[[application]]" to "python.toml"
+  And I add "name = 'python'" to "python.toml"
+  And I add "program = 'usr/bin/python3'" to "python.toml"
+  And I add "takes_args = true" to "python.toml"
+  When I run "package build python.toml"
+  Then it succeeds
+  When I run "machine run --pack python-${arch}.tinypack --key home/state/keys/pack.public -- python -c print(12345*6789)"
+  Then it succeeds
+  And the output contains "83810205"
+  Given a file "main.py" containing "#!/usr/bin/env python3"
+  And I add "import ctypes, sqlite3, ssl" to "main.py"
+  And I add "print('script ran', ssl.OPENSSL_VERSION)" to "main.py"
+  When I run "machine run --pack python-${arch}.tinypack --key home/state/keys/pack.public -- main.py"
+  Then it succeeds
+  And the output contains "script ran OpenSSL 3."
