@@ -113,5 +113,5 @@ are done only when they pass on HVF and Firecracker (x86_64 and arm64).
 2. **No tamper detection.** Adding it (dm-integrity) costs space and write speed.
 3. **Validated cryptography.** The guest kernel's AES is not a FIPS validated
    module. Check this against the release requirement in plan.md before release.
-4. **`mke2fs` in the base.** The alternative is to extend our own ext4 writer
-   with a journal.
+4. **Decided: a static `mke2fs` goes in the guest base**, rather than a journal
+   in our own ext4 writer.
