@@ -33,6 +33,34 @@ pub fn download(url: &str, size: u64, out: &mut dyn Write) -> io::Result<()> {
     .download(url, size, out)
 }
 
+/// [`download`], given up on after `limit` in all: name lookup and connecting,
+/// which take no timeout of their own, count too.
+///
+/// # Errors
+/// As [`download`], and `TimedOut` once `limit` has passed. The request is then
+/// left behind on its thread until this process ends.
+pub fn download_within(url: &str, size: u64, limit: Duration) -> io::Result<Vec<u8>> {
+    let url = url.to_owned();
+    within(limit, move || {
+        let mut out = Vec::new();
+        download(&url, size, &mut out).map(|()| out)
+    })
+}
+
+fn within(
+    limit: Duration,
+    fetch: impl FnOnce() -> io::Result<Vec<u8>> + Send + 'static,
+) -> io::Result<Vec<u8>> {
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Nobody listens once the limit has passed.
+        let _ = answer.send(fetch());
+    });
+    answered
+        .recv_timeout(limit)
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+}
+
 /// Whom to believe and where to connect. Tests stand in for both.
 struct Server {
     roots: RootCertStore,
@@ -110,6 +138,8 @@ fn read_answer(
     let status = status
         .strip_prefix("HTTP/1.1 ")
         .and_then(|s| s.get(..3))
+        // It is repeated in errors, which go to a terminal.
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(|| bad("bad status line"))?
         .to_owned();
     let (mut location, mut length, mut chunked) = (None, None, false);
@@ -199,6 +229,19 @@ mod tests {
     const FILE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npack";
 
     #[test]
+    fn a_silent_server_is_given_up_on() {
+        let started = std::time::Instant::now();
+        let silent = within(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(60));
+            Ok(Vec::new())
+        });
+        assert_eq!(silent.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(30));
+        let prompt = within(Duration::from_secs(60), || Ok(b"pack".to_vec()));
+        assert_eq!(prompt.unwrap(), b"pack");
+    }
+
+    #[test]
     fn a_download_follows_one_redirect_and_no_more() {
         let (result, out, asked) = served(&[MOVED, FILE], true);
         result.unwrap();
@@ -247,10 +290,12 @@ mod tests {
             "HTTP/1.1 200 OK\r\n\r\npack",
             "HTTP/1.1 200 OK\r\nnot a header\r\n\r\npack",
             "HTTP/2 200\r\n\r\npack",
+            "HTTP/1.1 \x1bc  reset\r\n\r\npack",
             "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\npack",
             "HTTP/1.1 302 Found\r\n\r\n",
         ] {
-            assert!(answer(response).0.is_err(), "{response:?}");
+            let refused = answer(response).0.unwrap_err().to_string();
+            assert!(!refused.contains(char::is_control), "{response:?}");
         }
         for url in ["http://a/b", "https://a", "https://u@a/b", "https://a:1/b"] {
             assert!(split(url).is_err(), "{url}");

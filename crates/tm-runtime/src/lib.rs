@@ -17,7 +17,7 @@ pub mod policy;
 
 #[cfg(target_os = "linux")]
 pub use tm_vmm::backends::{SANDBOX_SETUP_ARG, run_sandbox_setup};
-#[cfg(unix)]
-pub use tm_vmm::protect_own_memory;
 #[cfg(target_os = "linux")]
 pub use tm_vmm::use_fast_cores;
+#[cfg(unix)]
+pub use tm_vmm::{discard_typed_ahead, protect_own_memory};

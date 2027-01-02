@@ -183,8 +183,12 @@ pub(super) fn preflight(root: &Path, program: &Path) -> Result<(), ProbeError> {
         .open("/dev/kvm")
         .map_err(|_| ProbeError::new("/dev/kvm is missing or not accessible"))?;
     core_dump::limit()?;
-    probe(root, program)
-        .map_err(|_| ProbeError::new("Firecracker namespace confinement unavailable"))
+    probe(root, program).map_err(|_| {
+        ProbeError::new(
+            "Firecracker namespace confinement unavailable; a host that restricts user \
+             namespaces needs the AppArmor profile; see the operator guide",
+        )
+    })
 }
 
 fn probe(root: &Path, program: &Path) -> io::Result<()> {
@@ -209,9 +213,9 @@ fn setup(
     payload: Payload,
     report_fd: RawFd,
     policy_fd: Option<RawFd>,
-) -> Command {
+) -> io::Result<Command> {
     let descriptor = |fd: Option<RawFd>| fd.map_or_else(|| "-".into(), |fd| fd.to_string());
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::command(program)?;
     cmd.env_clear()
         .current_dir("/")
         .stdin(Stdio::null())
@@ -229,7 +233,7 @@ fn setup(
     if !matches!(payload, Payload::Readiness) {
         vmm_args(cmd.arg("/vm/firecracker"), payload);
     }
-    cmd
+    Ok(cmd)
 }
 
 fn vmm_args(cmd: &mut Command, payload: Payload) {
@@ -287,7 +291,7 @@ pub(super) fn launch(program: &Path, state: &StateDir, payload: Payload) -> io::
     }
     let ((launcher, guardian), baseline) = super::retry_exec(|| {
         let policy = bpf.as_ref().map(AsRawFd::as_raw_fd);
-        let mut cmd = setup(program, state, payload, fds[0], policy);
+        let mut cmd = setup(program, state, payload, fds[0], policy)?;
         if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
             // Only the setup process sees it: the payload gets no environment.
             cmd.env("LLVM_PROFILE_FILE", profile);
@@ -644,10 +648,8 @@ mod tests {
         } else if let Err(error) = result {
             // Device access does not imply that user namespaces or all the
             // required mounts are allowed by this host.
-            assert_eq!(
-                error.to_string(),
-                "Firecracker namespace confinement unavailable"
-            );
+            let message = error.to_string();
+            assert!(message.starts_with("Firecracker namespace confinement unavailable;"));
         }
         assert_eq!(fs::read_dir(&root.path).expect("read root").count(), 0);
     }
@@ -658,7 +660,7 @@ mod tests {
         state.write("extra", 0o400, &[]).unwrap();
         fs::write(state.path.join("unlisted"), []).unwrap();
         assert!(state.write("unlisted", 0o400, &[]).is_err());
-        let cmd = setup(Path::new(SELF), &state, Payload::Firecracker, 7, Some(8));
+        let cmd = setup(Path::new(SELF), &state, Payload::Firecracker, 7, Some(8)).unwrap();
         assert_eq!(cmd.get_program(), SELF);
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
         // Only the members that were written through the state, and no drive.

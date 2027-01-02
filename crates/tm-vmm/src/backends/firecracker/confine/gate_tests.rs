@@ -43,7 +43,8 @@ fn sandbox_routes_each_fixed_payload_through_stdin() {
             payload,
             9,
             matches!(payload, Payload::Firecracker).then_some(10),
-        );
+        )
+        .unwrap();
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
         assert_eq!(args[1], "9");
         let end = args.iter().position(|arg| *arg == "--").unwrap();

@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, IsTerminal as _};
+use std::io::{self, BufRead, IsTerminal as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -12,8 +12,9 @@ use std::num::NonZeroU32;
 use tm_client::{
     BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalPolicy, LocalRun, MAX_KEY_BYTES,
     MachineFile, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
-    ProgramSelection, SealedMachine, TrustSource, add_pack, add_published_pack, choose_word,
-    claimed_applications, ensure_set_up, pack_names, read_bounded,
+    ProgramSelection, SealedMachine, TrustSource, add_pack, add_published_pack, add_url_pack,
+    choose_word, claimed_applications, ensure_set_up, pack_names, parse_url, project_packs,
+    read_bounded,
 };
 
 use super::reply::read_input;
@@ -35,25 +36,10 @@ pub(super) struct Packs {
 }
 
 impl Packs {
-    /// Download and install each published pack named and not yet installed.
-    fn fetch(&self, config: &Path, output: Output) -> Result<(), Error> {
-        pack_names(config, &self.packs)?;
-        for pack in self.packs.iter().filter(|p| !p.ends_with(".tinypack")) {
-            add_published_pack(pack, config, &mut |url, size| {
-                downloading(pack, url, size, output);
-            })?;
-        }
-        Ok(())
-    }
-
     /// Install the pack files and return every pack's name, in order.
     fn add(&self, config: &Path, output: Output) -> Result<Vec<String>, Error> {
         let mut names = pack_names(config, &self.packs)?;
-        let keys = self
-            .keys
-            .iter()
-            .map(|key| read_bounded(key, MAX_KEY_BYTES))
-            .collect::<io::Result<Vec<_>>>()?;
+        let keys = read_keys(&self.keys)?;
         for (pack, name) in self.packs.iter().zip(&mut names) {
             if pack.ends_with(".tinypack") {
                 // What was installed, should the file have changed since it was read.
@@ -66,6 +52,76 @@ impl Packs {
     }
 }
 
+/// Install each published or URL pack named and not yet installed, and update
+/// those installed from the list. Returns the names to select the packs by: a
+/// URL gives its entry's, and a file stays as given.
+pub(super) fn fetch_packs(
+    packs: &[String],
+    keys: &[PathBuf],
+    config: &Path,
+    output: Output,
+) -> Result<Vec<String>, Error> {
+    if packs.is_empty() {
+        return Ok(Vec::new());
+    }
+    pack_names(config, packs)?;
+    let keys = read_keys(keys)?;
+    let mut names = Vec::new();
+    for pack in packs {
+        if parse_url(pack)?.is_some() {
+            names.push(add_url_pack(
+                pack,
+                config,
+                &keys,
+                &mut |asked| ask(asked, output),
+                &mut |url| {
+                    if matches!(output, Output::Text) {
+                        eprintln!("Downloading a pack from {url}");
+                    }
+                },
+            )?);
+            continue;
+        }
+        names.push(pack.clone());
+        if pack.ends_with(".tinypack") {
+            continue;
+        }
+        let update = add_published_pack(pack, config, &mut |url, size| {
+            downloading(pack, url, size, output);
+        })?;
+        // On standard error whatever the output, which stays machine-readable.
+        match update {
+            Some(Ok((old, new))) => eprintln!("Updated pack {pack} from {old} to {new}"),
+            Some(Err(why)) => eprintln!("Warning: pack {pack} was not updated: {why}"),
+            None => {}
+        }
+    }
+    Ok(names)
+}
+
+/// [`fetch_packs`] for what a build of `project` takes: `named`, or else what
+/// the project asks for. Returns the names in place of `named`.
+pub(super) fn fetch_project_packs(
+    named: &[String],
+    keys: &[PathBuf],
+    project: &Path,
+    config: &Path,
+    output: Output,
+) -> Result<Vec<String>, Error> {
+    if !named.is_empty() {
+        return fetch_packs(named, keys, config, output);
+    }
+    let asked = project_packs(project)?;
+    fetch_packs(&asked, keys, config, output)?;
+    Ok(Vec::new())
+}
+
+fn read_keys(keys: &[PathBuf]) -> io::Result<Vec<Vec<u8>>> {
+    keys.iter()
+        .map(|key| read_bounded(key, MAX_KEY_BYTES))
+        .collect()
+}
+
 /// Tell a person that a pack is about to be fetched.
 fn downloading(pack: &str, url: &str, size: u64, output: Output) {
     if matches!(output, Output::Text) {
@@ -74,26 +130,45 @@ fn downloading(pack: &str, url: &str, size: u64, output: Output) {
     }
 }
 
-/// Trust on first use: only a person at a terminal can say yes.
+/// Trust on first use: only a person at a terminal can say yes. The terminal
+/// itself is read, so what is piped to the program is left to the program.
 fn ask(asked: &PackPublisher, output: Output) -> io::Result<bool> {
+    let PackPublisher {
+        pack, publisher, ..
+    } = asked;
+    let nobody = || {
+        io::Error::other(format!(
+            "publisher {publisher:?} of pack {pack} is not trusted on this machine; \
+             pass --key with its public key file to `machine run`, or add #<key ID> to its URL"
+        ))
+    };
+    if !matches!(output, Output::Text) || !io::stderr().is_terminal() {
+        return Err(nobody());
+    }
+    let mut terminal = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| nobody())?;
+    // A `y` typed while the pack downloaded is not an answer to this question.
+    tm_client::discard_typed_ahead(&terminal)?;
+    question(&mut terminal, asked)
+}
+
+/// Ask whether to trust the publisher; anything but a yes is a no.
+fn question(terminal: &mut (impl io::Read + io::Write), asked: &PackPublisher) -> io::Result<bool> {
     let PackPublisher {
         pack,
         version,
         publisher,
         key_id,
     } = asked;
-    if !matches!(output, Output::Text) || !io::stdin().is_terminal() || !io::stderr().is_terminal()
-    {
-        return Err(io::Error::other(format!(
-            "publisher {publisher:?} of pack {pack} is not trusted on this machine; \
-             pass --key with its public key file"
-        )));
-    }
-    eprint!(
+    write!(
+        terminal,
         "New publisher {publisher:?}, pack {pack} {version}\nkey SHA-384: {key_id}\nTrust it? [y/N] "
-    );
+    )?;
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    io::BufReader::new(terminal).read_line(&mut answer)?;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
@@ -157,16 +232,25 @@ pub(super) fn run(
     config: Option<PathBuf>,
     packs: &Packs,
     memory_mib: Option<NonZeroU32>,
+    model_credential: Option<PathBuf>,
     input: Option<&Path>,
     output: Output,
 ) -> Result<(), Error> {
+    // `owner-build.toml` may still name another key than the environment's.
+    let environment = environment_model_credential(packs);
+    check_model_credential(model_credential.as_deref().or(environment.as_deref()))?;
     announce(
         &format!("Building {} from source", project.display()),
         output,
     );
     let input = input.map(read_input).transpose()?;
     let config = owner_config(config)?;
-    packs.fetch(&config, output)?;
+    let mut packs = Packs {
+        packs: packs.packs.clone(),
+        keys: packs.keys.clone(),
+    };
+    let named = fetch_project_packs(&packs.packs, &packs.keys, project, &config, output)?;
+    packs.packs = named;
     let names = packs.add(&config, output)?;
     let key = app_signing_key()?;
     let built = Client::local().build_with(
@@ -181,9 +265,11 @@ pub(super) fn run(
         },
     )?;
     refuse_unused_memory(memory_mib, &built.machine)?;
+    let added = model_credential.is_some() || built.model_credential.is_none();
     launch_built(
         |dir| kept(built.machine, dir),
-        built.model_credential,
+        model_credential.or(built.model_credential).or(environment),
+        added,
         &config,
         input,
         output,
@@ -196,33 +282,84 @@ pub(super) fn run_words(
     config: Option<PathBuf>,
     packs: &Packs,
     memory_mib: Option<NonZeroU32>,
+    model_credential: Option<PathBuf>,
     input: Option<&Path>,
     output: Output,
 ) -> Result<(), Error> {
+    let model_credential = model_credential.or_else(|| environment_model_credential(packs));
+    check_model_credential(model_credential.as_deref())?;
     if config.is_none() && !packs.packs.is_empty() {
         set_up()?;
     }
     let config = owner_config(config)?;
     // What a published pack offers can only be read once it is here.
-    packs.fetch(&config, output)?;
+    let packs = &Packs {
+        packs: fetch_packs(&packs.packs, &packs.keys, &config, output)?,
+        keys: packs.keys.clone(),
+    };
     refuse_early(words, env, &config, packs)?;
     let shown = Path::new(&words[0]).display();
-    announce(&format!("Sealing {shown}"), output);
     let input = input.map(read_input).transpose()?;
     let names = packs.add(&config, output)?;
     let key = app_signing_key()?;
-    let built = Client::local().seal_program(
-        Program::Words { words, env },
+    let selection = ProgramSelection {
+        packs: &names,
+        app_signing_key: Some(&key),
+        memory_mib,
+        ..ProgramSelection::default()
+    };
+    let dir = developer_dir()?;
+    let last = Client::local().kept_program((words, env), &config, &selection, &dir)?;
+    // Sealing and writing a pack's disk takes far longer than a launch.
+    let (machine, in_use) = match last.reuse()? {
+        Some((machine, in_use)) => (machine, Some(in_use)),
+        None => {
+            announce(&format!("Sealing {shown}"), output);
+            let built =
+                Client::local().seal_program(Program::Words { words, env }, &config, selection)?;
+            refuse_unused_memory(memory_mib, &built)?;
+            let (machine, in_use) = kept(built, &dir)?;
+            last.remember(&machine);
+            (machine, in_use)
+        }
+    };
+    launch_built(
+        |_| Ok((machine, in_use)),
+        model_credential,
+        true,
         &config,
-        ProgramSelection {
-            packs: &names,
-            app_signing_key: Some(&key),
-            memory_mib,
-            ..ProgramSelection::default()
-        },
-    )?;
-    refuse_unused_memory(memory_mib, &built)?;
-    launch_built(|dir| kept(built, dir), None, &config, input, output)
+        input,
+        output,
+    )
+}
+
+/// What a receipt records as the policy: the owner file's digest, unless the run
+/// was also granted a key that the file does not name.
+fn policy_digest(owner: &[u8], added_key: Option<&Path>) -> PackageDigest {
+    match added_key {
+        None => PackageDigest::of(owner),
+        Some(key) => PackageDigest::of(
+            &[
+                owner,
+                b"\0model_credential=",
+                key.as_os_str().as_encoded_bytes(),
+            ]
+            .concat(),
+        ),
+    }
+}
+
+/// `TINYMACHINES_MODEL_CREDENTIAL`, which a run gets only when it names a pack.
+fn environment_model_credential(packs: &Packs) -> Option<PathBuf> {
+    std::env::var_os("TINYMACHINES_MODEL_CREDENTIAL")
+        .filter(|path| !packs.packs.is_empty() && !path.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Refuse a bad key file before anything is downloaded, built or trusted.
+fn check_model_credential(path: Option<&Path>) -> Result<(), Error> {
+    path.map(ModelGrant::anthropic).transpose()?;
+    Ok(())
 }
 
 /// A machine without a software disk boots one size only.
@@ -302,6 +439,7 @@ pub(super) fn run_image(
     launch_built(
         |_| Ok((machine, Some(in_use))),
         None,
+        false,
         &config,
         input,
         output,
@@ -346,12 +484,15 @@ fn kept(mut built: SealedMachine, dir: &Path) -> Result<(MachineFile, Option<Fil
 fn launch_built(
     machine: impl FnOnce(&Path) -> Result<(MachineFile, Option<File>), Error>,
     model_credential: Option<PathBuf>,
+    // Whether the key, if any, was named outside `config`.
+    added: bool,
     config: &Path,
     input: Option<Vec<u8>>,
     output: Output,
 ) -> Result<(), Error> {
     let worker = std::env::current_exe()?;
     let owner = read_bounded(config, 64 * 1024)?;
+    let policy = policy_digest(&owner, model_credential.as_deref().filter(|_| added));
     let root = config
         .parent()
         .ok_or("the build configuration has no directory")?;
@@ -392,7 +533,7 @@ fn launch_built(
                     boot_bundle: source(&machine.base_trust),
                 },
                 policy: LocalPolicy {
-                    digest: PackageDigest::of(&owner),
+                    digest: policy,
                     max_vcpus: 1,
                     max_memory_mib: machine.memory_mib,
                     backend,
@@ -441,6 +582,60 @@ fn has_image_base(config: &[u8]) -> Result<bool, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unknown() -> PackPublisher {
+        PackPublisher {
+            pack: "tools".into(),
+            version: "2".into(),
+            publisher: "someone".into(),
+            key_id: PackageDigest::of(b"key"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_yes_trusts_a_publisher() {
+        use std::{io::Write as _, net::Shutdown, os::unix::net::UnixStream};
+
+        let asked = unknown();
+        for (typed, trusted) in [
+            ("y\n", true),
+            ("Y\n", true),
+            ("yes\n", true),
+            ("n\n", false),
+            ("\n", false),
+            ("yep\n", false),
+            ("", false),
+        ] {
+            // Two ends of a socket stand in for the terminal and the person.
+            let (mut terminal, mut person) = UnixStream::pair().unwrap();
+            person.write_all(typed.as_bytes()).unwrap();
+            person.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(
+                question(&mut terminal, &asked).unwrap(),
+                trusted,
+                "{typed:?}"
+            );
+            drop(terminal);
+            let shown = io::read_to_string(person).unwrap();
+            assert!(shown.contains("\"someone\", pack tools 2"), "{shown}");
+            assert!(shown.contains(&asked.key_id.to_string()), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_machine_readable_run_is_never_asked() {
+        let refused = ask(&unknown(), Output::Json).unwrap_err().to_string();
+        assert!(refused.contains("is not trusted"), "{refused}");
+        assert!(refused.contains("#<key ID>"), "{refused}");
+    }
+
+    #[test]
+    fn a_key_the_owner_file_does_not_name_changes_the_policy_digest() {
+        let alone = policy_digest(b"owner", None);
+        assert_eq!(alone, PackageDigest::of(b"owner"));
+        assert_ne!(policy_digest(b"owner", Some(Path::new("key"))), alone);
+    }
     use std::fs;
     use tm_client::{FirecrackerSandbox, LocalBackend};
 

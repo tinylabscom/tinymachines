@@ -3,6 +3,8 @@
 use std::env;
 use std::process::Command;
 
+// Runs only when building on macOS: Apple's Swift compiler builds the shim.
+#[allow(clippy::disallowed_methods)]
 fn main() {
     println!("cargo::rerun-if-changed=src/enclave.swift");
     println!("cargo::rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");

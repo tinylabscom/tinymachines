@@ -78,6 +78,11 @@ impl Guest {
         }
     }
 
+    /// A guest that closes before it is ready.
+    pub(crate) fn unready() -> Self {
+        Self::faulty(Fault::Unready)
+    }
+
     fn faulty(fault: Fault) -> Self {
         let mut guest = Self::new(echo);
         guest.fault = fault;

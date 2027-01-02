@@ -7,17 +7,23 @@ mod error;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod host_page;
 mod image;
+mod launcher;
 #[cfg(unix)]
 pub mod local_peer;
 #[cfg(unix)]
 mod own_memory;
+#[cfg(unix)]
+mod typed_ahead;
 
 #[cfg(target_os = "linux")]
 pub use cores::use_fast_cores;
 pub use error::ProbeError;
 pub use image::{BootImage, ImageHash};
+pub use launcher::command;
 #[cfg(unix)]
 pub use own_memory::protect_own_memory;
+#[cfg(unix)]
+pub use typed_ahead::discard_typed_ahead;
 
 /// Capacity bound for the optional read-only software disk.
 pub const MAX_SOFTWARE_DISK_BYTES: u64 = 512 * 1024 * 1024;
@@ -286,11 +292,9 @@ pub trait RunningVm {
     /// be stopped.
     fn save(
         &mut self,
-        _file: &std::fs::File,
-        _hash: DiskHash,
-    ) -> Result<[u8; DISK_HASH_BYTES], ProbeError> {
-        Err(ProbeError::new("this VM cannot be saved"))
-    }
+        file: &std::fs::File,
+        hash: DiskHash,
+    ) -> Result<[u8; DISK_HASH_BYTES], ProbeError>;
 
     /// Stop and confirm native destruction. Acknowledge readiness only if the host recorded it.
     ///

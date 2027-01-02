@@ -102,6 +102,8 @@ impl NativeChild {
     ///
     /// # Errors
     /// Refuses invalid paths, non-anonymous or writable disk inputs, or spawn failure.
+    // Starts our own worker binary; unlike `Command`, it can close every other descriptor.
+    #[allow(clippy::disallowed_methods)]
     pub fn spawn(
         program: &Path,
         argument: &CStr,

@@ -17,7 +17,7 @@ use super::{
 use crate::{
     error::{Error, MailboxRunFailure, ProgramExit, RunFailure, WithFields},
     local::run_config::{Config, Settings},
-    output::Output,
+    output::{Held, Output},
 };
 
 #[derive(clap::Args)]
@@ -111,7 +111,12 @@ impl Args {
             )
             .into());
         }
-        if (builds || image.is_some()) && self.settings != Settings::default() {
+        // A pack run takes a model key; every other setting is still for a built file.
+        let mut others = self.settings.clone();
+        if builds && !self.packs.is_empty() {
+            others.model_credential = None;
+        }
+        if (builds || image.is_some()) && others != Settings::default() {
             return Err(
                 "the launch settings take a built .tinymachine file; a folder, a script or an \
                  image takes them from owner-build.toml"
@@ -142,13 +147,22 @@ impl Args {
                     keys: self.keys,
                 };
                 let input = self.input.as_deref();
+                let key = self.settings.model_credential;
                 return if self.words.is_empty() {
                     let memory = self.memory_mib;
-                    super::project::run(&target, self.config, &packs, memory, input, output)
+                    super::project::run(&target, self.config, &packs, memory, key, input, output)
                 } else {
                     let program = (self.words.as_slice(), self.env.as_slice());
                     let memory = self.memory_mib;
-                    super::project::run_words(program, self.config, &packs, memory, input, output)
+                    super::project::run_words(
+                        program,
+                        self.config,
+                        &packs,
+                        memory,
+                        key,
+                        input,
+                        output,
+                    )
                 };
             }
             #[cfg(not(unix))]
@@ -332,14 +346,13 @@ pub(super) fn launch(
             io::Error::other(error)
         })
     };
-    let (mut stdout, mut stderr) = (String::new(), String::new());
+    let mut held = Held::new(evidence.to_path_buf());
     // Why delivery ended the run, if it did.
     let mut cut = None;
     let mut deliver = |source, text: &str| {
-        let held = stdout.len() + stderr.len();
         let delivered = match (output, source) {
-            (Output::Json, OutputSource::Stdout) => hold(&mut stdout, held, text),
-            (Output::Json, OutputSource::Stderr) => hold(&mut stderr, held, text),
+            (Output::Json, OutputSource::Stdout) => held.push(Held::STDOUT, text),
+            (Output::Json, OutputSource::Stderr) => held.push(Held::STDERR, text),
             (Output::Text, OutputSource::Stdout) => write_output(io::stdout().lock(), text),
             (Output::Text, OutputSource::Stderr) => write_output(io::stderr().lock(), text),
         };
@@ -349,7 +362,7 @@ pub(super) fn launch(
         Ok(result) => result,
         Err(TransientMailboxError::Launch(error)) => {
             let failure = Box::new(RunFailure::new(error, evidence).after(unsigned.or(cut)));
-            return Err(with_delivered(failure, &stdout, &stderr, None));
+            return Err(with_delivered(failure, held, None));
         }
         Err(TransientMailboxError::Setup(error)) => return Err(Box::new(error)),
         // As a shell reports a writer whose reader left, such as `| head`.
@@ -364,7 +377,7 @@ pub(super) fn launch(
                 stopped.attempt_id,
                 evidence,
             ));
-            return Err(with_delivered(failure, &stdout, &stderr, None));
+            return Err(with_delivered(failure, held, None));
         }
     };
     let invocation = &result.invocation;
@@ -384,7 +397,7 @@ pub(super) fn launch(
             result.stopped.attempt_id,
             evidence,
         ));
-        return Err(with_delivered(failure, &stdout, &stderr, exit_status));
+        return Err(with_delivered(failure, held, exit_status));
     };
     let receipt = evidence
         .join(&result.stopped.attempt_id)
@@ -401,13 +414,13 @@ pub(super) fn launch(
             let mut report = json!({
                 "status": "confirmed_stop", "attempt_id": result.stopped.attempt_id,
                 "source": source(&result.stopped), "invocation_id": invocation.attempt_id(),
-                "stdout": stdout, "stderr": stderr, "exit_status": status,
+                "exit_status": status,
                 "output_complete": true, "execution_receipt": receipt.display().to_string(),
             });
             if signer_enrolled {
                 report["signer_enrolled"] = true.into();
             }
-            Output::write_json(&report)?;
+            Output::write_json_holding(&report, &held)?;
         }
     }
     if status == 0 {
@@ -419,30 +432,20 @@ pub(super) fn launch(
 
 /// Text mode has streamed its output by the time a run fails; `--json` holds it,
 /// so the failure report carries it, marked as not known to be whole.
-fn with_delivered(error: Error, stdout: &str, stderr: &str, exit_status: Option<i32>) -> Error {
-    if stdout.is_empty() && stderr.is_empty() && exit_status.is_none() {
+fn with_delivered(error: Error, held: Held, exit_status: Option<i32>) -> Error {
+    // A program's own exit status is not a failure to report.
+    if (held.is_empty() && exit_status.is_none()) || error.is::<ProgramExit>() {
         return error;
     }
-    let mut fields = json!({"stdout": stdout, "stderr": stderr, "output_complete": false});
+    let mut fields = json!({"output_complete": false});
     if let Some(status) = exit_status {
         fields["exit_status"] = status.into();
     }
-    WithFields::wrap(error, fields)
-}
-
-/// The most stdout and stderr together that the one `--json` report holds.
-/// Runs without `--json` stream, and have no limit.
-const JSON_OUTPUT_LIMIT: usize = 64 << 20;
-
-/// Keep `text` for the report, or end the run: a cut report would look whole.
-fn hold(stream: &mut String, held: usize, text: &str) -> io::Result<()> {
-    if held + text.len() > JSON_OUTPUT_LIMIT {
-        return Err(io::Error::other(
-            "output passed 64 MiB, the most --json holds; machine run without --json to stream it",
-        ));
-    }
-    stream.push_str(text);
-    Ok(())
+    Box::new(WithFields {
+        error,
+        fields,
+        held: Some(held),
+    })
 }
 
 /// Control characters are escaped for a terminal, and only for one: data that
@@ -526,25 +529,24 @@ mod tests {
     #[test]
     fn a_failed_json_run_still_reports_what_was_delivered() {
         let failed = || -> Error { "teardown failed".into() };
-        let error = with_delivered(failed(), "out", "", Some(3));
+        let held = || {
+            let mut held = Held::new(std::env::temp_dir());
+            held.push(Held::STDERR, "err").unwrap();
+            held
+        };
+        let error = with_delivered(failed(), held(), Some(3));
         let with = error.downcast_ref::<WithFields>().unwrap();
         assert_eq!(with.to_string(), "teardown failed");
         assert_eq!(
             with.fields,
-            json!({"stdout": "out", "stderr": "", "exit_status": 3, "output_complete": false})
+            json!({"output_complete": false, "exit_status": 3})
         );
+        assert!(with.held.is_some());
         // Nothing delivered adds nothing to the report.
-        assert!(!with_delivered(failed(), "", "", None).is::<WithFields>());
+        let nothing = Held::new(std::env::temp_dir());
+        assert!(!with_delivered(failed(), nothing, None).is::<WithFields>());
         // A program's own exit status is not a failure to report.
-        let exited = with_delivered(Box::new(ProgramExit(3)), "out", "", Some(3));
+        let exited = with_delivered(Box::new(ProgramExit(3)), held(), Some(3));
         assert!(exited.is::<ProgramExit>());
-    }
-
-    #[test]
-    fn a_json_report_holds_its_limit_and_not_a_byte_more() {
-        let mut stream = String::new();
-        assert!(hold(&mut stream, JSON_OUTPUT_LIMIT - 1, "a").is_ok());
-        assert!(hold(&mut stream, JSON_OUTPUT_LIMIT - 1, "ab").is_err());
-        assert_eq!(stream, "a");
     }
 }

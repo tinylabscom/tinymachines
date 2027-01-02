@@ -655,6 +655,8 @@ fn seals_a_software_disk_as_a_pack() -> Result<(), Box<dyn Error>> {
             "tools",
             "--publisher",
             "tools",
+            "--arch",
+            std::env::consts::ARCH,
             "--disk",
             "tools.img",
             "--key",
@@ -675,6 +677,69 @@ fn seals_a_software_disk_as_a_pack() -> Result<(), Box<dyn Error>> {
         shown.contains(&PackageDigest::of(&pack).to_string()),
         "{shown}"
     );
+
+    // Nobody is at a terminal, so its unknown publisher is refused, not asked about.
+    #[cfg(unix)]
+    {
+        // A base that is not there: the publisher is refused before it is read.
+        let base = format!(
+            "workload_base = 'base'\nworkload_base_pin = '{}'\n\
+             [workload_base_trust]\nsnapshot = 'trust'\npublisher = 'base'\nminimum_generation = 1\n",
+            PackageDigest::of(b"base")
+        );
+        fs::write(scratch.0.join("owner-build.toml"), base)?;
+        fs::write(scratch.0.join("script"), "#!/bin/sh\n")?;
+        let refused = Command::new(env!("CARGO_BIN_EXE_tinymachine"))
+            .current_dir(&scratch.0)
+            .env("TINYMACHINES_HOME", scratch.0.join("local"))
+            .args(["machine", "run", "--pack", "tools.tinypack"])
+            .args(["--config", "owner-build.toml", "--", "script"])
+            .output()?;
+        let why = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{why}");
+        assert!(why.contains("is not trusted on this machine"), "{why}");
+
+        // A URL is announced before it is fetched, and one that cannot be is refused.
+        let refused = Command::new(env!("CARGO_BIN_EXE_tinymachine"))
+            .current_dir(&scratch.0)
+            .env("TINYMACHINES_HOME", scratch.0.join("local"))
+            .args(["machine", "run", "--pack"])
+            .arg("https://example.invalid/tools.tinypack")
+            .args(["--config", "owner-build.toml", "--", "script"])
+            .output()?;
+        let why = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{why}");
+        assert!(
+            why.contains("Downloading a pack from https://example.invalid/tools.tinypack"),
+            "{why}"
+        );
+
+        // A project file cannot name a URL.
+        fs::create_dir(scratch.0.join("project"))?;
+        fs::write(
+            scratch.0.join("project/tinymachine.toml"),
+            "packs = ['https://example.invalid/tools.tinypack']\nentrypoint = '/bin/app'\n\
+             [source]\nproject = '.'\n[resources]\nmemory_mib = 96\n",
+        )?;
+        let refused = Command::new(env!("CARGO_BIN_EXE_tinymachine"))
+            .current_dir(&scratch.0)
+            .env("TINYMACHINES_HOME", scratch.0.join("local"))
+            .args([
+                "build",
+                "--config",
+                "owner-build.toml",
+                "--output",
+                "out",
+                "project",
+            ])
+            .output()?;
+        let why = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{why}");
+        assert!(
+            why.contains("packs must contain build-time selectors"),
+            "{why}"
+        );
+    }
     Ok(())
 }
 

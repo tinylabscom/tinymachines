@@ -80,6 +80,10 @@ invocation). Name the end-user's key file with `--model-credential`, in the run
 configuration, in `installed.toml`, or in `owner-build.toml` for `run <folder>`, with
 `model_credential` (a path under the owner directory; the file must be a
 regular file with mode 0600 holding one token).
+A run with `--pack` takes the flag, or `TINYMACHINES_MODEL_CREDENTIAL`, too; for a
+folder, a key in `owner-build.toml` is used before the variable's. Every
+program it starts may use the key, so name it only with packs you trust with it. A
+`model_credential` in a run configuration or `installed.toml` is not applied to it.
 The host reads it, connects to `api.anthropic.com` over certificate-verified
 TLS 1.3 (hybrid post-quantum key exchange where the platform provides it), and
 streams the answer back through the mailbox. The guest has no network device,
@@ -183,6 +187,14 @@ runs in a separate worker process that gives up access to files, the network and
 new programs before it reads any input. It inherits only its pipes and at most
 one unnamed disk.
 
+**The Mac build has no protection against speculative store bypass**
+(CVE-2018-3639), and does not check for it. The refusal of unprotected hosts
+below applies to Linux only. An M4 Max offers no switch that turns the behavior
+off, and we found none that macOS applies for you on other Apple chips. Code in a
+guest is still held by the hardware VM boundary and the confined worker, but we
+have not tested an attack. Where that is not enough, run untrusted code on a
+Linux host that `doctor` accepts.
+
 On Linux, both cold and mailbox launches require KVM and an operator-pinned
 static Firecracker executable. The default `[firecracker]` policy,
 `sandbox = "namespaces"`, is our own namespace sandbox, which needs no program on
@@ -214,6 +226,9 @@ Some Linux hosts are refused, in either sandbox unless noted:
 - **Any arm64 host** whose kernel cannot rule out or force the mitigation for
   speculative store bypass. A Raspberry Pi 4 on older boot firmware is one; newer
   firmware forces the mitigation and the board is accepted.
+  A Lima machine on an M4 Mac, using Apple's virtualization, is another, and
+  nothing set inside it changes that. No TinyMachines setting turns this check
+  off.
 - **Kernels newer than we have reviewed.** The built-in sandbox accepts Landlock
   ABI 2 to 12. Both sandboxes refuse a VM process with a thread name they do not
   know, which a kernel update can add. After a kernel update, run `doctor` for

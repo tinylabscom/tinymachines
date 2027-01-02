@@ -17,5 +17,7 @@ for arch in aarch64 x86_64; do
     cp "$out/image-boot.provenance-$arch" "tools/guest/$arch/image-boot.provenance"
     cp "$source/firecracker.provenance-$arch" "tools/guest/$arch/firecracker.provenance"
 done
-# The new files hold every guest source that was waiting for them.
-: > tools/guest/unpublished
+# A source that changed after these files were built is still waiting.
+grep -vxF -f "$out/boot.provenance-x86_64" tools/guest/unpublished \
+    > tools/guest/unpublished.new || [ $? = 1 ]
+mv tools/guest/unpublished.new tools/guest/unpublished

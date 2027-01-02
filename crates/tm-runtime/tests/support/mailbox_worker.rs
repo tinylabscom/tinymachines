@@ -194,7 +194,9 @@ fn a_worker_saves_its_vm_into_a_file_it_is_handed() -> io::Result<()> {
             .create_new(true)
             .open(&path)?;
         std::fs::remove_file(&path)?;
-        let saved = worker.save(&file);
+        // As a machine's owner asks it.
+        let saved =
+            RunningVm::save(&mut worker, &file, crate::disk::hash).map_err(io::Error::other);
         if saves {
             assert_eq!(saved?, crate::disk::hash(b"saved"));
             assert_eq!(file.metadata()?.len(), 5);
@@ -205,6 +207,39 @@ fn a_worker_saves_its_vm_into_a_file_it_is_handed() -> io::Result<()> {
         assert_eq!(worker.stop(Stop::Abort)?, Stopped::HostDestroyed);
         serving.join().expect("served")?;
     }
+    Ok(())
+}
+
+#[test]
+fn a_save_takes_one_file_and_only_a_known_answer() -> io::Result<()> {
+    assert!((&b""[..]).file().is_err(), "bytes in memory carry no file");
+    let (mut sender, mut receiver) = UnixStream::pair()?;
+    let file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))?;
+    send_with_files(&mut sender, &[SAVE], &[file.as_fd(), file.as_fd()])?;
+    assert!(receiver.file().is_err(), "two files");
+
+    let (mut worker, mut peer) = wire_peer("/usr/bin/true")?;
+    peer.write_all(&[7])?;
+    assert_eq!(
+        worker.save(&file).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    Ok(())
+}
+
+#[test]
+fn the_parent_is_told_how_the_guest_is_running() -> io::Result<()> {
+    // Before a submission, an unready guest reads as one that closed.
+    let mut vm = StandIn::new(true, channel().0);
+    vm.guest = Guest::unready();
+    let mut output = Vec::new();
+    assert_eq!(drive(&mut vm, &mut [PUMP].as_slice(), &mut output)?, None);
+    assert_eq!(output, [0, 1]);
+    // A wire that fails, rather than ends, is an error.
+    let (mut silent, _peer) = UnixStream::pair()?;
+    silent.set_nonblocking(true)?;
+    let error = drive(&mut vm, &mut silent, &mut Vec::new()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     Ok(())
 }
 

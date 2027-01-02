@@ -7,7 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Instant;
@@ -95,7 +95,7 @@ fn start_with_probe(
     }
     child.set_read_timeout(Some(STOP_TIMEOUT))?;
     child.set_write_timeout(Some(STOP_TIMEOUT))?;
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::command(program)?;
     cmd.current_dir(&stage.path)
         .env_clear()
         .stdin(Stdio::from(reader))
@@ -367,6 +367,7 @@ fn verify_waitable(identity: &OwnedFd) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn invalid_listener_reports_are_refused_before_handoff() -> io::Result<()> {

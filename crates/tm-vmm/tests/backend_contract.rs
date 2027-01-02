@@ -68,6 +68,10 @@ impl RunningVm for Running<'_> {
         Ok(MailboxProgress::Running)
     }
 
+    fn save(&mut self, _: &std::fs::File, _: tm_vmm::DiskHash) -> Result<[u8; 48], ProbeError> {
+        Err(ProbeError::new("the test VM has no memory to save"))
+    }
+
     fn stop(self, _: Stop) -> Result<Stopped, ProbeError> {
         Ok(Stopped::HostDestroyed)
     }

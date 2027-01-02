@@ -38,8 +38,8 @@ enum Command {
     },
     /// Search the published packs that `--pack NAME` can fetch on this host.
     ///
-    /// The list is built into this program, so it works offline and a new pack
-    /// needs a new release. Downloads, installs and trusts nothing.
+    /// Reads the list in the tinymachines-packs repository; offline, the copy
+    /// last read. Installs and trusts nothing.
     #[cfg(unix)]
     Search {
         /// Part of a pack's name; all packs if omitted.
@@ -151,13 +151,17 @@ impl SealArgs {
         let key = super::project::default_signing_key(&config)?;
         #[cfg(not(unix))]
         let key: Option<Vec<u8>> = None;
+        #[cfg(unix)]
+        let packs = super::project::fetch_packs(&self.packs, &[], &config, format)?;
+        #[cfg(not(unix))]
+        let packs = self.packs;
         let mut sealed = Client::local().seal_program(
             program,
             &config,
             ProgramSelection {
                 memory_mib: self.memory_mib,
                 base: self.base.as_deref(),
-                packs: &self.packs,
+                packs: &packs,
                 app_signing_key: key.as_deref(),
                 image_root: None,
             },
@@ -610,7 +614,7 @@ fn list(dir: Option<PathBuf>, format: Output) -> Result<(), Error> {
 
 #[cfg(unix)]
 fn search(query: &str, format: Output) -> Result<(), Error> {
-    let packs = tm_client::search_packs(query);
+    let packs = tm_client::search_packs(query)?;
     let mut text = format!("{} published pack(s) for this host", packs.len());
     for (name, url) in &packs {
         write!(text, "\n{name} {url}")?;

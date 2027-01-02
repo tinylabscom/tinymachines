@@ -47,7 +47,8 @@ the same signature, pin and policy checks as any other. On a Mac you can then us
 yet, so there `just run` compiles `app.c` with the host's `cc`, ignores the
 folder's `tinymachine.toml`, and keeps its keys in `.fixtures/run`.
 
-There is no official release yet: no signed download, base URL or release trust.
+The commands above build from a checkout. Released programs are on the
+[releases page](https://github.com/tinylabscom/tinymachines/releases).
 A `.tinymachine` file from anyone else runs only after you provision trust for it,
 and is refused until then.
 
@@ -186,8 +187,9 @@ tinymachine machine run ./checker.tinymachine --input artifact
 - Its stdout and stderr are the command's, as they arrive, and so is its exit
   status; a signal reads as 128 plus its number. TinyMachines' own messages,
   including the receipt, go to stderr. `--json` prints one object holding both
-  streams and the status instead. It holds at most 64 MiB of output; a program
-  that writes more is stopped and the run fails.
+  streams and the status instead. It keeps the output in private files beside
+  the run's receipt until the program exits, so the disk is what limits it. If
+  the output cannot be kept, the run fails and says it is not complete.
 - `--input FILE` or piped data becomes stdin, at most 65,495 bytes. With
   neither, a mailbox machine run from a project folder gets empty input.
 - Output must be text (UTF-8). Anything else is withheld and the run fails.
@@ -301,6 +303,10 @@ can read them, so never pass a credential. A publisher declares applications wit
 `package seal-pack --applications FILE`, a TOML list of `[[application]]`
 tables. The published `python` pack declares `python`.
 
+The machine built for a command is kept in `state/dev`, so repeating the command only
+verifies and boots it. One is kept: a different command, argument or script, or a
+change to what an image's machine is built again for, seals anew.
+
 Every pack is sealed with `--pack-version VERSION`. Another version of an
 installed pack is refused until its `[pack_sources]` entry is removed.
 
@@ -313,13 +319,31 @@ An official pack can be named instead of given as a file:
 tinymachine machine run --pack python -- main.py
 ```
 
-The first time, the pack for this host is downloaded from the
-[packs repository](https://github.com/tinylabscom/tinymachines-packs/releases),
-about 67 MB, checked against the SHA-384 built into `tinymachine`, and
-installed. After that no network is used. A newer pack comes with a newer
-`tinymachine`; an installed one stays until you remove its entry.
-`tinymachine package search [NAME]` lists the packs that can be named, without
-using the network; `python` is the only one so far.
+Official packs are listed in `index-v1.toml` in the
+[packs repository](https://github.com/tinylabscom/tinymachines-packs). The first
+time, the pack for this host is downloaded from there, about 67 MB for Python,
+checked against the listed size and SHA-384 and the official signature, and
+installed. `machine run`, `build` and `package seal` all do this, for `--pack`
+and for the packs a project names.
+
+A pack installed this way is looked up again at most once a day, and replaced only
+by a higher version. The check gives up after two seconds, and if it or the
+download fails the installed pack is used. A pack you installed with
+`package install` or from a file is never replaced, nor is a `.tinymachine` you
+already built. A pack installed by an earlier release stays too; remove its entry to
+have it follow the list. `tinymachine package search [NAME]` reads the list; `python` is
+the only pack so far.
+
+Any other pack can be named by an `https` URL wherever `--pack` takes a name, as in
+`--pack https://example.com/tools-1.tinypack`. `--pack 'URL#KEY_ID'` also says which
+publisher to trust.
+
+The first time, a terminal shows the publisher's key ID and asks whether to trust
+it, even when you pipe input to the program. Where nobody can answer, as in CI,
+put the ID after `#`, or pass `--key` to `machine run`. One yes trusts that
+publisher's packs from anywhere. An installed URL is not downloaded again, so a
+new release needs a new URL. A URL pack takes no bare name, and a project cannot
+name one.
 
 A publisher not yet trusted here is shown with its
 key's full SHA-384, and trusted only if you answer `y`; compare it with the ID
@@ -1032,7 +1056,7 @@ The [Justfile](Justfile) wraps the Cargo commands for local development:
 | `just clean`            | Removes this checkout’s Cargo outputs from `target/` only; refuses a symlinked target.                                                                                              |
 | `just check`            | Runs `fmt`, `lint`, `test`, and `doc`. No extra targets or VM hardware required.                                                                                                    |
 | `just fmt`              | Checks formatting across the workspace without rewriting files.                                                                                                                     |
-| `just lint`             | Runs Clippy across workspace targets and the features this host can build, treating warnings as errors.                                                                                                     |
+| `just lint`             | Runs Clippy across workspace targets and the features this host can build, treating warnings as errors. Shipped code may start processes only through `tm_vmm::command`.                                    |
 | `just test`             | Runs the locked workspace tests, including framing and workload composition.                                                                                                        |
 | `just test-otlp`        | Tests opt-in OTLP delivery and failure over loopback.                                                                                                           |
 | `just bench-otlp`       | Times release `config check` with telemetry off, loopback delivery, and an unavailable receiver.                                                                                    |

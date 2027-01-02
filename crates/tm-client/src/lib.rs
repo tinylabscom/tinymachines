@@ -15,7 +15,7 @@ pub use tm_build::rootfs::{MAX_ROOTFS_BYTES, PreparedRootfs};
 pub use tm_build::{
     BuildEvidenceError, BuildOverrides, BuilderSeal, BuiltApplication, BuiltBase, BuiltInit,
     ImageRoot, OperatorTrust, PackContents, PackSeal, Program, ProgramSelection, SealedBuilder,
-    SealedMachine, SealedPack, choose_word, launch_trust,
+    SealedMachine, SealedPack, choose_word, launch_trust, project_packs,
 };
 pub use tm_keys::{
     Error as KeyError, MAX_KEY_BYTES, PUBLIC_KEY_LEN, Signer, generate as generate_key,
@@ -24,11 +24,15 @@ pub use tm_keys::{
 mod image;
 #[cfg(unix)]
 mod ipc;
+#[cfg(unix)]
+mod kept;
 pub mod local;
 #[cfg(unix)]
 mod managed;
 #[cfg(unix)]
 mod names;
+#[cfg(unix)]
+mod pack_list;
 #[cfg(unix)]
 mod packs;
 #[cfg(unix)]
@@ -43,11 +47,13 @@ mod volumes;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod warm;
 #[cfg(unix)]
+pub use kept::KeptProgram;
+#[cfg(unix)]
 pub use managed::{LogChunk, ManagedRunError, RunHandle, RunState, RunSummary};
 #[cfg(unix)]
 pub use packs::{
-    InstalledPack, PackPublisher, add_pack, add_published_pack, claimed_applications, install_pack,
-    pack_names, search_packs,
+    InstalledPack, PackPublisher, PackUpdate, add_pack, add_published_pack, add_url_pack,
+    claimed_applications, install_pack, pack_names, parse_url, search_packs,
 };
 #[cfg(unix)]
 pub use recipe::{LockUse, Recipe, RecipeDisks};
@@ -70,7 +76,9 @@ pub use tm_runtime::launch::{
     LaunchTrust, LocalBackend, LocalPolicy, LocalRun, ReadAhead, Readiness, ReadinessRefusal,
     RunMessage, RunMessages, SOFTWARE_MEMORY_MIB, TrustSource, VerifyLaunchError, WarmStart,
 };
-pub use tm_runtime::launch::{WARM_JANITOR_ARG, enroll_key, reset_clock, run_warm_janitor};
+pub use tm_runtime::launch::{
+    WARM_JANITOR_ARG, command, enroll_key, reset_clock, run_warm_janitor,
+};
 pub use tm_runtime::mailbox::{
     AttachResult, CallResult, CancelResult, CastResult, Enrolled, LiveEvent, LocalBrokerOptions,
     LocalEndpoint, MAX_BODY_LEN, MailboxPeer, ModelGrant, OutputSource, Rights, Senders,
@@ -79,13 +87,13 @@ pub use tm_runtime::mailbox::{
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[doc(hidden)]
 pub use tm_runtime::mailbox::{NATIVE_WORKER_ARG, run_native_worker};
-#[cfg(unix)]
-pub use tm_runtime::protect_own_memory;
 #[cfg(target_os = "linux")]
 pub use tm_runtime::use_fast_cores;
 #[cfg(target_os = "linux")]
 pub use tm_runtime::{SANDBOX_SETUP_ARG, run_sandbox_setup};
 use tm_runtime::{boot, config, launch};
+#[cfg(unix)]
+pub use tm_runtime::{discard_typed_ahead, protect_own_memory};
 pub use transient::{TransientMailboxError, TransientMailboxRun};
 #[cfg(unix)]
 pub use volumes::{Volume, create_volume, remove_volume, volumes};
