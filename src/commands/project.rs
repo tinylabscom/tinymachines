@@ -13,7 +13,7 @@ use tm_client::{
     BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalPolicy, LocalRun, MAX_KEY_BYTES,
     MachineFile, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
     ProgramSelection, SealedMachine, TrustSource, add_pack, add_published_pack, choose_word,
-    claimed_applications, ensure_set_up, pack_names, read_bounded,
+    claimed_applications, ensure_set_up, pack_names, project_packs, read_bounded,
 };
 
 use super::reply::read_input;
@@ -35,17 +35,6 @@ pub(super) struct Packs {
 }
 
 impl Packs {
-    /// Download and install each published pack named and not yet installed.
-    fn fetch(&self, config: &Path, output: Output) -> Result<(), Error> {
-        pack_names(config, &self.packs)?;
-        for pack in self.packs.iter().filter(|p| !p.ends_with(".tinypack")) {
-            add_published_pack(pack, config, &mut |url, size| {
-                downloading(pack, url, size, output);
-            })?;
-        }
-        Ok(())
-    }
-
     /// Install the pack files and return every pack's name, in order.
     fn add(&self, config: &Path, output: Output) -> Result<Vec<String>, Error> {
         let mut names = pack_names(config, &self.packs)?;
@@ -63,6 +52,42 @@ impl Packs {
             }
         }
         Ok(names)
+    }
+}
+
+/// Install each published pack named and not yet installed, and update those
+/// installed from the list.
+pub(super) fn fetch_packs(packs: &[String], config: &Path, output: Output) -> Result<(), Error> {
+    if packs.is_empty() {
+        return Ok(());
+    }
+    pack_names(config, packs)?;
+    for pack in packs.iter().filter(|p| !p.ends_with(".tinypack")) {
+        let update = add_published_pack(pack, config, &mut |url, size| {
+            downloading(pack, url, size, output);
+        })?;
+        // On standard error whatever the output, which stays machine-readable.
+        match update {
+            Some(Ok((old, new))) => eprintln!("Updated pack {pack} from {old} to {new}"),
+            Some(Err(why)) => eprintln!("Warning: pack {pack} was not updated: {why}"),
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// [`fetch_packs`] for what a build of `project` takes: `named`, or else what
+/// the project asks for.
+pub(super) fn fetch_project_packs(
+    named: &[String],
+    project: &Path,
+    config: &Path,
+    output: Output,
+) -> Result<(), Error> {
+    if named.is_empty() {
+        fetch_packs(&project_packs(project)?, config, output)
+    } else {
+        fetch_packs(named, config, output)
     }
 }
 
@@ -170,7 +195,7 @@ pub(super) fn run(
     );
     let input = input.map(read_input).transpose()?;
     let config = owner_config(config)?;
-    packs.fetch(&config, output)?;
+    fetch_project_packs(&packs.packs, project, &config, output)?;
     let names = packs.add(&config, output)?;
     let key = app_signing_key()?;
     let built = Client::local().build_with(
@@ -213,7 +238,7 @@ pub(super) fn run_words(
     }
     let config = owner_config(config)?;
     // What a published pack offers can only be read once it is here.
-    packs.fetch(&config, output)?;
+    fetch_packs(&packs.packs, &config, output)?;
     refuse_early(words, env, &config, packs)?;
     let shown = Path::new(&words[0]).display();
     announce(&format!("Sealing {shown}"), output);

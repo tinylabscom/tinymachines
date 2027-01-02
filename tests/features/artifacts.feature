@@ -86,6 +86,14 @@ Scenario: the published packs are searched by name
   When I run "package search python claude"
   Then it is refused
 
+Scenario: a build or a seal with a pack nobody has is refused
+  Given an owner config for a "x86_64" base
+  And a file "script" containing "#!/bin/sh"
+  When I run "package seal --program script --pack no-such-pack --config owner/owner-build.toml x.tinymachine"
+  Then it is refused
+  When I run "build . --pack no-such-pack --config owner/owner-build.toml"
+  Then it is refused
+
 Scenario: an init is not built without a builder or its sources
   When I run "base build-init --sources absent --config absent init"
   Then it is refused
@@ -473,7 +481,7 @@ Scenario: what a script run cannot take is refused before anything is installed
   And the output contains "two packs named tools"
   When I run "machine run --config owner/owner-build.toml --pack nonesuch -- script"
   Then it is refused
-  And the output contains "none is published for this host"
+  And the output contains "no pack named nonesuch is published"
   When I run "machine run --config owner/owner-build.toml --key owner/pack-signer/state/keys/app.public --pack tools.tinypack --env LD_PRELOAD=x -- script"
   Then it is refused
   And the output contains "is not an environment value that can be passed"

@@ -15,7 +15,7 @@ pub use tm_build::rootfs::{MAX_ROOTFS_BYTES, PreparedRootfs};
 pub use tm_build::{
     BuildEvidenceError, BuildOverrides, BuilderSeal, BuiltApplication, BuiltBase, BuiltInit,
     ImageRoot, OperatorTrust, PackContents, PackSeal, Program, ProgramSelection, SealedBuilder,
-    SealedMachine, SealedPack, choose_word, launch_trust,
+    SealedMachine, SealedPack, choose_word, launch_trust, project_packs,
 };
 pub use tm_keys::{
     Error as KeyError, MAX_KEY_BYTES, PUBLIC_KEY_LEN, Signer, generate as generate_key,
@@ -29,6 +29,8 @@ pub mod local;
 mod managed;
 #[cfg(unix)]
 mod names;
+#[cfg(unix)]
+mod pack_list;
 #[cfg(unix)]
 mod packs;
 #[cfg(unix)]
@@ -46,8 +48,8 @@ mod warm;
 pub use managed::{LogChunk, ManagedRunError, RunHandle, RunState, RunSummary};
 #[cfg(unix)]
 pub use packs::{
-    InstalledPack, PackPublisher, add_pack, add_published_pack, claimed_applications, install_pack,
-    pack_names, search_packs,
+    InstalledPack, PackPublisher, PackUpdate, add_pack, add_published_pack, claimed_applications,
+    install_pack, pack_names, search_packs,
 };
 #[cfg(unix)]
 pub use recipe::{LockUse, Recipe, RecipeDisks};

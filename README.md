@@ -314,13 +314,20 @@ An official pack can be named instead of given as a file:
 tinymachine machine run --pack python -- main.py
 ```
 
-The first time, the pack for this host is downloaded from the
-[packs repository](https://github.com/tinylabscom/tinymachines-packs/releases),
-about 67 MB, checked against the SHA-384 built into `tinymachine`, and
-installed. After that no network is used. A newer pack comes with a newer
-`tinymachine`; an installed one stays until you remove its entry.
-`tinymachine package search [NAME]` lists the packs that can be named, without
-using the network; `python` is the only one so far.
+Official packs are listed in `index-v1.toml` in the
+[packs repository](https://github.com/tinylabscom/tinymachines-packs). The first
+time, the pack for this host is downloaded from there, about 67 MB for Python,
+checked against the listed size and SHA-384 and the official signature, and
+installed. `machine run`, `build` and `package seal` all do this, for `--pack`
+and for the packs a project names.
+
+A pack installed this way is looked up again at most once a day, and replaced only
+by a higher version. The check gives up after two seconds, and if it or the
+download fails the installed pack is used. A pack you installed with
+`package install` or from a file is never replaced, nor is a `.tinymachine` you
+already built. A pack installed by an earlier release stays too; remove its entry to
+have it follow the list. `tinymachine package search [NAME]` reads the list; `python` is
+the only pack so far.
 
 A publisher not yet trusted here is shown with its
 key's full SHA-384, and trusted only if you answer `y`; compare it with the ID
