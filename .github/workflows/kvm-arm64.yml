@@ -66,8 +66,8 @@ jobs:
             cargo test --release --locked --test bdd -- --nocapture
       - name: Boot the README example with one command
         run: test "$(bash tools/seed/run.sh "$TM_COVERAGE_FIXTURES" examples/hello < /dev/null)" = hello
-      - name: Run public images
+      - name: Run public images and packages
         # What `just images` does; this machine has no just.
         run: |
-          TM_BDD_IMAGES=$TM_COVERAGE_FIXTURES/run/owner-build.toml TM_BDD_ONLY='public image:' \
+          TM_BDD_IMAGES=$TM_COVERAGE_FIXTURES/run/owner-build.toml TM_BDD_ONLY='public ' \
             cargo test --release --locked --test bdd every_command -- --nocapture
