@@ -7,7 +7,7 @@ Packs need it for persistent data ([slice 6b](../plan.md#6b-packs-declared-appli
 
 ```text
 tinymachine volume create notes --size 2G
-tinymachine machine run app.py --volume notes:/data
+tinymachine machine run app.py --volume notes
 tinymachine volume ls
 tinymachine volume checkpoint notes@before-upgrade
 tinymachine volume create notes-old --from notes@before-upgrade
@@ -23,6 +23,15 @@ checkpoint's, so `--size` is not given.
 A checkpoint is written `<volume>@<checkpoint>` everywhere. `@` cannot appear in
 a volume name.
 
+A run never creates a volume, since a typo would hand the app an empty disk: it
+refuses and prints the `volume create` command.
+
+`volume ls` shows each volume's size, the space its disk uses on the host,
+whether a run holds it and which, and its checkpoints.
+
+`volume rm` deletes for good. Once a volume has been formatted it needs
+`--force`, and the refusal says why.
+
 ## On disk
 
 `TINYMACHINES_HOME/volumes/<name>/` holds three private files: `volume.toml`
@@ -32,18 +41,17 @@ mode 0600) and `disk` (a sparse file of that size).
 ## Mount paths
 
 A volume carries whatever one run wrote into the next, so it may not sit where
-Linux or our guest looks for programs, libraries or configuration. A mount path
-is refused when it is `/`, or when its first part is one of:
+Linux or our guest looks for programs, libraries or configuration. **Volumes
+mount only under `/data`.** One allowed place cannot miss a path the way a list
+of refused ones can.
 
-- Linux: `bin`, `boot`, `dev`, `etc`, `home`, `lib`, `lib32`, `lib64`,
-  `libx32`, `lost+found`, `opt`, `proc`, `root`, `run`, `sbin`, `srv`, `sys`,
-  `tmp`, `usr`, `var`
-- our guest: `app`, `image`, `init`, `software`, `tm-random`, `upper`, `work`
+`--volume notes` mounts at `/data/notes`; `--volume notes:/data/other` chooses
+another path. An app that expects its state elsewhere has to be pointed there. A
+pack declares its paths under the same rule.
 
-So `/data`, `/volumes/notes` and `/mnt/notes` work and `/var/lib/notes` does
-not. The path is absolute and already normal (no `.`, `..`, `//` or trailing
-`/`), one volume's path is not inside another's, and the guest refuses rather
-than follow a symbolic link on the way there. The host checks the path before
+The path is below `/data`, already normal (no `.`, `..`, `//` or trailing `/`),
+one volume's path is not inside another's, and the guest refuses rather than
+follow a symbolic link on the way there. The host checks the path before
 admission and the guest checks it again before mounting.
 
 A volume is mounted `nosuid,nodev`. Programs can still run from it, since an app
@@ -80,6 +88,8 @@ every backend. The guest sees the plain data in either design.
 - The app cannot reach the key or the raw disk.
 - Needs `DM_CRYPT` and XTS in the guest kernel, and a way to format a new volume
   (a static `mke2fs` in the guest base). Both mean new bases.
+
+Losing `key` loses the data: nothing else can open the disk.
 
 What this protects: a copy of `disk` without `key`, such as a backup or a
 retired drive. It does **not** protect against the same user or root on the
@@ -141,7 +151,8 @@ not only by a mount flag in the guest.
 4. Checkpoint and `create --from`.
 
 Each command gets a passing and a refusing scenario. Refusals to witness: a
-second writer, a missing volume, a missing or wrong key, a refused mount path, a
+second writer, a missing volume, a missing or wrong key, a mount path outside
+`/data`, removing a formatted volume without `--force`, a
 volume that does not open (it is not formatted), a base without dm-crypt, a checkpoint or `--from`
 without CoW, `--from` onto a name in use, and removing a volume that has checkpoints. Steps
 are done only when they pass on HVF and Firecracker (x86_64 and arm64).
