@@ -175,7 +175,7 @@ const PYTHON_PACK: Pack = Pack {
 const CLAUDE: Software = Software {
     packs: &[CLAUDE_PACK],
     app: "",
-    reply: "2.1.337 (Claude Code)\n",
+    reply: "2.1.358 (Claude Code)\n",
 };
 
 /// Alpine's CPython, run from its software disk with a script sealed into the
@@ -191,14 +191,14 @@ const PYTHON: Software = Software {
 const PYTHON_AND_CLAUDE: Software = Software {
     packs: &[CLAUDE_PACK, PYTHON_PACK],
     app: PYTHON_CLAUDE_APP,
-    reply: "3.14.11 333833500 ab6bf96c28da2d02\n2.1.337 (Claude Code)\n",
+    reply: "3.14.11 333833500 ab6bf96c28da2d02\n2.1.358 (Claude Code)\n",
 };
 
 /// The entrypoint's program, shared with the Firecracker disk test.
 const PYTHON_APP: &str = include_str!("support/python-app.h");
 
 const PYTHON_CLAUDE_APP: &str = concat!(
-    r#"#define TM_EXPECTED "3.14.11 333833500 ab6bf96c28da2d02\n2.1.337 (Claude Code)\n"
+    r#"#define TM_EXPECTED "3.14.11 333833500 ab6bf96c28da2d02\n2.1.358 (Claude Code)\n"
 #define TM_SCRIPT "subprocess.run(['/software/claude/lib/ld-linux-aarch64.so.1', '--library-path', " \
     "'/software/claude/lib', '/software/claude/claude', '--version'], check=True, " \
     "env={'HOME': '/tmp', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1'})\n"
@@ -258,11 +258,11 @@ fn native_sealed_software_fixture(
     };
     let kernel = pinned(
         "Image",
-        "d21bc48e7df42da69b9e4d8c589098e6e4171e3f898543408e7a88f133d5a6f3a9c309480e14f06cde7db713c8d28895".parse()?,
+        "7b7725423cd404d6315020c9a75a3b2c1116611933d0315943e786f9b79a98004dc3efee001444d41c2c96934942ad24".parse()?,
     )?;
     let init = pinned(
         "mailbox-init",
-        "7428cc44e9f31487bf98d959ffe1faa25dbb26dce50e5d9a6cc9007fc61c939730373a76316217643bef90e8abba6dfa".parse()?,
+        "83d4a60fcba2167c69ddf87fe33bb47b1e368d758f6fb383a8efa9951f4219f17d56376ac35b55272b894b5a4ed74e9d".parse()?,
     )?;
     let scratch = Scratch::new()?;
     let bin = scratch.entitled_cli()?;

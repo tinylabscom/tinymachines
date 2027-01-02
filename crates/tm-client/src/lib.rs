@@ -32,6 +32,8 @@ mod names;
 #[cfg(unix)]
 mod packs;
 #[cfg(unix)]
+mod recipe;
+#[cfg(unix)]
 mod senders;
 #[cfg(unix)]
 mod setup;
@@ -47,6 +49,8 @@ pub use packs::{
     InstalledPack, PackPublisher, add_pack, add_published_pack, claimed_applications, install_pack,
     pack_names, search_packs,
 };
+#[cfg(unix)]
+pub use recipe::{LockUse, Recipe, RecipeDisks};
 #[cfg(unix)]
 pub use senders::SenderList;
 #[cfg(unix)]
@@ -66,7 +70,9 @@ pub use tm_runtime::launch::{
     LaunchTrust, LocalBackend, LocalPolicy, LocalRun, ReadAhead, Readiness, ReadinessRefusal,
     RunMessage, RunMessages, SOFTWARE_MEMORY_MIB, TrustSource, VerifyLaunchError, WarmStart,
 };
-pub use tm_runtime::launch::{WARM_JANITOR_ARG, enroll_key, reset_clock, run_warm_janitor};
+pub use tm_runtime::launch::{
+    WARM_JANITOR_ARG, command, enroll_key, reset_clock, run_warm_janitor,
+};
 pub use tm_runtime::mailbox::{
     AttachResult, CallResult, CancelResult, CastResult, Enrolled, LiveEvent, LocalBrokerOptions,
     LocalEndpoint, MAX_BODY_LEN, MailboxPeer, ModelGrant, OutputSource, Rights, Senders,

@@ -13,7 +13,7 @@ pub const UPSTREAM: &str = "https://api.anthropic.com/v1/messages?beta=true";
 const ROUTE: &str = "/v1/messages?beta=true";
 /// Inert authentication-shaped value, never a gateway grant or usable key.
 pub const PLACEHOLDER: &str = "tm-development-placeholder-not-a-credential";
-/// API metadata from the pinned 2.1.337 development fixture.
+/// API metadata from the pinned 2.1.358 development fixture.
 pub const API_VERSION: &str = "2023-06-01";
 /// Exact beta features observed for the pinned, tool-free fixture.
 pub const API_BETA: &str = concat!(
@@ -21,8 +21,10 @@ pub const API_BETA: &str = concat!(
     "thinking-token-count-2026-05-13,effort-2025-11-24",
 );
 const MODEL: &str = "claude-sonnet-4-6";
-const MAX_TOKENS: u16 = 256;
-const MAX_REQUEST_BYTES: usize = 16 * 1024;
+/// Longest submitted prompt, in bytes of UTF-8.
+pub const MAX_PROMPT_BYTES: usize = 16 * 1024;
+const MAX_TOKENS: u16 = 4096;
+const MAX_REQUEST_BYTES: usize = 65_495;
 
 /// Request refusal reported without guest content or header values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,6 +114,8 @@ impl CheckedRequest {
         let shape: serde_json::Value = serde_json::from_slice(body).map_err(|_| Refusal::Body)?;
         check_objects(&shape)?;
         let request: Request = serde_json::from_slice(body).map_err(|_| Refusal::Body)?;
+        // The pinned CLI trims the prompt it was given.
+        let sent = prompt.trim_end_matches(|c: char| c.is_ascii_whitespace());
         let [message] = request.messages.as_slice() else {
             return Err(Refusal::Policy);
         };
@@ -120,8 +124,9 @@ impl CheckedRequest {
             || !(1..=MAX_TOKENS).contains(&request.max_tokens)
             || !request.tools.is_empty()
             || message.role != "user"
-            || prompt.is_empty()
-            || !message.content.matches(prompt)
+            || prompt.len() > MAX_PROMPT_BYTES
+            || sent.is_empty()
+            || !message.content.matches(sent)
             || request
                 .thinking
                 .is_some_and(|thinking| thinking.kind != "disabled")
@@ -321,7 +326,7 @@ mod tests {
         ("anthropic-beta", API_BETA),
         ("Content-Type", "application/json"),
     ];
-    // Shape observed from 2.1.337; system text and metadata are synthetic.
+    // Shape observed from 2.1.358; system text and metadata are synthetic.
     const BODY: &str = r#"{
         "model": "claude-sonnet-4-6", "stream": true, "max_tokens": 256,
         "messages": [{"role":"user","content":[{"type":"text","text":"Reply with OK."}]}],
@@ -352,7 +357,7 @@ mod tests {
             Some(Refusal::Headers)
         );
         assert_eq!(
-            refused(http("", &BODY.replace("256", "257"))),
+            refused(http("", &BODY.replace("256", "4097"))),
             Some(Refusal::Policy)
         );
         assert_eq!(
@@ -467,7 +472,7 @@ mod tests {
         for (old, new, reason) in [
             ("claude-sonnet-4-6", "other-model", Refusal::Policy),
             ("\"stream\": true", "\"stream\": false", Refusal::Policy),
-            ("256", "257", Refusal::Policy),
+            ("256", "4097", Refusal::Policy),
             ("256", "0", Refusal::Policy),
             ("256", "256, \"max_tokens\": 1", Refusal::Body),
             ("Reply with OK.", "Different prompt.", Refusal::Policy),
@@ -517,6 +522,38 @@ mod tests {
         assert_eq!(
             CheckedRequest::validate("POST", ROUTE, HEADERS, &large, PROMPT).unwrap_err(),
             Refusal::Body,
+        );
+    }
+
+    #[test]
+    fn trailing_whitespace_in_the_prompt_is_ignored() -> Result<(), Refusal> {
+        let prompt = format!("{PROMPT}\n");
+        CheckedRequest::validate("POST", ROUTE, HEADERS, BODY.as_bytes(), &prompt)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bounds_the_prompt_and_output() {
+        let check = |body: &str, prompt: &str| {
+            CheckedRequest::validate("POST", ROUTE, HEADERS, body.as_bytes(), prompt)
+                .map(|checked| checked.max_tokens())
+        };
+        assert_eq!(check(&BODY.replace("256", "4096"), PROMPT), Ok(4096));
+        assert_eq!(
+            check(&BODY.replace("256", "4097"), PROMPT),
+            Err(Refusal::Policy)
+        );
+        let long = "x".repeat(16384);
+        assert_eq!(check(&BODY.replace(PROMPT, &long), &long), Ok(256));
+        let longer = "x".repeat(16385);
+        assert_eq!(
+            check(&BODY.replace(PROMPT, &longer), &longer),
+            Err(Refusal::Policy)
+        );
+        // The text a blank prompt trims to must not match either.
+        assert_eq!(
+            check(&BODY.replace(PROMPT, ""), " \t\r\n"),
+            Err(Refusal::Policy)
         );
     }
 

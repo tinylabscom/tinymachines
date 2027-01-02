@@ -96,7 +96,7 @@ fn captures_real_claude_binary_when_provisioned() -> Result<(), Box<dyn std::err
     };
     let staging = Staging::new()?;
     let original = File::open(binary)?;
-    let binary_bytes = 411_100_672;
+    let binary_bytes = 350_676_552;
     assert_eq!(original.metadata()?.len(), binary_bytes);
     // Padded to whole blocks, as it would be inside a disk image.
     let bytes = binary_bytes.next_multiple_of(4096);

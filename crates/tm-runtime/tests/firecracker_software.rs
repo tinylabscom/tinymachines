@@ -20,7 +20,7 @@ use std::fs::{self, DirBuilder, File, Permissions};
 use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use aws_lc_rs::digest::{SHA384, digest};
 use run_app::run_app;
@@ -329,42 +329,12 @@ fn native_guest_runs_python_from_a_software_disk() -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
-/// Give a mailbox guest one plain-program submission and return what it printed.
-fn call(vm: &mut impl RunningVm, sequence: u64, body: &str) -> Result<String, Box<dyn Error>> {
-    let mut message = vec![25];
-    message.extend([1; 16]);
-    message.extend(sequence.to_be_bytes());
-    message.extend([2; 16]);
-    message.extend(body.as_bytes());
-    let frame = tm_contract::frame::encode(&message)?;
-    let mut send = [&u32::try_from(frame.len())?.to_be_bytes()[..], &frame].concat();
-    let (mut received, mut printed) = (Vec::new(), Vec::new());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        let sent = vm.queue_mailbox_tx(&send)?;
-        send.drain(..sent);
-        vm.run_mailbox_slice()?;
-        let mut chunk = [0; 4096];
-        let n = vm.read_mailbox_rx(&mut chunk)?;
-        received.extend_from_slice(&chunk[..n]);
-        while let Some((length, rest)) = received.split_first_chunk::<4>() {
-            let length = u32::from_be_bytes(*length) as usize;
-            if rest.len() < length {
-                break;
-            }
-            let reply = tm_contract::frame::decode(&rest[..length])?;
-            received.drain(..4 + length);
-            match reply[0] {
-                7 => printed.extend_from_slice(&reply[49..]),
-                6 => {
-                    assert_eq!(reply[41..], 0_i32.to_be_bytes(), "the program's status");
-                    return Ok(String::from_utf8(printed)?);
-                }
-                _ => {}
-            }
-        }
-    }
-    Err("the guest did not answer".into())
+/// Have the fixture app note `byte`, and return what it printed.
+fn note(vm: &mut impl RunningVm, sequence: u64, byte: char) -> Result<String, Box<dyn Error>> {
+    // 12 is the fixture app's `keep_note`.
+    let (printed, status) = run_app::submit(vm, sequence, &[12, byte as u8])?;
+    assert_eq!(status, 0, "the program's status");
+    Ok(printed)
 }
 
 #[test]
@@ -379,7 +349,11 @@ fn native_guest_is_saved_while_it_runs_and_both_carry_on() -> Result<(), Box<dyn
     DirBuilder::new().mode(0o700).create(&root)?;
     let state = root.join("state");
     DirBuilder::new().mode(0o700).create(&state)?;
-    let (app, app_digest) = compile(&root.join("app"), "tests/support/notes-app.c", &[])?;
+    let (app, app_digest) = compile(
+        &root.join("app"),
+        "../../tools/boot-bundle/mailbox-fixture-app.c",
+        &[],
+    )?;
     let plain = Firecracker::new(fs::read(var("TM_FIRECRACKER")?)?, state.clone())
         .with_setup_program(run_app::setup_program()?);
     let cloneable = Firecracker::new(fs::read(var("TM_FIRECRACKER")?)?, state.clone())
@@ -415,26 +389,26 @@ fn native_guest_is_saved_while_it_runs_and_both_carry_on() -> Result<(), Box<dyn
     vm.wait_ready()?;
     vm.begin_mailbox()?;
     assert!(vm.save(&saved("plain")?, hash).is_err());
-    assert!(call(&mut vm, 1, "a")?.ends_with(" a|"));
+    assert!(note(&mut vm, 1, 'a')?.ends_with(" a|"));
     assert_eq!(vm.stop(Stop::AcknowledgeReady)?, Stopped::GuestPoweredOff);
 
     let mut original = cloneable.start(cloneable.preflight(inputs)?)?;
     original.wait_ready()?;
     original.begin_mailbox()?;
     // It leaves a process running, which a save must stop and continue.
-    let before = call(&mut original, 1, "stay")?;
-    assert!(before.ends_with(" stay|"), "{before}");
+    let before = note(&mut original, 1, 's')?;
+    assert!(before.ends_with(" s|"), "{before}");
 
     let first = saved("first")?;
     let t = Instant::now();
     let digest = original.save(&first, hash)?;
     println!("paused and saved in {} ms", t.elapsed().as_millis());
     let mut copy = copy_of(&first, &digest)?;
-    call(&mut original, 2, "b")?;
-    call(&mut copy, 2, "c")?;
+    note(&mut original, 2, 'b')?;
+    note(&mut copy, 2, 'c')?;
     // The copy has what was written before the save, and nothing after it.
-    let after = call(&mut original, 3, "-")?;
-    let copied = call(&mut copy, 3, "-")?;
+    let after = note(&mut original, 3, '-')?;
+    let copied = note(&mut copy, 3, '-')?;
     let notes = |reply: &str| {
         reply[33..]
             .split_once('|')
@@ -442,7 +416,7 @@ fn native_guest_is_saved_while_it_runs_and_both_carry_on() -> Result<(), Box<dyn
     };
     let (kept, woken) = notes(&after).ok_or("no notes")?;
     let (copy_kept, copy_woken) = notes(&copied).ok_or("no notes")?;
-    assert_eq!((kept.as_str(), copy_kept.as_str()), ("stayb-", "stayc-"));
+    assert_eq!((kept.as_str(), copy_kept.as_str()), ("sb-", "sc-"));
     assert_ne!(after[..32], copied[..32], "both drew the same random bytes");
     // The process left behind was continued in both, with different random state.
     assert_eq!(
@@ -457,9 +431,9 @@ fn native_guest_is_saved_while_it_runs_and_both_carry_on() -> Result<(), Box<dyn
     let digest = copy.save(&second, hash)?;
     let mut again = copy_of(&second, &digest)?;
     original.save(&saved("third")?, hash)?;
-    assert!(call(&mut again, 4, "d")?.contains(" stayc-d|"));
-    assert!(call(&mut copy, 4, "e")?.contains(" stayc-e|"));
-    assert!(call(&mut original, 4, "f")?.contains(" stayb-f|"));
+    assert!(note(&mut again, 4, 'd')?.contains(" sc-d|"));
+    assert!(note(&mut copy, 4, 'e')?.contains(" sc-e|"));
+    assert!(note(&mut original, 4, 'f')?.contains(" sb-f|"));
 
     for vm in [original, copy, again] {
         assert_eq!(vm.stop(Stop::AcknowledgeReady)?, Stopped::GuestPoweredOff);

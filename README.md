@@ -154,6 +154,7 @@ other gate before a release.
 | `tinymachine package seal-fixture` | Sign an application |
 | `tinymachine package seal` | Seal a compiled program and packs into a machine, no builder |
 | `tinymachine package seal-pack` | Sign software as a pack that `build` or `package seal` can add |
+| `tinymachine package build` | Build and sign a pack for both architectures from one recipe |
 | `tinymachine package install` | Verify a publisher's pack and let builds here select it |
 | `tinymachine package verify` | Verify an application offline |
 | `tinymachine package inspect` | Show what a package declares |
@@ -347,6 +348,7 @@ first; to stop trusting its publisher, also delete `packs/PUBLISHER-trust.toml`.
 Composing packs also needs the top-level `boot_signing_key` for the new base and
 `[prepared_base_trust]` in that file. `just builder` writes both, and a base named
 `disk-packs`, which is used for a pack that holds a disk when no base is named.
+`disk-packs` runs on the kernel for ordinary programs, with threads and `epoll`.
 A third base, `image`, is for running a command with a container image's filesystem
 as `/`; `package seal` uses it for an
 [image launch record](tools/boot-bundle/REFERENCE.md#development-only-alpine-image-witness).
@@ -1030,7 +1032,7 @@ The [Justfile](Justfile) wraps the Cargo commands for local development:
 | `just clean`            | Removes this checkout’s Cargo outputs from `target/` only; refuses a symlinked target.                                                                                              |
 | `just check`            | Runs `fmt`, `lint`, `test`, and `doc`. No extra targets or VM hardware required.                                                                                                    |
 | `just fmt`              | Checks formatting across the workspace without rewriting files.                                                                                                                     |
-| `just lint`             | Runs Clippy across workspace targets and the features this host can build, treating warnings as errors.                                                                                                     |
+| `just lint`             | Runs Clippy across workspace targets and the features this host can build, treating warnings as errors. Shipped code may start processes only through `tm_vmm::command`.                                    |
 | `just test`             | Runs the locked workspace tests, including framing and workload composition.                                                                                                        |
 | `just test-otlp`        | Tests opt-in OTLP delivery and failure over loopback.                                                                                                           |
 | `just bench-otlp`       | Times release `config check` with telemetry off, loopback delivery, and an unavailable receiver.                                                                                    |
@@ -1080,9 +1082,9 @@ not prove branch coverage or native backend conformance.
 
 ### Commit and merge checks
 
-Run `just check` before committing. GitHub Actions runs it and the locked
-all-features workspace tests, which use the FIPS build, on pull requests, merge queues, and updates to
-`main` after merging. It also runs `just coverage-check` there, on Linux. Feature-branch pushes do not run a second copy of the
+Run `just check` before committing. GitHub Actions runs it and, on Linux,
+`just coverage-check`, whose all-features tests use the FIPS build, on pull requests,
+merge queues, and updates to `main` after merging. Feature-branch pushes do not run a second copy of the
 checks; open a draft PR for early feedback.
 
 Protect `main` with an active branch ruleset that requires a pull request and
@@ -1116,13 +1118,13 @@ too: a pull request can edit the workflow that routes it.
 
 The **ARM64 Linux** workflow runs the workspace tests. On GitHub's runners it also
 runs the `landlock` fixture; Raspberry Pi OS builds its kernel without Landlock, so
-a self-hosted Raspberry Pi skips that step. Pull requests use GitHub's
-`ubuntu-24.04-arm` runners, which count towards the account's Actions minutes, so
-they do not queue behind each other. Updates to `main` use a self-hosted ARM64
-machine such as a Raspberry Pi, set up the same way. To send pull requests there
-too, set the repository Actions variable `TM_ARM64_RUNNER` to
-`["self-hosted", "Linux", "ARM64"]`. Do not make it a required check: GitHub cannot
-skip an offline runner, so the job waits, and a merge must not wait with it.
+a self-hosted Raspberry Pi skips that step. Pull requests and the merge queue use
+GitHub's `ubuntu-24.04-arm` runners, which count towards the account's Actions
+minutes, so they do not queue behind each other. Updates to `main` use a self-hosted
+ARM64 machine such as a Raspberry Pi, set up the same way. To send pull requests and
+the queue there too, set the repository Actions variable `TM_ARM64_RUNNER` to
+`["self-hosted", "Linux", "ARM64"]`. The check is required, and GitHub cannot skip
+an offline runner, so a merge then waits for that machine.
 
 The **KVM ARM64** workflow boots guests in the namespace sandbox on a Raspberry Pi 5 labelled
 `tinymachines-kvm-arm64`, for updates to `main` and for pull requests that change
@@ -1132,16 +1134,15 @@ machine needs `bc bison cmake curl flex g++ gcc git gpgv libc6-dev make
 python3 xz-utils zlib1g-dev`. Do not make it a required check either.
 
 The separate **Native coverage** workflow runs `just coverage-fixtures` and
-`just coverage-check` on an Apple Silicon Mac you provide, for pull requests from
-this repository, merge queues and updates to `main`. It is off until you enable
-it. Pull requests that change only Markdown skip it, because runs queue for the
-Mac; the tests that read Markdown also run in **Workspace checks**. The merge
+`just coverage-check` on an Apple Silicon Mac you provide, in merge queues and when
+dispatched by hand. It is off until you enable it. Pull requests skip it, because
+they would queue for the Mac, so a Mac-only failure first shows in the queue. The
 queue has its own runner, labelled `tinymachines-hvf-queue`, which may be a second
 runner on the same Mac.
 
 **It runs unreviewed branch code on that Mac.** Anyone who can push a branch can
 run commands there, because a pull request runs its own copy of the workflow
-file. For the same reason the workflow's fork check does not protect the Mac.
+file. For the same reason the workflow's `if` condition does not protect the Mac.
 Keep "Run workflows from fork pull requests" off in the repository's Actions
 settings, and remove the runner before making the repository public. Review any
 pull request that edits `.github/workflows/`: it can also make this check pass.

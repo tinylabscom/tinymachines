@@ -42,9 +42,8 @@ jobs:
             sha256sum --check
           tar -xzf "$archive" just
           echo "$install_dir" >> "$GITHUB_PATH"
+      # Linux coverage runs the tests again with every feature, FIPS included.
       - run: just check
-      - name: Test optional features
-        run: cargo test --workspace --locked --all-features
 
   image-sandbox:
     name: Image sandbox
@@ -65,6 +64,12 @@ jobs:
           sudo --preserve-env=HOME env "PATH=$PATH" \
             cargo test --locked --test boot_bundle -- --ignored guest_runs_a_program_inside_an_image_root |
             tee /dev/stderr | grep '^test guest_runs_a_program_inside_an_image_root \.\.\. ok$'
+      - name: Mount an encrypted volume as the guest does
+        run: |
+          set -o pipefail
+          sudo --preserve-env=HOME env "PATH=$PATH" \
+            cargo test --locked --test boot_bundle -- --ignored guest_mounts_an_encrypted_volume |
+            tee /dev/stderr | grep '^test guest_mounts_an_encrypted_volume \.\.\. ok$'
       - run: sudo python3 tools/boot-bundle/test-mailbox-relay.py
 
   coverage:

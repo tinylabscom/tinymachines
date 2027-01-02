@@ -16,15 +16,22 @@ use tm_vmm::{MailboxProgress, RunningVm};
 /// Run a ready guest's plain program on empty input: true if it exits with 0.
 pub fn run_app(vm: &mut impl RunningVm) -> Result<bool, Box<dyn Error>> {
     vm.begin_mailbox()?;
-    // Tag 25, a plain run, then the correlation: any, but for a sequence
-    // number (bytes 17 to 24) that the guest refuses as zero.
-    let mut message = [0; 41];
-    message[0] = 25;
-    message[24] = 1;
+    Ok(submit(vm, 1, b"")?.1 == 0)
+}
+
+/// Give a mailbox guest one plain run, and return what it printed and its status.
+pub fn submit(
+    vm: &mut impl RunningVm,
+    sequence: u64,
+    body: &[u8],
+) -> Result<(String, i32), Box<dyn Error>> {
+    // Tag 25, then the correlation: any, but for the sequence number.
+    let message = [&[25][..], &[1; 16], &sequence.to_be_bytes(), &[2; 16], body].concat();
     let frame = encode(&message)?;
-    let (mut sent, mut frames) = (0, Decoder::new());
+    let (mut sent, mut frames, mut printed) = (0, Decoder::new(), Vec::new());
     let mut buffer = [0; 4096];
-    loop {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
         if sent < frame.len() {
             sent += vm.queue_mailbox_tx(&frame[sent..])?;
         }
@@ -36,11 +43,16 @@ pub fn run_app(vm: &mut impl RunningVm) -> Result<bool, Box<dyn Error>> {
             }
             let mut input = &buffer[..read];
             while !input.is_empty() {
-                // Tag 6 ends the run with the program's status.
-                if let Some(message) = frames.push(&mut input)?
-                    && message[0] == 6
-                {
-                    return Ok(message[41..] == 0_i32.to_be_bytes());
+                // Tag 7 is what it printed; tag 6 ends the run with its status.
+                if let Some(message) = frames.push(&mut input)? {
+                    match message[0] {
+                        7 => printed.extend_from_slice(&message[49..]),
+                        6 => {
+                            let status = i32::from_be_bytes(message[41..].try_into()?);
+                            return Ok((String::from_utf8(printed)?, status));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -48,6 +60,7 @@ pub fn run_app(vm: &mut impl RunningVm) -> Result<bool, Box<dyn Error>> {
             return Err("the guest ended before its program did".into());
         }
     }
+    Err("the guest did not answer".into())
 }
 
 /// Ask the fixture app for a response; require a correlated reply and a successful exit.

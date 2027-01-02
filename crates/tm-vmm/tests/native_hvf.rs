@@ -50,6 +50,7 @@ fn native_vcpu_runs_and_tears_down() -> Result<(), Box<dyn std::error::Error>> {
             let app = fs::read(dir.join("fixture-app"))?;
             let digest = fixture_digest(&dir)?;
             restore_a_guest_that_is_waiting_for_its_app(&image, &initramfs, &app, &digest)?;
+            save_a_guest_while_it_runs(&image, &initramfs, &app, &digest)?;
         }
         return Ok(());
     }
@@ -129,6 +130,23 @@ fn signed_child(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// This crate has no hash of its own. Enough to notice a changed byte.
+fn hash(bytes: &[u8]) -> [u8; 48] {
+    let mut lanes = [0xcbf2_9ce4_8422_2325_u64; 6];
+    for chunk in bytes.chunks(48) {
+        for (lane, word) in lanes.iter_mut().zip(chunk.chunks(8)) {
+            let mut padded = [0; 8];
+            padded[..word.len()].copy_from_slice(word);
+            *lane = (*lane ^ u64::from_le_bytes(padded)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    let mut out = [0; 48];
+    for (out, lane) in out.chunks_mut(8).zip(lanes) {
+        out.copy_from_slice(&lane.to_le_bytes());
+    }
+    out
+}
+
 fn restore_a_guest_that_is_waiting_for_its_app(
     image: &[u8],
     initramfs: &[u8],
@@ -140,22 +158,6 @@ fn restore_a_guest_that_is_waiting_for_its_app(
     use tm_vmm::backends::Hvf;
     use tm_vmm::{BootInputs, BootProtocol, RunningVm, Snapshot, Stop, Stopped, VmBackend};
 
-    // This crate has no hash of its own. Enough to notice a changed byte.
-    fn hash(bytes: &[u8]) -> [u8; 48] {
-        let mut lanes = [0xcbf2_9ce4_8422_2325_u64; 6];
-        for chunk in bytes.chunks(48) {
-            for (lane, word) in lanes.iter_mut().zip(chunk.chunks(8)) {
-                let mut padded = [0; 8];
-                padded[..word.len()].copy_from_slice(word);
-                *lane = (*lane ^ u64::from_le_bytes(padded)).wrapping_mul(0x100_0000_01b3);
-            }
-        }
-        let mut out = [0; 48];
-        for (out, lane) in out.chunks_mut(8).zip(lanes) {
-            out.copy_from_slice(&lane.to_le_bytes());
-        }
-        out
-    }
     // The parent test removes the directory this copy runs from.
     let exe = std::env::current_exe()?;
     let path = exe
@@ -210,6 +212,13 @@ fn restore_a_guest_that_is_waiting_for_its_app(
         .expect_err("a restored guest must still check its app");
     vm.stop(Stop::Abort)?;
 
+    // Nor does a waiting guest carry on: it has no app to carry on with.
+    let carried = tm_vmm::backends::CheckedSnapshot::open(&snapshot, 0, 128)?
+        .carry_on(Default::default())
+        .err()
+        .map(|error| error.to_string());
+    assert_eq!(carried.as_deref(), Some("snapshot is of a waiting guest"));
+
     let refusal = |snapshot| {
         Hvf.restore(inputs, snapshot)
             .err()
@@ -247,4 +256,104 @@ fn fixture_digest(dir: &std::path::Path) -> Result<[u8; 48], Box<dyn std::error:
         *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)?;
     }
     Ok(digest)
+}
+
+fn save_a_guest_while_it_runs(
+    image: &[u8],
+    initramfs: &[u8],
+    app: &[u8],
+    digest: &[u8; 48],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use tm_vmm::backends::{CheckedSnapshot, Hvf, HvfVm};
+    use tm_vmm::{BootInputs, BootProtocol, RunningVm, Snapshot, Stop, VmBackend};
+
+    // 12 is the fixture app's `keep_note`; "s" also leaves a process running.
+    fn note(
+        vm: &mut HvfVm<'_>,
+        sequence: u64,
+        byte: u8,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let (printed, status) = run_app::submit(vm, sequence, &[12, byte])?;
+        assert_eq!(status, 0, "{printed}");
+        Ok(printed)
+    }
+    fn parts(reply: &str) -> (&str, &str, &str) {
+        let (random, rest) = reply.split_once(' ').expect("random bytes");
+        let (notes, woken) = rest.split_once('|').expect("notes");
+        (random, notes, woken)
+    }
+
+    // The parent test removes the directory this copy runs from.
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().ok_or("test copy has no directory")?;
+    let create = |name: &str| {
+        fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.join(name))
+    };
+    let (kernel, initramfs) = (
+        image::boot_image(image.to_vec()),
+        image::boot_image(initramfs.to_vec()),
+    );
+    let inputs = BootInputs {
+        protocol: BootProtocol::Mailbox,
+        kernel: &kernel,
+        initramfs: &initramfs,
+        application: app,
+        application_digest: digest,
+        software_disks: Default::default(),
+        memory_mib: 128,
+    };
+    // A process has one VM at a time, so each goes before its copy runs.
+    let copy_of = |file: &fs::File, digest: &[u8; 48]| {
+        let snapshot = Snapshot { file, digest, hash };
+        CheckedSnapshot::open(&snapshot, 0, 128)?.carry_on(Default::default())
+    };
+
+    let mut original = Hvf.start(Hvf.preflight(inputs)?)?;
+    original.wait_ready()?;
+    original.begin_mailbox()?;
+    assert_eq!(parts(&note(&mut original, 1, b's')?).1, "s");
+    let first = create("first")?;
+    let started = std::time::Instant::now();
+    let saved = original.save(&first, hash)?;
+    println!("paused and saved in {} ms", started.elapsed().as_millis());
+    let after = note(&mut original, 2, b'b')?;
+    original.stop(Stop::Abort)?;
+
+    let mut copy = copy_of(&first, &saved)?;
+    let copied = note(&mut copy, 2, b'c')?;
+    let ((random, kept, woken), (copy_random, copy_kept, copy_woken)) =
+        (parts(&after), parts(&copied));
+    // The copy has what was written before the save, and nothing after it.
+    assert_eq!((kept, copy_kept), ("sb", "sc"));
+    assert_ne!(random, copy_random, "both drew the same random bytes");
+    // The process left behind was continued in both, with different random state.
+    assert_eq!(
+        (woken.len(), copy_woken.len()),
+        (32, 32),
+        "{after} {copied}"
+    );
+    assert_ne!(woken, copy_woken, "it drew the same bytes in both");
+
+    // A copy can be saved in turn.
+    let second = create("second")?;
+    let saved_again = copy.save(&second, hash)?;
+    assert_eq!(parts(&note(&mut copy, 3, b'e')?).1, "sce");
+    copy.stop(Stop::Abort)?;
+    let mut again = copy_of(&second, &saved_again)?;
+    assert_eq!(parts(&note(&mut again, 3, b'd')?).1, "scd");
+    again.stop(Stop::Abort)?;
+
+    // A warm launch would give a running guest its app a second time.
+    let snapshot = Snapshot {
+        file: &first,
+        digest: &saved,
+        hash,
+    };
+    let refused = Hvf.restore(inputs, snapshot).err().map(|e| e.to_string());
+    assert_eq!(refused.as_deref(), Some("snapshot is of a running guest"));
+    Ok(())
 }

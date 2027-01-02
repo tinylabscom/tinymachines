@@ -47,6 +47,14 @@ bash tools/boot-bundle/build-kernel.sh \
 bash tools/boot-bundle/build-initramfs.sh target/boot-kernel target/boot-mailbox
 ```
 
+A volume's first launch also appends `format.cpio`, which holds only `mke2fs`,
+built from the source pinned as `e2fsprogs` in `tools/pins.txt`:
+
+```sh
+bash tools/boot-bundle/build-format.sh \
+  target/boot-kernel "e2fsprogs-$e2fsprogs_version.tar.xz" target/boot-format
+```
+
 The same arm64 guest boots under HVF and Firecracker. A host that connects to
 the guest puts `TM_HOST_CONNECTS=1` on the kernel command line, as the Linux
 host does; without it the guest dials the host, as HVF expects.
@@ -61,7 +69,7 @@ for the isolated builder toolchain, or `--image` for programs that run on a
 container image's filesystem (PID and IPC support, threads, event and overlay
 filesystem calls, but no user or network namespaces). The profile goes before
 `--arch x86_64`. `just builder` seals the image kernel as the custom base
-`image`, which mounts software disks like `disk-packs`.
+`image` and as `disk-packs`, both of which mount software disks.
 
 **Signed Firecracker base migration:** The listening PID 1 requires a matching
 host that initiates the connections. Old signed bases dial out; signing them

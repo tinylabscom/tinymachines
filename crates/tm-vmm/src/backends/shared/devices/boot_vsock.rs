@@ -454,9 +454,13 @@ impl Link {
     }
 }
 
-/// Seven words for the device, then seven for each of its three queues.
+/// Seven words for the device, seven for each of its three queues, then the
+/// stream: all zeros for a guest that has not opened one.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(in crate::backends) const SAVED_WORDS: usize = 28;
+pub(in crate::backends) const SAVED_WORDS: usize = STREAM_WORD + 10;
+/// Where the stream's words begin. The first is its port, never 0 if there is one.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(in crate::backends) const STREAM_WORD: usize = 28;
 
 pub(in crate::backends) struct BootVsock<'a> {
     app: &'a [u8],
@@ -541,12 +545,22 @@ impl<'a> BootVsock<'a> {
         }
     }
 
-    /// What the guest has configured, while no connection exists yet.
+    /// What the guest has configured, and its stream if that is an open mailbox
+    /// with nothing on its way in either direction.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(in crate::backends) fn save(&self) -> Result<[u64; SAVED_WORDS], &'static str> {
-        if self.link.port.is_some() || self.link.sent != 0 {
-            return Err("cannot save an open boot stream");
-        }
+        let idle = |mailbox: &Mailbox| {
+            self.link.acknowledged
+                && !mailbox.closed
+                && !mailbox.reply_reset
+                && mailbox.tx.is_empty()
+                && mailbox.rx.is_empty()
+        };
+        let stream = match (self.link.port, &self.link.mailbox) {
+            (None, None) if self.link.sent == 0 => None,
+            (Some(port), Some(mailbox)) if idle(mailbox) => Some((port, mailbox)),
+            _ => return Err("cannot save a busy or unready stream"),
+        };
         let mut words = [0; SAVED_WORDS];
         words[..7].copy_from_slice(
             &[
@@ -560,15 +574,36 @@ impl<'a> BootVsock<'a> {
             ]
             .map(u64::from),
         );
-        for (queue, words) in self.queues.iter().zip(words[7..].as_chunks_mut().0) {
+        for (queue, words) in self
+            .queues
+            .iter()
+            .zip(words[7..STREAM_WORD].as_chunks_mut().0)
+        {
             *words = queue.save();
+        }
+        if let Some((port, mailbox)) = stream {
+            let link = &self.link;
+            words[STREAM_WORD..].copy_from_slice(&[
+                port.into(),
+                link.sent.into(),
+                link.forwarded.into(),
+                link.allocation.into(),
+                link.received as u64,
+                link.confirmed as u64,
+                link.seed_len as u64,
+                mailbox.forwarded.into(),
+                mailbox.advertised_forwarded.into(),
+                link.credit_update.into(),
+            ]);
         }
         Ok(words)
     }
 
     /// Take over the configuration of a saved device; `self` keeps its own app.
-    /// The guest gets that only after it confirms `seed` and the time `now`, in
-    /// nanoseconds since 1970: every restore of one snapshot begins alike.
+    /// A guest saved before it had a stream gets that app only after it confirms
+    /// `seed` and the time `now`, in nanoseconds since 1970: every restore of one
+    /// snapshot begins alike. One saved with a stream has its app already, and
+    /// its caller seeds it over that stream.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(in crate::backends) fn restore(
         &mut self,
@@ -578,15 +613,33 @@ impl<'a> BootVsock<'a> {
         seed: &Seed,
         now: u64,
     ) -> Result<(), &'static str> {
-        self.seed_first(seed, now);
         let word = |index: usize| u32::try_from(words[index]).map_err(|_| "invalid saved device");
+        if words[STREAM_WORD] == 0 {
+            self.seed_first(seed, now);
+        } else {
+            let stream = |index: usize| word(STREAM_WORD + index);
+            self.link.port = Some(stream(0)?);
+            self.link.sent = stream(1)?;
+            self.link.forwarded = stream(2)?;
+            self.link.allocation = stream(3)?;
+            self.link.received = stream(4)? as usize;
+            self.link.confirmed = stream(5)? as usize;
+            self.link.seed_len = stream(6)? as usize;
+            self.link.acknowledge = true;
+            self.link.acknowledged = true;
+            let mut mailbox = Mailbox::new(stream(7)?);
+            mailbox.advertised_forwarded = stream(8)?;
+            self.link.mailbox = Some(mailbox);
+            self.link.credit_update = stream(9)? != 0;
+        }
         self.queue = word(0)?;
         self.device_page = word(1)?;
         self.driver_page = word(2)?;
         self.features = [word(3)?, word(4)?];
         self.status = word(5)?;
         self.interrupt = word(6)? != 0;
-        for (queue, words) in self.queues.iter_mut().zip(words[7..].as_chunks().0) {
+        let queues = words[7..STREAM_WORD].as_chunks().0;
+        for (queue, words) in self.queues.iter_mut().zip(queues) {
             queue.restore(words, ram, base)?;
         }
         Ok(())
@@ -1024,7 +1077,8 @@ mod tests {
 
     #[test]
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn only_a_device_without_a_stream_is_saved_and_damage_is_refused() -> Result<(), &'static str> {
+    fn a_device_is_saved_with_no_stream_or_an_idle_one_and_damage_is_refused()
+    -> Result<(), &'static str> {
         let mut device = BootVsock::new(BootProtocol::Mailbox, b"app", &[0; 48])?;
         let saved = device.save()?;
         device.restore(&saved, &[], 0, &[1; 48], 1)?;
@@ -1036,8 +1090,18 @@ mod tests {
             let restored = device.restore(&damaged, &[], 0, &[1; 48], 1);
             assert_eq!(restored, Err(refusal));
         }
-        let open = mailbox_ready()?.save();
-        assert_eq!(open, Err("cannot save an open boot stream"));
+        let busy = Err("cannot save a busy or unready stream");
+        let mut open = mailbox_ready()?;
+        assert_eq!(open.save(), busy, "the acknowledgement is not sent yet");
+        open.link.next_packet(&open.prefix, open.app, usize::MAX)?;
+        let idle = open.save()?;
+        // The copy keeps the stream, and seeds its guest over it instead.
+        let mut copy = BootVsock::new(BootProtocol::Mailbox, b"app", &[0; 48])?;
+        copy.restore(&idle, &[], 0, &[1; 48], 1)?;
+        assert_eq!(copy.save()?, idle);
+        assert_eq!(copy.link.seed_len, 0);
+        assert_eq!(copy.queue_mailbox_tx(b"x")?, 1);
+        assert_eq!(copy.save(), busy, "a byte is waiting to go");
         Ok(())
     }
 
