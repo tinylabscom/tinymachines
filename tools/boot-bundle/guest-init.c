@@ -330,6 +330,15 @@ static int volume_path(const char *path)
     return 1;
 }
 
+/* One volume over another would hide it, and what is then at the hidden path is
+ * the upper volume's content, possibly a link. */
+static int overlap(const char *a, const char *b)
+{
+    size_t la = strlen(a), lb = strlen(b), least = la < lb ? la : lb;
+    const char *longer = la < lb ? b : a;
+    return strncmp(a, b, least) == 0 && (longer[least] == '\0' || longer[least] == '/');
+}
+
 /* Make each directory on the way to `path`, following no link. */
 static int make_directories(const char *path)
 {
@@ -435,7 +444,8 @@ static int mount_volume(int index, int format, const char *path, const unsigned 
     if (size < 0 || (size_t)size >= sizeof(disk) || !volume_path(path) ||
         open_encrypted(disk, index, key, plain, sizeof(plain)) != 0 ||
         (format && format_volume(plain) != 0) || make_directories(path) != 0 ||
-        mount(plain, path, "ext4", MS_NOSUID | MS_NODEV, NULL) != 0)
+        mount(plain, path, "ext4", MS_NOSUID | MS_NODEV, NULL) != 0 ||
+        unlink(disk) != 0 || unlink(plain) != 0)
         return -1;
     return 0;
 }
@@ -449,13 +459,19 @@ static int mount_volumes(int channel)
           mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, NULL) != 0)) ||
         (access("/proc/self/mounts", F_OK) != 0 && mount_processes() != 0))
         return -1;
+    char paths[max_volumes][256] = { { 0 } };
     for (int i = 0; i < count; i++) {
         unsigned char head[3], key[volume_key_bytes];
-        char path[256] = { 0 };
+        char *path = paths[i];
         int result = read_exact(channel, head, sizeof(head)) == 0 && head[1] <= 1 &&
                      read_exact(channel, (unsigned char *)path, head[2]) == 0 &&
                      read_exact(channel, key, sizeof(key)) == 0 &&
-                     strlen(path) == head[2] ? mount_volume(head[0], head[1], path, key) : -1;
+                     strlen(path) == head[2] ? 0 : -1;
+        for (int other = 0; other < i; other++)
+            if (overlap(paths[other], path))
+                result = -1;
+        if (result == 0)
+            result = mount_volume(head[0], head[1], path, key);
         explicit_bzero(key, sizeof(key));
         if (result != 0)
             return -1;
@@ -481,13 +497,17 @@ static int for_each_volume(int (*act)(const char *path, uid_t user), uid_t user)
 
 static int give_to(const char *path, uid_t user)
 {
-    return chown(path, user, user);
+    int directory = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int result = directory >= 0 ? fchown(directory, user, user) : -1;
+    if (directory >= 0)
+        close(directory);
+    return result;
 }
 
 static int unmount(const char *path, uid_t unused)
 {
     (void)unused;
-    return umount2(path, 0);
+    return umount2(path, UMOUNT_NOFOLLOW);
 }
 
 /* Every program has exited: leave each file system clean before the reset. */

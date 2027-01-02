@@ -1074,7 +1074,9 @@ fn guest_mounts_an_encrypted_volume() {
     fs::write(
         &harness,
         r##"#define _GNU_SOURCE
+#include <sys/types.h>
 static const char *disk_path;
+static dev_t disk_device;
 #define VOLUME_DISK "%s"
 #define VOLUME_DISK_NAME(index) disk_path
 #define VOLUME_FORMATTER "/usr/sbin/mke2fs"
@@ -1087,6 +1089,7 @@ static const char *disk_path;
 static int attach(int format, unsigned char fill)
 {
     int ends[2];
+    assert(mknod(disk_path, S_IFBLK | 0600, disk_device) == 0 || errno == EEXIST);
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0);
     const char *path = VOLUME_ROOT "/notes";
     unsigned char message[4 + 255 + volume_key_bytes] = { 1, 0, (unsigned char)format,
@@ -1128,7 +1131,11 @@ static void detach(void)
 int main(int argc, char **argv)
 {
     assert(argc == 2);
-    disk_path = argv[1];
+    /* The guest removes the nodes it mounted from, so give it one of its own. */
+    struct stat loop;
+    assert(stat(argv[1], &loop) == 0);
+    disk_path = VOLUME_ROOT ".disk";
+    disk_device = loop.st_rdev;
     assert(volume_path(VOLUME_ROOT "/a") && volume_path(VOLUME_ROOT "/a/b.c"));
     const char *const refused[] = {
         VOLUME_ROOT, VOLUME_ROOT "/", VOLUME_ROOT "x/a", "/etc", VOLUME_ROOT "/..",
@@ -1137,6 +1144,9 @@ int main(int argc, char **argv)
     };
     for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
         assert(!volume_path(refused[i]));
+    assert(overlap("/data/a", "/data/a") && overlap("/data/a", "/data/a/b") &&
+           overlap("/data/a/b", "/data/a"));
+    assert(!overlap("/data/a", "/data/ab") && !overlap("/data/a", "/data/b"));
 
     assert(unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0);
     assert(attach(1, 7) == 0);

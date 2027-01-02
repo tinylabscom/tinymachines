@@ -342,7 +342,7 @@ mod tests {
     /// change merges declared here, and the pull request that pins the new files
     /// empties this.
     const UNPUBLISHED: &[&str] = &[
-        "7a41a72b14ede167c77a50167dc2e2f73ada50b68920acb450284916f98ef7a7  guest-init.c",
+        "f8f16ece3946be4fe67e5d25f181bcefa0f99bf27e43126a4152c8803af9c5fc  guest-init.c",
         "2bcad7c761261f3a2e700f3957dcf7a53857b3d2bd0f8e5c971c15da39804c54  build-kernel.sh",
     ];
 
