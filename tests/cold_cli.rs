@@ -175,7 +175,7 @@ const PYTHON_PACK: Pack = Pack {
 const CLAUDE: Software = Software {
     packs: &[CLAUDE_PACK],
     app: "",
-    reply: "2.1.337 (Claude Code)\n",
+    reply: "2.1.358 (Claude Code)\n",
 };
 
 /// Alpine's CPython, run from its software disk with a script sealed into the
@@ -191,14 +191,14 @@ const PYTHON: Software = Software {
 const PYTHON_AND_CLAUDE: Software = Software {
     packs: &[CLAUDE_PACK, PYTHON_PACK],
     app: PYTHON_CLAUDE_APP,
-    reply: "3.14.11 333833500 ab6bf96c28da2d02\n2.1.337 (Claude Code)\n",
+    reply: "3.14.11 333833500 ab6bf96c28da2d02\n2.1.358 (Claude Code)\n",
 };
 
 /// The entrypoint's program, shared with the Firecracker disk test.
 const PYTHON_APP: &str = include_str!("support/python-app.h");
 
 const PYTHON_CLAUDE_APP: &str = concat!(
-    r#"#define TM_EXPECTED "3.14.11 333833500 ab6bf96c28da2d02\n2.1.337 (Claude Code)\n"
+    r#"#define TM_EXPECTED "3.14.11 333833500 ab6bf96c28da2d02\n2.1.358 (Claude Code)\n"
 #define TM_SCRIPT "subprocess.run(['/software/claude/lib/ld-linux-aarch64.so.1', '--library-path', " \
     "'/software/claude/lib', '/software/claude/claude', '--version'], check=True, " \
     "env={'HOME': '/tmp', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1'})\n"

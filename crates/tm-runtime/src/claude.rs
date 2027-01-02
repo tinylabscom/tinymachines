@@ -13,7 +13,7 @@ pub const UPSTREAM: &str = "https://api.anthropic.com/v1/messages?beta=true";
 const ROUTE: &str = "/v1/messages?beta=true";
 /// Inert authentication-shaped value, never a gateway grant or usable key.
 pub const PLACEHOLDER: &str = "tm-development-placeholder-not-a-credential";
-/// API metadata from the pinned 2.1.337 development fixture.
+/// API metadata from the pinned 2.1.358 development fixture.
 pub const API_VERSION: &str = "2023-06-01";
 /// Exact beta features observed for the pinned, tool-free fixture.
 pub const API_BETA: &str = concat!(
@@ -326,7 +326,7 @@ mod tests {
         ("anthropic-beta", API_BETA),
         ("Content-Type", "application/json"),
     ];
-    // Shape observed from 2.1.337; system text and metadata are synthetic.
+    // Shape observed from 2.1.358; system text and metadata are synthetic.
     const BODY: &str = r#"{
         "model": "claude-sonnet-4-6", "stream": true, "max_tokens": 256,
         "messages": [{"role":"user","content":[{"type":"text","text":"Reply with OK."}]}],
