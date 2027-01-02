@@ -10,11 +10,12 @@ use tm_package::pack::{Application, MAX_PACKS};
 use tm_runtime::input::{VerifiedPackInput, pack_claims, pack_manifest};
 
 use crate::local::{
-    LocalTree, chosen_home, enroll, invalid, local_root, private_dir, private_file, publish,
+    LocalTree, chosen_home, enroll, invalid, local_root, private_dir, private_file, private_root,
     publish_with,
 };
 use crate::pack_list::{self, Listed};
 use crate::{PackageDigest, TrustSource};
+use tm_contract::workload::valid_artifact_selector;
 
 /// What became of a newer listed pack: the versions, or why the old one stays.
 pub type PackUpdate = Result<(String, String), String>;
@@ -56,9 +57,10 @@ fn published<'a>(list: &'a [Listed], name: &str) -> Option<&'a Listed> {
 }
 
 /// The official list as `pack_list::current` gives it; `always` fetches it.
-fn official_list(installed: bool, always: bool) -> io::Result<(Vec<Listed>, bool)> {
+fn official_list(installed: bool, always: bool) -> io::Result<Vec<Listed>> {
     let state = local_root(LocalTree::State)?;
-    private_dir(&state)?;
+    // Failing to make it shows when the list is kept.
+    let _ = private_root(&state);
     let now = std::time::SystemTime::now();
     let now = if always {
         // Due, whenever it was last tried.
@@ -94,7 +96,6 @@ pub fn search_packs(query: &str) -> io::Result<Vec<(String, String)>> {
     let kept = local_root(LocalTree::State)?.join("pack-index.toml");
     let kept = fs::metadata(kept).is_ok_and(|kept| kept.len() > 0);
     Ok(official_list(kept, true)?
-        .0
         .into_iter()
         .filter(|pack| pack.arch == std::env::consts::ARCH && pack.name.contains(&query))
         .map(|pack| (pack.name, pack.url))
@@ -134,7 +135,9 @@ pub fn pack_names(owner_config: &Path, packs: &[String]) -> io::Result<Vec<Strin
                 )));
             }
             claims.name
-        } else if tm_build::pack_pin(&text, pack).is_ok() {
+        } else if valid_artifact_selector(pack) {
+            // A config no build would accept says so itself.
+            tm_build::pack_pin(&text, pack).map_err(io::Error::other)?;
             pack.clone()
         } else {
             return Err(invalid(format!(
@@ -207,7 +210,7 @@ pub fn add_published_pack(
 fn add_listed(
     name: &str,
     owner_config: &Path,
-    list: &dyn Fn(bool) -> io::Result<(Vec<Listed>, bool)>,
+    list: &dyn Fn(bool) -> io::Result<Vec<Listed>>,
     announce: &mut dyn FnMut(&str, u64),
     download: impl FnOnce(&str, u64, &mut dyn Write) -> io::Result<()>,
     (home, official): (Option<&Path>, PackageDigest),
@@ -226,11 +229,11 @@ fn add_listed(
         }
         Some(_) => return Ok(None),
     };
-    let (list, fresh) = list(replacing.is_some())?;
-    // A download that failed waits for the next check.
-    if replacing.is_some() && !fresh {
-        return Ok(None);
-    }
+    let list = match list(replacing.is_some()) {
+        Ok(list) => list,
+        Err(_) if replacing.is_some() => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let pack = published(&list, name);
     let update = match replacing {
         None => None,
@@ -238,7 +241,7 @@ fn add_listed(
             let Some(pack) = pack else { return Ok(None) };
             let archive = owner_config.with_file_name(archive_name(name, pin));
             let old = pack_manifest(&archive)?.version;
-            if !pack_list::newer(&pack.version, &old) {
+            if !pack_list::newer(&pack.version, &old) || failed(owner_config, name, &pack.sha384) {
                 return Ok(None);
             }
             Some((old, pack.version.clone()))
@@ -277,6 +280,7 @@ fn add_listed(
                         official,
                         owner_config,
                         (Some(pin), replacing),
+                        By::List,
                         home,
                     )
                     .map(drop)
@@ -286,11 +290,17 @@ fn add_listed(
     match (got, update) {
         (Ok(()), update) => {
             if let Some(old) = replacing {
-                remove_older(owner_config, name, old)?;
+                // What cannot be removed now only takes up room.
+                let _ = remove_older(owner_config, name, old);
             }
             Ok(update.map(Ok))
         }
-        (Err(error), Some(_)) => Ok(Some(Err(format!("{}: {error}", pack.url)))),
+        (Err(error), Some(_)) => {
+            let marker = owner_config.with_file_name(format!("packs/{name}.failed"));
+            // Unrecorded, it is only tried again sooner.
+            let _ = pack_list::replace(&marker, pack.sha384.as_bytes());
+            Ok(Some(Err(format!("{}: {error}", pack.url))))
+        }
         (Err(error), None) => Err(invalid(format!("pack {name} from {}: {error}", pack.url))),
     }
 }
@@ -318,12 +328,33 @@ fn kept(owner_config: &Path, name: &str, pin: PackageDigest) -> bool {
 
 /// Remember that the owner installed these bytes, so they are never updated.
 fn keep(owner_config: &Path, name: &str, pin: PackageDigest) -> io::Result<()> {
-    let marker = owner_config.with_file_name(format!("packs/{name}.kept"));
-    match fs::remove_file(&marker) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
+    if kept(owner_config, name, pin) {
+        return Ok(());
     }
-    publish(&marker, pin.to_string().as_bytes())
+    private_dir(&owner_config.with_file_name("packs"))?;
+    let marker = owner_config.with_file_name(format!("packs/{name}.kept"));
+    pack_list::replace(&marker, pin.to_string().as_bytes())
+}
+
+/// Whether fetching the file listed as `sha384` failed within the last day.
+fn failed(owner_config: &Path, name: &str, sha384: &str) -> bool {
+    let marker = owner_config.with_file_name(format!("packs/{name}.failed"));
+    let recent = fs::metadata(&marker)
+        .and_then(|found| found.modified())
+        .is_ok_and(|tried| {
+            tried
+                .elapsed()
+                .is_ok_and(|age| age < pack_list::CHECK_EVERY)
+        });
+    recent && fs::read_to_string(marker).is_ok_and(|failed| failed == sha384)
+}
+
+/// Who asks for a pack to be installed.
+#[derive(Clone, Copy, PartialEq)]
+enum By {
+    /// The owner, from a file: their choice is never updated.
+    Owner,
+    List,
 }
 
 /// Remove the copies of `name` older than the one just replaced, which a run in
@@ -447,16 +478,16 @@ fn add(
     }
     // The file may have changed while we asked, so only the bytes read above
     // are installed.
-    let installed = install(
+    install(
         pack,
         &claims.public_key,
         key_id,
         owner_config,
         (Some(pin), None),
+        By::Owner,
         home,
-    )?;
-    keep(owner_config, &installed.name, pin)?;
-    Ok(installed.name)
+    )
+    .map(|installed| installed.name)
 }
 
 fn taken(owner_config: &Path, name: &str) -> io::Error {
@@ -504,16 +535,15 @@ pub fn install_pack(
     owner_config: &Path,
 ) -> io::Result<InstalledPack> {
     let home = chosen_home();
-    let installed = install(
+    install(
         pack,
         public_key,
         key_id,
         owner_config,
         (None, None),
+        By::Owner,
         home.as_deref(),
-    )?;
-    keep(owner_config, &installed.name, installed.archive_pin)?;
-    Ok(installed)
+    )
 }
 
 /// [`install_pack`], recording trust under `home`. With `checked`, refuses any
@@ -525,6 +555,7 @@ fn install(
     key_id: PackageDigest,
     owner_config: &Path,
     (checked, replacing): (Option<PackageDigest>, Option<PackageDigest>),
+    by: By,
     home: Option<&Path>,
 ) -> io::Result<InstalledPack> {
     if PackageDigest::of(public_key) != key_id {
@@ -556,6 +587,9 @@ fn install(
     if let Some(installed) = tm_build::pack_pin(base, &name).map_err(io::Error::other)? {
         // Someone else added the same file while we asked.
         return if checked == Some(installed) {
+            if by == By::Owner {
+                keep(&owner_config, &name, pin)?;
+            }
             Ok(InstalledPack {
                 name,
                 version: claims.version,
@@ -577,6 +611,10 @@ fn install(
         owner_config.with_file_name(snapshot),
     );
     private_dir(&owner_config.with_file_name("packs"))?;
+    // Asked again now that no one else can install.
+    if replacing.is_some_and(|old| kept(&owner_config, &name, old)) {
+        return Err(invalid(format!("you installed pack {name} from a file")));
+    }
     let copied = match publish_with(&archive, |file| io::copy(&mut File::open(pack)?, file)) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
         result => result.map(|_| true)?,
@@ -612,6 +650,13 @@ fn install(
             fs::remove_file(&archive)?;
         }
         return Err(error);
+    }
+    // Before the entry, so no run finds an owner's pack unmarked.
+    match by {
+        By::Owner => keep(&owner_config, &name, pin)?,
+        By::List => {
+            let _ = fs::remove_file(owner_config.with_file_name(format!("packs/{name}.kept")));
+        }
     }
     if let Some(rest) = rest {
         // Whole, so no reader sees the config with neither entry.
@@ -945,7 +990,7 @@ pub(crate) mod tests {
             add_listed(
                 "python",
                 &self.config(),
-                &|_| Ok((pack_list::parse(listed.as_bytes())?, true)),
+                &|_| pack_list::parse(listed.as_bytes()),
                 &mut |_, _| {},
                 |_, _, file| file.write_all(bytes?),
                 (Some(&self.0), PackageDigest::of(official)),
@@ -1064,6 +1109,103 @@ pub(crate) mod tests {
         let reason = failed.unwrap().unwrap().unwrap_err();
         assert!(reason.contains("connection lost"), "{reason}");
         assert_eq!(scratch.text(), before);
+    }
+
+    #[test]
+    fn one_pack_file_can_be_added_by_several_runs_at_once() {
+        let scratch = Scratch::new("same-file");
+        let (pack, public) = scratch.pack("tools", "acme", &key(), b"one");
+        let keys = std::slice::from_ref(&public);
+        scratch.add(&pack, keys, false).0.unwrap();
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                threads.spawn(|| {
+                    for _ in 0..25 {
+                        scratch.add(&pack, keys, false).0.unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_download_waits_a_day_unless_the_list_moves_on() {
+        let scratch = Scratch::new("waits");
+        let key = key();
+        let [one, two, three] = ["1-r1", "1-r2", "1-r3"].map(|v| scratch.release(v, &key));
+        scratch.fetch(&one).unwrap();
+        let lost = Err(io::Error::other("connection lost"));
+        scratch
+            .fetch_listed(&two.listed, lost, &two.public)
+            .unwrap();
+        assert_eq!(scratch.fetch(&two).unwrap(), None);
+        assert!(scratch.fetch(&three).unwrap().unwrap().is_ok());
+        assert_eq!(scratch.installed(), "1-r3");
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_had_leaves_the_installed_pack() {
+        let scratch = Scratch::new("no-list");
+        let key = key();
+        let one = scratch.release("1-r1", &key);
+        scratch.fetch(&one).unwrap();
+        let update = add_listed(
+            "python",
+            &scratch.config(),
+            &|_| Err(io::Error::other("no home")),
+            &mut |_, _| panic!("fetched"),
+            |_, _, _| panic!("fetched"),
+            (Some(&scratch.0), PackageDigest::of(&one.public)),
+        );
+        assert_eq!(update.unwrap(), None);
+    }
+
+    #[test]
+    fn a_pack_the_owner_adds_during_the_download_is_not_replaced() {
+        let scratch = Scratch::new("meanwhile");
+        let key = key();
+        let [one, two] = ["1-r1", "1-r2"].map(|v| scratch.release(v, &key));
+        scratch.fetch(&one).unwrap();
+        let file = scratch.0.join("mine.tinypack");
+        fs::write(&file, &one.bytes).unwrap();
+        let official = PackageDigest::of(&two.public);
+        let update = add_listed(
+            "python",
+            &scratch.config(),
+            &|_| pack_list::parse(two.listed.as_bytes()),
+            &mut |_, _| {},
+            |_, _, out| {
+                scratch.add_as(official, &file, &[], false).0?;
+                out.write_all(&two.bytes)
+            },
+            (Some(&scratch.0), official),
+        );
+        assert!(update.unwrap().unwrap().is_err());
+        assert_eq!(scratch.installed(), "1-r1");
+    }
+
+    #[test]
+    fn a_list_install_can_be_updated_after_the_owner_kept_the_same_bytes() {
+        let scratch = Scratch::new("stale");
+        let key = key();
+        let [one, two] = ["1-r1", "1-r2"].map(|v| scratch.release(v, &key));
+        let before = scratch.text();
+        let file = scratch.0.join("mine.tinypack");
+        fs::write(&file, &one.bytes).unwrap();
+        let official = PackageDigest::of(&one.public);
+        scratch.add_as(official, &file, &[], false).0.unwrap();
+        fs::write(scratch.config(), before).unwrap();
+        scratch.fetch(&one).unwrap();
+        assert!(scratch.fetch(&two).unwrap().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_is_reported_as_such() {
+        let scratch = Scratch::new("broken");
+        fs::write(scratch.config(), "not toml [").unwrap();
+        let refused = pack_names(&scratch.config(), &["python".to_owned()]);
+        let refused = refused.unwrap_err().to_string();
+        assert!(!refused.contains("no pack named"), "{refused}");
     }
 
     #[test]

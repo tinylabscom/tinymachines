@@ -1,6 +1,6 @@
 # Official pack list and packs by URL
 
-Status: approved by the owner. Nothing is built. Tasks: `pack-list-tasks.md`.
+Status: approved by the owner. Tasks: `pack-list-tasks.md`.
 
 ## Why
 

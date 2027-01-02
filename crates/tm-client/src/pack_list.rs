@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
@@ -17,7 +18,7 @@ pub(crate) const URL: &str =
     "https://raw.githubusercontent.com/tinylabscom/tinymachines-packs/main/index-v1.toml";
 /// The most of a list that is read.
 pub(crate) const MAX_BYTES: u64 = 64 * 1024;
-const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// A check that may be skipped is not waited on for longer than this.
 const CHECK_WITHIN: Duration = Duration::from_secs(2);
 
@@ -90,20 +91,20 @@ pub(crate) fn newer(candidate: &str, installed: &str) -> bool {
     runs(candidate) > runs(installed)
 }
 
-/// The list kept at `cache`, and whether this call fetched it.
+/// The official list, kept at `cache`.
 ///
 /// With nothing `installed` to fall back on, it is always fetched. Otherwise it
 /// is fetched once a day, under a deadline, and any failure keeps the old one.
 /// The file's time says when it was last tried.
 ///
 /// # Errors
-/// With nothing installed, a list that cannot be fetched or read.
+/// With nothing installed, a list that cannot be fetched, read or kept.
 pub(crate) fn current(
     cache: &Path,
     installed: bool,
     now: SystemTime,
     get: &dyn Fn(Option<Duration>) -> io::Result<Vec<u8>>,
-) -> io::Result<(Vec<Listed>, bool)> {
+) -> io::Result<Vec<Listed>> {
     let tried = fs::metadata(cache).and_then(|found| found.modified()).ok();
     // A time in the future counts as due.
     let recent =
@@ -113,20 +114,26 @@ pub(crate) fn current(
             .and_then(|bytes| parse(&bytes).map(|list| (bytes, list)));
         match fetched {
             Ok((bytes, list)) => {
-                replace(cache, &bytes)?;
-                return Ok((list, true));
+                // Not keeping it only matters when there is no pack to fall back on.
+                match replace(cache, &bytes) {
+                    Err(error) if !installed => return Err(error),
+                    _ => return Ok(list),
+                }
             }
             Err(error) if !installed => return Err(error),
-            Err(_) => touch(cache, now)?,
+            // Untried next time at worst.
+            Err(_) => drop(touch(cache, now)),
         }
     }
     let kept = fs::read(cache).unwrap_or_default();
-    Ok((parse(&kept).unwrap_or_default(), false))
+    Ok(parse(&kept).unwrap_or_default())
 }
 
 /// Put `bytes` at `path` in one step.
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let staged = path.with_extension(format!("{}.new", std::process::id()));
+    static STAGED: AtomicU64 = AtomicU64::new(0);
+    let count = STAGED.fetch_add(1, Ordering::Relaxed);
+    let staged = path.with_extension(format!("{}-{count}.new", std::process::id()));
     match fs::remove_file(&staged) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
@@ -175,7 +182,7 @@ mod tests {
             installed: bool,
             now: SystemTime,
             answer: Option<&str>,
-        ) -> (io::Result<(Vec<Listed>, bool)>, Option<Option<Duration>>) {
+        ) -> (io::Result<Vec<Listed>>, Option<Option<Duration>>) {
             let asked = Cell::new(None);
             let got = current(&self.0, installed, now, &|within| {
                 asked.set(Some(within));
@@ -227,11 +234,8 @@ mod tests {
         let (cache, now) = (Cache::new("first"), SystemTime::now());
         cache.keep("", now, 0);
         let (got, asked) = cache.current(false, now, Some(LIST));
-        let (list, fresh) = got.unwrap();
-        assert_eq!(
-            (list[0].name.as_str(), fresh, asked),
-            ("python", true, Some(None))
-        );
+        let list = got.unwrap();
+        assert_eq!((list[0].name.as_str(), asked), ("python", Some(None)));
         assert_eq!(fs::read_to_string(&cache.0).unwrap(), LIST);
     }
 
@@ -240,8 +244,7 @@ mod tests {
         let (cache, now) = (Cache::new("recent"), SystemTime::now());
         cache.keep(LIST, now, DAY - 60);
         let (got, asked) = cache.current(true, now, None);
-        let (list, fresh) = got.unwrap();
-        assert_eq!((list.len(), fresh, asked), (1, false, None));
+        assert_eq!((got.unwrap().len(), asked), (1, None));
         cache.keep(LIST, now, DAY + 60);
         let (_, asked) = cache.current(true, now, Some(LIST));
         assert_eq!(asked, Some(Some(Duration::from_secs(2))));
@@ -259,15 +262,25 @@ mod tests {
         ] {
             let cache = Cache::new(label);
             cache.keep(LIST, now, 2 * DAY);
-            let (list, fresh) = cache.current(true, now, answer).0.unwrap();
-            assert_eq!((list.len(), fresh), (1, false), "{label}");
+            let list = cache.current(true, now, answer).0.unwrap();
+            assert_eq!(list.len(), 1, "{label}");
             assert_eq!(fs::read_to_string(&cache.0).unwrap(), LIST, "{label}");
             assert_eq!(cache.current(true, now, answer).1, None, "{label}");
         }
         // With no list kept there is still a try to remember.
         let cache = Cache::new("never");
-        assert!(cache.current(true, now, None).0.unwrap().0.is_empty());
+        assert!(cache.current(true, now, None).0.unwrap().is_empty());
         assert_eq!(cache.current(true, now, None).1, None);
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_kept_is_still_used_when_there_is_a_pack() {
+        let now = SystemTime::now();
+        let gone = Path::new("/nonexistent/pack-index.toml");
+        let list = current(gone, true, now, &|_| Ok(LIST.as_bytes().to_vec()));
+        assert_eq!(list.unwrap().len(), 1);
+        let offline = current(gone, true, now, &|_| Err(io::Error::other("offline")));
+        assert!(offline.unwrap().is_empty());
     }
 
     #[test]
