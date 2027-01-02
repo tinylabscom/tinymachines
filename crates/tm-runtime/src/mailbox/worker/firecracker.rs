@@ -3,18 +3,15 @@
 //! itself; a launch that boots its VM needs no worker.
 
 use std::ffi::OsStr;
-use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
+use super::*;
 use tm_vmm::Snapshot;
 use tm_vmm::backends::{Firecracker, FirecrackerSandbox};
-use tm_vmm::local_peer::receive_with_files;
-
-use super::*;
 
 const MAX_PATH: usize = 4096;
 
@@ -120,7 +117,7 @@ pub fn run() -> io::Result<()> {
 }
 
 fn restore(
-    mut input: impl Read,
+    mut input: impl Wire,
     mut output: impl Write,
     file: &File,
     disk: Option<File>,

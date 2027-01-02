@@ -467,6 +467,14 @@ fn readiness_fails_closed_without_switching_backends() {
 }
 
 impl RunningVm for HvfVm<'_> {
+    fn save(
+        &mut self,
+        file: &std::fs::File,
+        hash: crate::DiskHash,
+    ) -> Result<[u8; crate::DISK_HASH_BYTES], ProbeError> {
+        HvfVm::save(self, file, hash)
+    }
+
     fn wait_ready(&mut self) -> Result<(), ProbeError> {
         if self.phase == Phase::Boot {
             run_linux(

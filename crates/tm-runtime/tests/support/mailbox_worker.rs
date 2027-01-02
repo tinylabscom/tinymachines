@@ -1,8 +1,9 @@
 //! The worker protocol, which is the same on every host, driven without a VM.
 
+use std::fs::File;
 use std::sync::mpsc::{Sender, channel};
 
-use tm_vmm::ProbeError;
+use tm_vmm::{DiskHash, ProbeError};
 
 use super::*;
 use crate::mailbox::owner::scripted::{Guest, echo};
@@ -67,6 +68,15 @@ impl RunningVm for StandIn {
 
     fn vtimer_offset(&mut self) -> Result<Option<u64>, ProbeError> {
         self.guest.vtimer_offset().map_err(failed)
+    }
+
+    // Only a VM that is ready can be saved here.
+    fn save(&mut self, mut file: &File, hash: DiskHash) -> Result<[u8; 48], ProbeError> {
+        if !self.ready {
+            return Err(ProbeError::new("scripted save failed"));
+        }
+        file.write_all(b"saved").map_err(failed)?;
+        Ok(hash(b"saved"))
     }
 
     fn stop(self, mode: Stop) -> Result<Stopped, ProbeError> {
@@ -163,6 +173,39 @@ fn restored_child_process() -> io::Result<()> {
         return Ok(()); // app received, but caller cannot know whether it started
     }
     serve(StandIn::new(true, channel().0), &wire, &wire)
+}
+
+#[test]
+fn a_worker_saves_its_vm_into_a_file_it_is_handed() -> io::Result<()> {
+    for saves in [true, false] {
+        let (wire, served) = UnixStream::pair()?;
+        let serving =
+            std::thread::spawn(move || serve(StandIn::new(saves, channel().0), &served, &served));
+        let mut worker = Worker {
+            owner: Owner::Us(child("/usr/bin/true")?),
+            wire,
+            synchronized: true,
+        };
+        read_ack(&mut worker.wire)?;
+        let path = std::env::temp_dir().join(format!("tm-save-{}-{saves}", std::process::id()));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        std::fs::remove_file(&path)?;
+        let saved = worker.save(&file);
+        if saves {
+            assert_eq!(saved?, crate::disk::hash(b"saved"));
+            assert_eq!(file.metadata()?.len(), 5);
+        } else {
+            assert!(saved.is_err());
+        }
+        // Either way the exchange is whole, and the VM can still be stopped.
+        assert_eq!(worker.stop(Stop::Abort)?, Stopped::HostDestroyed);
+        serving.join().expect("served")?;
+    }
+    Ok(())
 }
 
 #[test]

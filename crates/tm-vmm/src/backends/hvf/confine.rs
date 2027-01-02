@@ -53,10 +53,13 @@ mod tests {
     use std::fs::File;
     use std::io::{ErrorKind, Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileExt;
     use std::os::unix::net::UnixStream;
     use std::process::Command;
 
     use super::{apply, confine_process};
+    use crate::local_peer::{receive_with_files, send_with_files};
 
     const CHILD: &str = "TM_CONFINE_CHILD";
 
@@ -78,6 +81,9 @@ mod tests {
         let address = listener.local_addr().expect("address");
         let mut open = File::open(manifest).expect("open before confining");
         let (mut ours, mut theirs) = UnixStream::pair().expect("pair");
+        let later = std::env::temp_dir().join(format!("tm-handed-{}", std::process::id()));
+        let handed = File::create_new(&later).expect("a file to hand over");
+        std::fs::remove_file(&later).expect("unlink");
 
         confine_process().expect("confine");
 
@@ -95,6 +101,12 @@ mod tests {
         open.read_exact(&mut byte).expect("inherited file");
         ours.write_all(&byte).expect("inherited socket");
         theirs.read_exact(&mut byte).expect("inherited socket");
+        // A worker is sent the file it saves its VM into while it runs.
+        send_with_files(&mut ours, &byte, &[handed.as_fd()]).expect("send");
+        let mut received = receive_with_files(&mut theirs, &mut byte).expect("receive");
+        let received = File::from(received.pop().expect("a file"));
+        received.write_all_at(b"saved", 4096).expect("write to it");
+        assert_eq!(handed.metadata().expect("size").len(), 4101);
     }
 
     #[test]
