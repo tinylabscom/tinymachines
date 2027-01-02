@@ -56,3 +56,23 @@ Scenario: public image: --pull asks the registry again
   Then it succeeds
   And the output contains "Pulling busybox"
   And the output contains "from busybox"
+
+Scenario: public packages: a recipe makes the same signed packs again from its lock
+  Given a file "tool.toml" containing "name = 'tool'"
+  And I add "version = '1'" to "tool.toml"
+  And I add "publisher = 'me'" to "tool.toml"
+  And I add "alpine = '3.25'" to "tool.toml"
+  And I add "packages = ['jq']" to "tool.toml"
+  When I run "package build tool.toml"
+  Then it succeeds
+  And the output contains "sealed ./tool-aarch64.tinypack"
+  And the output contains "sealed ./tool-x86_64.tinypack"
+  When I run "package build --check tool.toml"
+  Then it succeeds
+  And the output contains "both disks match the lock"
+  When I run "key generate packs"
+  And I run "--json package build --update --key packs.key tool.toml again"
+  Then it succeeds
+  And the field "status" is "sealed"
+  When I run "package build tool.toml"
+  Then it is refused

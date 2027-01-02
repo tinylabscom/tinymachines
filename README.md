@@ -154,6 +154,7 @@ other gate before a release.
 | `tinymachine package seal-fixture` | Sign an application |
 | `tinymachine package seal` | Seal a compiled program and packs into a machine, no builder |
 | `tinymachine package seal-pack` | Sign software as a pack that `build` or `package seal` can add |
+| `tinymachine package build` | Build and sign a pack for both architectures from one recipe |
 | `tinymachine package install` | Verify a publisher's pack and let builds here select it |
 | `tinymachine package verify` | Verify an application offline |
 | `tinymachine package inspect` | Show what a package declares |

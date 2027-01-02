@@ -229,6 +229,11 @@ impl Tree {
         Ok(())
     }
 
+    /// [`Self::apply`] for a gzip layer, in one part or several.
+    pub fn apply_gzip(&mut self, layer: impl Read) -> Result<(), Error> {
+        crate::pull::apply(self, layer, true, &mut { crate::pull::MAX_UNPACKED })
+    }
+
     fn add(
         &mut self,
         member: &mut tar::Entry<'_, impl Read>,

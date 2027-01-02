@@ -122,6 +122,19 @@ Scenario: a pack is signed once and only from contents a build accepts
   When I run "package seal-pack --pack-version 1 --name tools --publisher tools --key home/state/keys/app.pkcs8 empty.tinypack"
   Then it is refused
 
+Scenario: a pack is not built from a recipe with a mistake or without its lock
+  Given a file "tool.toml" containing "name = 'tool'"
+  When I run "package build tool.toml"
+  Then it is refused
+  And the output contains "missing field"
+  Given I add "version = '1'" to "tool.toml"
+  And I add "publisher = 'me'" to "tool.toml"
+  And I add "alpine = '3.25'" to "tool.toml"
+  And I add "packages = ['musl']" to "tool.toml"
+  When I run "package build --check tool.toml"
+  Then it is refused
+  And the output contains "tool.lock"
+
 Scenario: a rootfs is added to a base only when its digest matches
   Given I copy "home/state/keys/app.trust" to "base.trust"
   And I replace "publisher = 'fixture'" with "publisher = 'boot-fixture'" in "base.trust"

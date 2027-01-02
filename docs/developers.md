@@ -65,6 +65,49 @@ do that refuses to start one, so build it again.
 
 ## Make a pack
 
+Most packs need one file, a recipe that names Alpine packages:
+
+```toml
+# tool.toml
+name = "tool"
+version = "1"
+publisher = "YOUR-NAME"
+alpine = "3.25"
+packages = ["jq"]
+
+[[application]]
+name = "jq"
+program = "usr/bin/jq"
+takes_args = true
+```
+
+```sh
+tinymachine package build tool.toml
+```
+
+This works on Mac and Linux with no other tools. It downloads the packages and
+what they need, and writes `tool-aarch64.tinypack`, `tool-x86_64.tinypack` and
+`tool.lock`. The lock holds the SHA-256 of each package and disk; keep it with the
+recipe, and later builds give the same disks or refuse. `--update` takes the newest
+packages and writes the lock again. `--check` only compares, for CI.
+
+A recipe can also have:
+
+| Field | Meaning |
+| --- | --- |
+| `memory_mib` | Default and least memory |
+| `exclude` | Needed packages to leave out |
+| `remove` | Files and directories to leave out; `*` stands for part of a name |
+| `licenses` | License texts to put in `/licenses`, relative to the recipe |
+| `mirror` | URL under which packages Alpine has deleted are kept, each named by its SHA-256 |
+
+Programs are changed to use the loader and libraries on the pack's own disk, so they
+start from `/software/NAME`. Other absolute paths in a package are not changed.
+Only Alpine's `main` repository is read, and install scripts are not run. Alpine's
+signature on its index is not checked when a lock is written, so review what it pins.
+
+To sign contents made another way, use `package seal-pack`.
+
 A pack adds software to a machine without changing its entrypoint. Give
 `package seal-pack` one of:
 
