@@ -10,6 +10,8 @@ tinymachine volume create notes --size 2G
 tinymachine machine run app.py --volume notes:/data
 tinymachine volume ls
 tinymachine volume checkpoint notes before-upgrade
+tinymachine volume restore notes before-upgrade notes-old
+tinymachine volume rm notes before-upgrade
 tinymachine volume rm notes
 ```
 
@@ -67,7 +69,19 @@ host, or detect altered ciphertext (XTS has no integrity check).
 A checkpoint takes the lease, so only a detached volume is captured. It is a
 copy-on-write clone of `disk` (`clonefile` on macOS, `FICLONE` on Linux). It is
 refused on a file system without CoW; a full copy is a separate, explicit option
-that says what it did. A checkpoint is read-only and uses the volume's key.
+that says what it did. A checkpoint is read-only, uses the volume's key, and
+lives in the volume's folder as `checkpoints/<checkpoint>`. `volume ls` lists it.
+
+Restore makes a **new** volume from a checkpoint, by the same kind of clone. It
+never writes over an existing volume, so there is nothing to confirm and nothing
+to lose: the operator attaches the new one and removes the old one when done.
+The new volume has its own `VolumeId`, records the volume and checkpoint it came
+from, and keeps the same key, since the data is already encrypted with it. So
+someone holding both disks can tell which sectors differ.
+
+A volume that has checkpoints is not removed until they are. A checkpoint taken
+after a crash holds an unplayed journal, which is replayed when the restored
+volume is first attached.
 
 Not in this design: compressed exports (ciphertext does not compress, so they
 need their own format), VM state, and growing a volume.
@@ -83,12 +97,13 @@ need their own format), VM state, and growing a volume.
 1. Host only: create, list, remove and the lease. Done. Checkpoints wait until
    there is a way to restore one, which this design does not yet describe.
 2. Guest kernel and base: dm-crypt and formatting.
-3. Attach on HVF and Firecracker, after the signed-packs branch that changes
-   `guest-init.c` and the run options has merged.
+3. Attach on HVF and Firecracker.
+4. Checkpoint and restore.
 
 Each command gets a passing and a refusing scenario. Refusals to witness: a
 second writer, a missing volume, a missing or wrong key, a mount path that hides
-a system directory, a base without dm-crypt, and a checkpoint without CoW. Steps
+a system directory, a base without dm-crypt, a checkpoint or restore without
+CoW, a restore onto a name in use, and removing a volume that has checkpoints. Steps
 are done only when they pass on HVF and Firecracker (x86_64 and arm64).
 
 ## Decisions for the owner
