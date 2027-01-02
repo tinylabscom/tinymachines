@@ -1243,7 +1243,7 @@ fn native_claude_runs_from_a_software_disk() -> TestResult {
     assert_eq!(report["output_complete"], true, "{report}");
     let reply = report["stdout"].as_str().ok_or("no output")?;
     if key.is_none() {
-        assert_eq!(reply, "2.1.337 (Claude Code)\n");
+        assert_eq!(reply, "2.1.358 (Claude Code)\n");
         return Ok(());
     }
     assert!(reply.contains("OK"), "unexpected model reply");

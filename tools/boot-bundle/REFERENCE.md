@@ -348,19 +348,19 @@ managed source build, arbitrary rootfs support, or a public catalog.
 
 ## Development-only Claude Code startup witness
 
-This boots the unmodified Linux arm64 Claude Code `2.1.337` from one sealed
+This boots the unmodified Linux arm64 Claude Code `2.1.358` from one sealed
 machine on Apple Silicon. The guest checks the exact `--version` output and
 the host independently checks the confirmed-stop receipt. It is not a pack
 build, credential flow, live model call, or permission to redistribute.
 
 `just coverage-fixtures` stages this fixture. To do it by hand, use a private,
 ignored directory. Verify the
-[versioned npm tarball](https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.337.tgz)
+[versioned npm tarball](https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.358.tgz)
 against SRI
-`sha512-qsDicYqT3y0KDVh2mIJ0fqRDC/We1cHG9dPAEcL4lf0VqnETKIQT1BBePi0VzP75EbcROI0sZckPNVsDKIn2Mg==`
-before extracting only `package/claude`. Check its size (411,100,672 bytes)
+`sha512-Ygp6cwBQruDgABJMGuNqU9vzBke06TY2XnS6TWr+7LgQfiKSBwqrrTFmKCICdVQRZIw1+Z8OToxAMqvUq+caEg==`
+before extracting only `package/claude`. Check its size (350,676,552 bytes)
 and SHA-256
-`1159d8c5981163c3c988f8f543f0314ae2decee19d9c97926bad203ce93fb5ca`.
+`8e28298e689f84b8fbe66f09ecf9acade601a50383a2bf4631bb33dd1c21c401`.
 Place the executable at `root/claude` and regular copies of the pinned arm64
 loader and libraries under `root/lib` (no absolute symlinks). The witness
 used Debian 12 slim arm64 image ID
