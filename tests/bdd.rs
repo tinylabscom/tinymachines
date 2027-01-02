@@ -1150,6 +1150,14 @@ impl World {
                     return Err(format!("{pointer} is {found}, not {expected}").into());
                 }
             }
+            "the field \"\" is \"\" bytes long" => {
+                let (pointer, expected) = (value(0)?, value(1)?.parse::<usize>()?);
+                self.save(&pointer, "field")?;
+                let found = self.vars.remove("field").unwrap_or_default().len();
+                if found != expected {
+                    return Err(format!("{pointer} is {found} bytes, not {expected}").into());
+                }
+            }
             "the application's clock was current" => {
                 // It printed its time on stderr during the run just finished.
                 self.save("stderr", "clock")?;

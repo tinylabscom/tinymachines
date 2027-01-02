@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use tm_client::{ColdRunError, FirecrackerSandbox, ReadinessRefusal, VerifyLaunchError};
 
+use crate::output::Held;
 use crate::output::style::{Palette, Status};
 
 pub(crate) type Error = Box<dyn std::error::Error>;
@@ -17,6 +18,8 @@ pub(crate) type Error = Box<dyn std::error::Error>;
 pub(crate) struct WithFields {
     pub(crate) error: Error,
     pub(crate) fields: Value,
+    /// A failed run's output, too large to be a field.
+    pub(crate) held: Option<Held>,
 }
 
 impl WithFields {
@@ -25,7 +28,11 @@ impl WithFields {
         if error.is::<ProgramExit>() {
             return error;
         }
-        Box::new(Self { error, fields })
+        Box::new(Self {
+            error,
+            fields,
+            held: None,
+        })
     }
 }
 
