@@ -341,8 +341,7 @@ mod tests {
     /// `SHA-256  NAME`. The Guest files workflow builds only `main`, so a guest
     /// change merges declared here, and the pull request that pins the new files
     /// empties this.
-    const UNPUBLISHED: &[&str] =
-        &["fbcb006ee7dfc5a6f7dd0a6e889fb0dd3b323832008dc672bc79802967e3a7e5  guest-init.c"];
+    const UNPUBLISHED: &[&str] = &[];
 
     #[test]
     fn pinned_guest_files_were_built_from_this_tree() {
