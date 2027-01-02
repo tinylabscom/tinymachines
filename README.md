@@ -47,7 +47,8 @@ the same signature, pin and policy checks as any other. On a Mac you can then us
 yet, so there `just run` compiles `app.c` with the host's `cc`, ignores the
 folder's `tinymachine.toml`, and keeps its keys in `.fixtures/run`.
 
-There is no official release yet: no signed download, base URL or release trust.
+The commands above build from a checkout. Released programs are on the
+[releases page](https://github.com/tinylabscom/tinymachines/releases).
 A `.tinymachine` file from anyone else runs only after you provision trust for it,
 and is refused until then.
 
