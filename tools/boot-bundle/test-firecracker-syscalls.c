@@ -15,7 +15,10 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <linux/random.h>
 #include <linux/vm_sockets.h>
+#include <sys/sysmacros.h>
+#include <time.h>
 
 static int listeners[2] = {-1, -1};
 int __real_socket(int, int, int);
@@ -37,9 +40,12 @@ int __wrap_bind(int fd, const struct sockaddr *addr, socklen_t len)
     assert(vm->svm_port >= 4050 && vm->svm_port <= 4052);
     if (vm->svm_port < 4052) /* 4052 only says the guest is waiting */
         listeners[vm->svm_port - 4050] = fd;
+    static pid_t guest; /* PID 1's, also for what the relay binds */
+    if (guest == 0)
+        guest = getpid();
     struct sockaddr_un un = {.sun_family = AF_UNIX};
     int n = snprintf(un.sun_path + 1, sizeof(un.sun_path) - 1,
-                     "tm-init-%d-%u", getpid(), vm->svm_port);
+                     "tm-init-%d-%u", guest, vm->svm_port);
     return __real_bind(fd, (struct sockaddr *)&un, offsetof(struct sockaddr_un, sun_path) + 1 + n);
 }
 
@@ -49,11 +55,15 @@ int __wrap_accept4(int fd, struct sockaddr *addr, socklen_t *len, int flags)
     if (!addr) /* AF_ALG */
         return __real_accept4(fd, addr, len, flags);
     static int calls;
-    int index = 1 - calls++;
-    assert(index >= 0 && listeners[index] == fd && flags == SOCK_CLOEXEC);
-    int listening;
-    socklen_t size = sizeof(listening);
-    assert(getsockopt(listeners[0], SOL_SOCKET, SO_ACCEPTCONN, &listening, &size) == 0 && listening);
+    int index = fd == listeners[0] ? 0 : 1;
+    assert(listeners[index] == fd && flags == SOCK_CLOEXEC);
+    if (calls++ < 2) { /* at boot: control first, with data already listening */
+        int listening;
+        socklen_t size = sizeof(listening);
+        assert(index == 2 - calls);
+        assert(getsockopt(listeners[0], SOL_SOCKET, SO_ACCEPTCONN, &listening, &size) == 0 &&
+               listening);
+    }
     struct sockaddr_vm peer = {.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST};
     if (getenv("TEST_BAD_PORT") && atoi(getenv("TEST_BAD_PORT")) == 4050 + index)
         peer.svm_cid = 42;
@@ -80,10 +90,27 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
     va_start(arguments, request);
     void *argument = va_arg(arguments, void *);
     va_end(arguments);
+    /* A reseeded guest would otherwise change this machine's random state. */
+    if (request == RNDADDENTROPY || request == RNDRESEEDCRNG)
+        return 0;
     if (request != SIOCSIFFLAGS)
         return __real_ioctl(fd, request, argument);
     const struct ifreq *link = argument;
     assert(strcmp(link->ifr_name, "lo") == 0 && (link->ifr_flags & IFF_UP));
+    return 0;
+}
+
+/* The device a reseed makes, as a plain file its unlink removes, and no new time. */
+int __wrap_mknod(const char *path, mode_t mode, dev_t device)
+{
+    assert(strcmp(path, "/tm-random") == 0 && S_ISCHR(mode) && device == makedev(1, 8));
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    return fd < 0 ? -1 : close(fd);
+}
+
+int __wrap_clock_settime(clockid_t clock, const struct timespec *time)
+{
+    assert(clock == CLOCK_REALTIME && time->tv_sec == 0 && time->tv_nsec == 1);
     return 0;
 }
 

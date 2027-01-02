@@ -20,6 +20,7 @@ use std::fs::{self, DirBuilder, File, Permissions};
 use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{SHA384, digest};
 use run_app::run_app;
@@ -323,6 +324,146 @@ fn native_guest_runs_python_from_a_software_disk() -> Result<(), Box<dyn Error>>
     vm.wait_ready()?;
     assert!(run_app(&mut vm)?, "Python did not compute what it should");
     assert_eq!(vm.stop(Stop::AcknowledgeReady)?, Stopped::GuestPoweredOff);
+    assert_eq!(fs::read_dir(&state)?.count(), 0);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Give a mailbox guest one plain-program submission and return what it printed.
+fn call(vm: &mut impl RunningVm, sequence: u64, body: &str) -> Result<String, Box<dyn Error>> {
+    let mut message = vec![25];
+    message.extend([1; 16]);
+    message.extend(sequence.to_be_bytes());
+    message.extend([2; 16]);
+    message.extend(body.as_bytes());
+    let frame = tm_contract::frame::encode(&message)?;
+    let mut send = [&u32::try_from(frame.len())?.to_be_bytes()[..], &frame].concat();
+    let (mut received, mut printed) = (Vec::new(), Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let sent = vm.queue_mailbox_tx(&send)?;
+        send.drain(..sent);
+        vm.run_mailbox_slice()?;
+        let mut chunk = [0; 4096];
+        let n = vm.read_mailbox_rx(&mut chunk)?;
+        received.extend_from_slice(&chunk[..n]);
+        while let Some((length, rest)) = received.split_first_chunk::<4>() {
+            let length = u32::from_be_bytes(*length) as usize;
+            if rest.len() < length {
+                break;
+            }
+            let reply = tm_contract::frame::decode(&rest[..length])?;
+            received.drain(..4 + length);
+            match reply[0] {
+                7 => printed.extend_from_slice(&reply[49..]),
+                6 => {
+                    assert_eq!(reply[41..], 0_i32.to_be_bytes(), "the program's status");
+                    return Ok(String::from_utf8(printed)?);
+                }
+                _ => {}
+            }
+        }
+    }
+    Err("the guest did not answer".into())
+}
+
+#[test]
+#[ignore = "needs KVM, Firecracker, a built guest and cc"]
+fn native_guest_is_saved_while_it_runs_and_both_carry_on() -> Result<(), Box<dyn Error>> {
+    let var = |name: &str| std::env::var_os(name).ok_or(format!("set {name}"));
+    if test_sandbox() != FirecrackerSandbox::Namespaces {
+        return Ok(());
+    }
+    let guest = PathBuf::from(var("TM_FIRECRACKER_GUEST_DIR")?);
+    let root = std::env::temp_dir().join(format!("tm-running-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let state = root.join("state");
+    DirBuilder::new().mode(0o700).create(&state)?;
+    let (app, app_digest) = compile(&root.join("app"), "tests/support/notes-app.c", &[])?;
+    let plain = Firecracker::new(fs::read(var("TM_FIRECRACKER")?)?, state.clone())
+        .with_setup_program(run_app::setup_program()?);
+    let cloneable = Firecracker::new(fs::read(var("TM_FIRECRACKER")?)?, state.clone())
+        .with_setup_program(run_app::setup_program()?)
+        .saveable();
+    let kernel = image(guest.join("kernel"))?;
+    let initramfs = image(guest.join("initramfs.cpio"))?;
+    let inputs = BootInputs {
+        protocol: BootProtocol::Mailbox,
+        kernel: &kernel,
+        initramfs: &initramfs,
+        application: &app,
+        application_digest: &app_digest,
+        software_disks: [None; tm_vmm::MAX_SOFTWARE_DISKS],
+        memory_mib: 128,
+    };
+    let saved = |name: &str| {
+        File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(root.join(name))
+    };
+    let copy_of = |file: &File, digest: &[u8; 48]| {
+        let snapshot = Snapshot { file, digest, hash };
+        cloneable
+            .wait_from(BootProtocol::Mailbox, None, 128, &snapshot)?
+            .carry_on()
+    };
+
+    // A VM that was not started to be saved refuses, and carries on.
+    let mut vm = plain.start(plain.preflight(inputs)?)?;
+    vm.wait_ready()?;
+    vm.begin_mailbox()?;
+    assert!(vm.save(&saved("plain")?, hash).is_err());
+    assert!(call(&mut vm, 1, "a")?.ends_with(" a|"));
+    assert_eq!(vm.stop(Stop::AcknowledgeReady)?, Stopped::GuestPoweredOff);
+
+    let mut original = cloneable.start(cloneable.preflight(inputs)?)?;
+    original.wait_ready()?;
+    original.begin_mailbox()?;
+    // It leaves a process running, which a save must stop and continue.
+    let before = call(&mut original, 1, "stay")?;
+    assert!(before.ends_with(" stay|"), "{before}");
+
+    let first = saved("first")?;
+    let t = Instant::now();
+    let digest = original.save(&first, hash)?;
+    println!("paused and saved in {} ms", t.elapsed().as_millis());
+    let mut copy = copy_of(&first, &digest)?;
+    call(&mut original, 2, "b")?;
+    call(&mut copy, 2, "c")?;
+    // The copy has what was written before the save, and nothing after it.
+    let after = call(&mut original, 3, "-")?;
+    let copied = call(&mut copy, 3, "-")?;
+    let notes = |reply: &str| {
+        reply[33..]
+            .split_once('|')
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+    };
+    let (kept, woken) = notes(&after).ok_or("no notes")?;
+    let (copy_kept, copy_woken) = notes(&copied).ok_or("no notes")?;
+    assert_eq!((kept.as_str(), copy_kept.as_str()), ("stayb-", "stayc-"));
+    assert_ne!(after[..32], copied[..32], "both drew the same random bytes");
+    // The process left behind was continued in both, with different random state.
+    assert_eq!(
+        (woken.len(), copy_woken.len()),
+        (32, 32),
+        "{after} {copied}"
+    );
+    assert_ne!(woken, copy_woken, "it drew the same bytes in both");
+
+    // A copy can be saved in turn, and the original saved again.
+    let second = saved("second")?;
+    let digest = copy.save(&second, hash)?;
+    let mut again = copy_of(&second, &digest)?;
+    original.save(&saved("third")?, hash)?;
+    assert!(call(&mut again, 4, "d")?.contains(" stayc-d|"));
+    assert!(call(&mut copy, 4, "e")?.contains(" stayc-e|"));
+    assert!(call(&mut original, 4, "f")?.contains(" stayb-f|"));
+
+    for vm in [original, copy, again] {
+        assert_eq!(vm.stop(Stop::AcknowledgeReady)?, Stopped::GuestPoweredOff);
+    }
     assert_eq!(fs::read_dir(&state)?.count(), 0);
     fs::remove_dir_all(root)?;
     Ok(())
