@@ -13,5 +13,8 @@ all of them. Everything named here is attached to the same release.
     it (`glibc_*`) is attached. To link the program against a changed glibc, run
     `build-initramfs.sh` with that glibc installed.
   - zlib, zlib licence (`zlib-copyright`).
+- `format.cpio-*` holds `mke2fs` from e2fsprogs, GPL-2.0 (`GPL-2`), statically
+  linked with glibc as above. Its source (`e2fsprogs-*.tar.xz`) and
+  `build-format.sh` are attached.
 - `firecracker-*` is Firecracker's published program, unchanged, Apache 2.0. Its
   `LICENSE`, `NOTICE` and `THIRD-PARTY` are attached as `firecracker-*-<arch>`.
