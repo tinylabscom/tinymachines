@@ -276,6 +276,9 @@ impl Filter {
         {
             f.allow(l::SYS_arch_prctl, &[eq(0, 0x1002)]); // ARCH_SET_FS
             f.allow(l::SYS_arch_prctl, &[eq(0, 0x1021)]); // ARCH_GET_XCOMP_SUPP
+            // ARCH_REQ_XCOMP_GUEST_PERM for Intel AMX's tile data, and no other feature:
+            // where the host has AMX, Firecracker asks for it and will not start without.
+            f.allow(l::SYS_arch_prctl, &[eq(0, 0x1025), eq(1, 18)]);
             f.allow(l::SYS_epoll_wait, &[]);
             f.allow(l::SYS_poll, &[]);
         }
@@ -689,6 +692,25 @@ mod tests {
             assert!(!allowed(&more, l::SYS_recvmsg, call));
         }
         Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn only_amx_tile_data_may_be_requested_for_a_guest() {
+        for policy in [SignalPolicy::PrivatePidNamespace, SignalPolicy::Supervised] {
+            let request =
+                |code, feature| eval(policy, ARCH, l::SYS_arch_prctl, [code, feature, 0, 0, 0, 0]);
+            assert_eq!(request(0x1025, 18), l::SECCOMP_RET_ALLOW);
+            // Another feature, one past 32 bits, and the same for Firecracker itself.
+            for (code, feature) in [
+                (0x1025, 17),
+                (0x1025, 19),
+                (0x1025, 1 << 32 | 18),
+                (0x1023, 18),
+            ] {
+                assert_eq!(request(code, feature), DENY, "{code:#x} {feature}");
+            }
+        }
     }
 
     #[test]
