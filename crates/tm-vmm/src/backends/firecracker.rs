@@ -91,6 +91,8 @@ pub struct FirecrackerVm<'a> {
     /// The directory of a VM that can be saved, with its sockets.
     /// Boxed, as few VMs have one.
     kept: Option<Box<StateDir>>,
+    /// A copy arrives with its mailbox running, and its owner still begins it.
+    carried: bool,
 }
 
 /// What the guest is sent once its VMM is checked.
@@ -409,6 +411,7 @@ impl Firecracker {
             app,
             phase: Phase::Boot(Box::new(state), gate),
             kept: None,
+            carried: false,
         })
     }
 }

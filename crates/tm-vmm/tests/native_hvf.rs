@@ -309,7 +309,11 @@ fn save_a_guest_while_it_runs(
     // A process has one VM at a time, so each goes before its copy runs.
     let copy_of = |file: &fs::File, digest: &[u8; 48]| {
         let snapshot = Snapshot { file, digest, hash };
-        CheckedSnapshot::open(&snapshot, 0, 128)?.carry_on(Default::default())
+        let mut copy = CheckedSnapshot::open(&snapshot, 0, 128)?.carry_on(Default::default())?;
+        // A machine's owner starts a copy as it starts any VM.
+        copy.wait_ready()?;
+        copy.begin_mailbox()?;
+        Ok::<_, tm_vmm::ProbeError>(copy)
     };
 
     let mut original = Hvf.start(Hvf.preflight(inputs)?)?;

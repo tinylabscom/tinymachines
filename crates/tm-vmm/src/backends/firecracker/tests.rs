@@ -34,6 +34,7 @@ fn scenario(name: &str, drive: impl FnOnce(FirecrackerVm<'_>)) {
         .expect("start stand-in");
     drive(FirecrackerVm {
         kept: None,
+        carried: false,
         process: Process {
             launcher: child,
             guardian: None,

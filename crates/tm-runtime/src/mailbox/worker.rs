@@ -45,6 +45,8 @@ const TIMER_OFFSET: u8 = 7;
 const SAVE: u8 = 8;
 /// Carry on from a saved guest that waits for its app.
 const RESTORE: u8 = 4;
+/// Run a copy of a saved running guest.
+const COPY: u8 = 5;
 /// The reply to a stop whose VM may still exist.
 const STOP_UNCONFIRMED: u8 = 6;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);

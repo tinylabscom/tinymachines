@@ -379,9 +379,13 @@ fn native_guest_is_saved_while_it_runs_and_both_carry_on() -> Result<(), Box<dyn
     };
     let copy_of = |file: &File, digest: &[u8; 48]| {
         let snapshot = Snapshot { file, digest, hash };
-        cloneable
+        let mut copy = cloneable
             .wait_from(BootProtocol::Mailbox, None, 128, &snapshot)?
-            .carry_on()
+            .carry_on()?;
+        // A machine's owner starts a copy as it starts any VM.
+        copy.wait_ready()?;
+        copy.begin_mailbox()?;
+        Ok::<_, tm_vmm::ProbeError>(copy)
     };
 
     // A VM that was not started to be saved refuses, and carries on.
