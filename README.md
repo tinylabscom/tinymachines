@@ -302,6 +302,10 @@ can read them, so never pass a credential. A publisher declares applications wit
 `package seal-pack --applications FILE`, a TOML list of `[[application]]`
 tables. The published `python` pack declares `python`.
 
+The machine built for a command is kept in `state/dev`, so repeating the command only
+verifies and boots it. One is kept: a different command, argument or script, or a
+change to what an image's machine is built again for, seals anew.
+
 Every pack is sealed with `--pack-version VERSION`. Another version of an
 installed pack is refused until its `[pack_sources]` entry is removed.
 
