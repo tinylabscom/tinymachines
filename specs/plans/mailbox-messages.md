@@ -158,7 +158,7 @@ against an unmodified program. It needs no running app, `send` or `follow`.
   64 MiB took 0.19, 0.68 and 2.38 s, including boot and teardown.
 
 **Output size** is not capped while it streams. `--json` holds both streams in
-memory until the program exits, so it stops a run that passes 64 MiB. Evidence
+unnamed private files until the program exits, and removes them. Evidence
 records whether output was complete, not its bytes.
 
 ### Telling that an app is waiting
