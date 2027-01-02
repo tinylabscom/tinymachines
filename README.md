@@ -1132,16 +1132,15 @@ machine needs `bc bison cmake curl flex g++ gcc git gpgv libc6-dev make
 python3 xz-utils zlib1g-dev`. Do not make it a required check either.
 
 The separate **Native coverage** workflow runs `just coverage-fixtures` and
-`just coverage-check` on an Apple Silicon Mac you provide, for pull requests from
-this repository, merge queues and updates to `main`. It is off until you enable
-it. Pull requests that change only Markdown skip it, because runs queue for the
-Mac; the tests that read Markdown also run in **Workspace checks**. The merge
+`just coverage-check` on an Apple Silicon Mac you provide, in merge queues and when
+dispatched by hand. It is off until you enable it. Pull requests skip it, because
+they would queue for the Mac, so a Mac-only failure first shows in the queue. The
 queue has its own runner, labelled `tinymachines-hvf-queue`, which may be a second
 runner on the same Mac.
 
 **It runs unreviewed branch code on that Mac.** Anyone who can push a branch can
 run commands there, because a pull request runs its own copy of the workflow
-file. For the same reason the workflow's fork check does not protect the Mac.
+file. For the same reason the workflow's `if` condition does not protect the Mac.
 Keep "Run workflows from fork pull requests" off in the repository's Actions
 settings, and remove the runner before making the repository public. Review any
 pull request that edits `.github/workflows/`: it can also make this check pass.
