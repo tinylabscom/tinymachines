@@ -183,6 +183,14 @@ runs in a separate worker process that gives up access to files, the network and
 new programs before it reads any input. It inherits only its pipes and at most
 one unnamed disk.
 
+**The Mac build has no protection against speculative store bypass**
+(CVE-2018-3639), and does not check for it. The refusal of unprotected hosts
+below applies to Linux only. An M4 Max offers no switch that turns the behavior
+off, and we found none that macOS applies for you on other Apple chips. Code in a
+guest is still held by the hardware VM boundary and the confined worker, but we
+have not tested an attack. Where that is not enough, run untrusted code on a
+Linux host that `doctor` accepts.
+
 On Linux, both cold and mailbox launches require KVM and an operator-pinned
 static Firecracker executable. The default `[firecracker]` policy,
 `sandbox = "namespaces"`, is our own namespace sandbox, which needs no program on
