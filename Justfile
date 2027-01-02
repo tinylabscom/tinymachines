@@ -146,7 +146,7 @@ images:
         exit 1
     fi
     # Only the configuration is used from there: each scenario has a home of its own.
-    TM_BDD_IMAGES="$home/owner-build.toml" TM_BDD_ONLY='public image:' \
+    TM_BDD_IMAGES="$home/owner-build.toml" TM_BDD_ONLY='public ' \
         cargo test --release --locked --test bdd every_command -- --nocapture
 
 # Boot guests in each Linux sandbox. Needs x86_64 Linux with KVM.

@@ -16,7 +16,7 @@
 #endif
 
 #ifndef TM_EXPECTED
-#define TM_EXPECTED "2.1.337 (Claude Code)\n"
+#define TM_EXPECTED "2.1.358 (Claude Code)\n"
 #define TM_ARGS CLAUDE_LOADER, "--library-path", \
     "/software/claude/lib", "/software/claude/claude", "--version"
 #define TM_ENV "HOME=/tmp", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"

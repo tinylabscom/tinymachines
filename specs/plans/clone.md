@@ -1,6 +1,6 @@
 # Clone and checkpoint: copies of a running machine
 
-**Status: agreed. Steps 1 and 2 are built; there is no command yet.** Part of [plan.md](../plan.md) slice 7.
+**Status: agreed. Steps 1 to 3 are built; there is no command yet.** Part of [plan.md](../plan.md) slice 7.
 [mailbox-messages.md](mailbox-messages.md#snapshots-and-clones) holds the rules
 a clone follows. [warm-launch.md](warm-launch.md) is the save and restore this
 reuses, and how it holds a saved VM. [volumes.md](volumes.md) owns disks, and
@@ -77,7 +77,8 @@ like a call, so it happens between calls and loses no message.
    connection as a save, not as a lost host. A connection that closes without
    `hold` still ends the machine, as today.
 3. Pause, save, resume. Firecracker resets vsock when it saves, on the original
-   too, so on every backend both guests connect again.
+   too, so there both guests connect again. HVF saves the open stream with the
+   device, so both guests carry on using it.
 4. The original's guest is told `back` and carries on.
 5. The host admits the copy as a new run: it verifies the machine file again
    under current trust and operator settings, and takes nothing from the

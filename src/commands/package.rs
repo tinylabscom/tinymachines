@@ -16,6 +16,9 @@ use tm_client::{
     ProgramSelection, Role, TrustSource, VerifiedPackage, read_bounded,
 };
 
+#[cfg(unix)]
+use tm_client::{LockUse, Recipe};
+
 use crate::{error::Error, local, output::Output};
 
 #[derive(clap::Args)]
@@ -70,6 +73,12 @@ enum Command {
     /// The operator enrolls the publisher's key and pins the file in
     /// owner-build.toml independently; signing grants no trust.
     SealPack(SealPackArgs),
+    /// Build and sign a pack for both guest architectures from one recipe file.
+    ///
+    /// Downloads the Alpine packages the recipe names, and what they need, and
+    /// checks them against the recipe's lock file, which the first build writes.
+    #[cfg(unix)]
+    Build(BuildArgs),
     /// Verify a publisher's `.tinypack` and let builds here select it by name.
     ///
     /// Trusts the publisher's key for packs only, and only if it has the ID you
@@ -276,13 +285,7 @@ impl SealPackArgs {
             .map(read_applications)
             .transpose()?
             .unwrap_or_default();
-        let (key, own_public) = match &self.key {
-            Some(key) => (read_bounded(key, tm_client::MAX_KEY_BYTES)?, None),
-            None => {
-                let (key, public) = tm_client::local::pack_signing_key()?;
-                (key, Some(public))
-            }
-        };
+        let (key, own_public) = pack_key(self.key.as_deref())?;
         let mut sealed = Client::local().seal_pack(
             &PackSeal {
                 applications: &applications,
@@ -326,6 +329,87 @@ impl SealPackArgs {
             },
         )
     }
+}
+
+#[cfg(unix)]
+#[derive(clap::Args)]
+struct BuildArgs {
+    /// The recipe, such as `python.toml`. Its lock is beside it: `python.lock`.
+    recipe: PathBuf,
+    /// Directory for the new `NAME-ARCH.tinypack` files.
+    #[arg(default_value = ".")]
+    output: PathBuf,
+    /// Take the newest packages and accept the disks they make into the lock.
+    #[arg(long, conflicts_with = "check")]
+    update: bool,
+    /// Only check that the recipe still makes the disks in its lock. Signs and
+    /// writes nothing.
+    #[arg(long, conflicts_with_all = ["key", "output"])]
+    check: bool,
+    /// Publisher signing key, used for nothing else. Without it, this machine's
+    /// pack key is used, and made the first time.
+    #[arg(long)]
+    key: Option<PathBuf>,
+}
+
+#[cfg(unix)]
+impl BuildArgs {
+    fn run(self, format: Output) -> Result<(), Error> {
+        let recipe = Recipe::load(&self.recipe)?;
+        let lock = match (self.check, self.update) {
+            (true, _) => LockUse::Check,
+            (_, true) => LockUse::Update,
+            _ => LockUse::Keep,
+        };
+        let outputs =
+            GuestArch::ALL.map(|arch| self.output.join(format!("{}-{arch}.tinypack", recipe.name)));
+        if !self.check {
+            fs::create_dir_all(&self.output)?;
+            for output in &outputs {
+                local::unused_output(output)?;
+            }
+        }
+        let built = recipe.disks(lock)?;
+        let mut lines = format!("{} {}", recipe.name, recipe.version);
+        let mut packs = Vec::new();
+        if self.check {
+            lines.push_str(": both disks match the lock");
+        } else {
+            let (key, own_public) = pack_key(self.key.as_deref())?;
+            let mut key_id = String::new();
+            for ((arch, disk), output) in built.disks.iter().zip(&outputs) {
+                let mut sealed = Client::local().seal_pack(&recipe.seal(*arch, disk), &key)?;
+                let pin = local::publish_with(output, |file| sealed.write(file))?;
+                key_id = sealed.key_id.to_string();
+                let _ = write!(lines, "\nsealed {}\n  archive pin: {pin}", output.display());
+                packs.push(json!({
+                    "arch": arch.as_str(), "path": output.display().to_string(),
+                    "archive_pin": pin.to_string(), "manifest": sealed.manifest.to_string(),
+                }));
+            }
+            let _ = write!(lines, "\npublisher key id: {key_id}");
+            if let Some(public) = own_public {
+                let _ = write!(lines, "\npublisher public key: {}", public.display());
+            }
+        }
+        format.summary(format_args!("{lines}"), || {
+            json!({
+                "status": if self.check { "checked" } else { "sealed" }, "artifact": "pack",
+                "name": recipe.name, "version": recipe.version, "packs": packs,
+            })
+        })
+    }
+}
+
+/// The key file's bytes, or this machine's own pack key and its public half's path.
+fn pack_key(key: Option<&Path>) -> Result<(Vec<u8>, Option<PathBuf>), Error> {
+    Ok(match key {
+        Some(key) => (read_bounded(key, tm_client::MAX_KEY_BYTES)?, None),
+        None => {
+            let (key, public) = tm_client::local::pack_signing_key()?;
+            (key, Some(public))
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -438,6 +522,8 @@ impl Command {
             }
             Self::Seal(args) => args.run(format),
             Self::SealPack(args) => args.run(format),
+            #[cfg(unix)]
+            Self::Build(args) => args.run(format),
             #[cfg(unix)]
             Self::Install(args) => args.run(format),
             Self::Verify(args) => {

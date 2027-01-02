@@ -130,6 +130,54 @@ Scenario: a pack is signed once and only from contents a build accepts
   When I run "package seal-pack --pack-version 1 --name tools --publisher tools --key home/state/keys/app.pkcs8 empty.tinypack"
   Then it is refused
 
+Scenario: a pack is not built from a recipe with a mistake or without its lock
+  Given a file "tool.toml" containing "name = 'tool'"
+  When I run "package build tool.toml"
+  Then it is refused
+  And the output contains "missing field"
+  Given I add "version = '1'" to "tool.toml"
+  And I add "publisher = 'me'" to "tool.toml"
+  And I add "alpine = '3.25'" to "tool.toml"
+  And I add "packages = ['musl']" to "tool.toml"
+  When I run "package build --check tool.toml"
+  Then it is refused
+  And the output contains "tool.lock"
+
+Scenario: a recipe whose lock needs no download makes the same disks on every host
+  Given a file "texts.toml" containing "name = 'texts'"
+  And I add "version = '1'" to "texts.toml"
+  And I add "publisher = 'me'" to "texts.toml"
+  And I add "alpine = '3.25'" to "texts.toml"
+  And I add "packages = []" to "texts.toml"
+  And I add "licenses = ['MIT']" to "texts.toml"
+  And a file "MIT" containing "do as you like"
+  And a file "texts.lock" containing "request = 'alpine 3.25'"
+  And I add "[aarch64]" to "texts.lock"
+  And I add "disk = '34e02bbd6f15652c015506b16fd7d054faea9dc3b9f5a75e9a184776b0b71a06'" to "texts.lock"
+  And I add "packages = {}" to "texts.lock"
+  And I add "[x86_64]" to "texts.lock"
+  And I add "disk = '34e02bbd6f15652c015506b16fd7d054faea9dc3b9f5a75e9a184776b0b71a06'" to "texts.lock"
+  And I add "packages = {}" to "texts.lock"
+  When I run "package build --check texts.toml"
+  Then it succeeds
+  And the output contains "both disks match the lock"
+  And there is no "texts-aarch64.tinypack"
+  When I run "package build texts.toml"
+  Then it succeeds
+  And the output contains "sealed ./texts-aarch64.tinypack"
+  And the output contains "pack.public"
+  When I run "key generate packs"
+  And I run "--json package build --key packs.key texts.toml again"
+  Then it succeeds
+  And the field "status" is "sealed"
+  And the field "version" is "1"
+  When I run "package build texts.toml"
+  Then it is refused
+  Given a file "MIT" containing "do not"
+  When I run "package build --check texts.toml"
+  Then it is refused
+  And the output contains "--update"
+
 Scenario: a rootfs is added to a base only when its digest matches
   Given I copy "home/state/keys/app.trust" to "base.trust"
   And I replace "publisher = 'fixture'" with "publisher = 'boot-fixture'" in "base.trust"

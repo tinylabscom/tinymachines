@@ -55,10 +55,11 @@ base_pin=$("$cli" base seal-fixture --kernel "$in/workload/Image" \
     --initramfs init/initramfs.cpio --provenance init/boot.provenance \
     --key "$home/builder/boot.der" fixture.boot | sed 's/.*sha384://')
 # A base that mounts disk packs takes no program without a pack, so it is not the default.
-disk_pin=$("$cli" base seal-fixture --software-mount --kernel "$in/workload/Image" \
+disk_pin=$("$cli" base seal-fixture --software-mount --kernel "$in/image/Image" \
     --initramfs init/initramfs.cpio --provenance init/boot.provenance \
     --key "$home/builder/boot.der" disk-packs.boot | sed 's/.*sha384://')
-# The `image` base is the same, on the kernel for programs that run on a container image.
+# The `image` base is the same, for programs that run on a container image. Both use
+# the kernel for ordinary programs.
 image_pin=$("$cli" base seal-fixture --software-mount --kernel "$in/image/Image" \
     --initramfs init/initramfs.cpio --provenance init/boot.provenance \
     --key "$home/builder/boot.der" image.boot | sed 's/.*sha384://')

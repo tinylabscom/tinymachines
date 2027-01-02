@@ -69,6 +69,9 @@ pub(super) fn guest_pins(
     if files.len() != wanted.len() {
         return Err(malformed(&format!("not every file is pinned for {arch}")));
     }
+    // Setup runs again when this changes: raise it when the bases it writes from
+    // the same files change.
+    lines.push_str("bases 2\n");
     Ok(Some(GuestPins {
         arch,
         files,
@@ -338,11 +341,9 @@ mod tests {
     }
 
     /// Guest sources changed since the guest files were published, as
-    /// `SHA-256  NAME`. The Guest files workflow builds only `main`, so a guest
-    /// change merges declared here, and the pull request that pins the new files
-    /// empties this.
-    const UNPUBLISHED: &[&str] =
-        &["d30ca2cb1e2f8163e7d5459baeb42425931f2ad3fbd6c2b16c472af6e35532ee  guest-init.c"];
+    /// `SHA-256  NAME` lines. The Guest files workflow builds only `main`, so a
+    /// guest change merges declared here, and pinning the new files empties it.
+    const UNPUBLISHED: &str = include_str!("../../../../tools/guest/unpublished");
 
     #[test]
     fn pinned_guest_files_were_built_from_this_tree() {
@@ -352,7 +353,7 @@ mod tests {
             let mut wrong = stale(pins, arch, &|name| {
                 std::fs::read_to_string(format!("{tools}/guest/{arch}/{name}")).unwrap()
             });
-            for source in UNPUBLISHED {
+            for source in UNPUBLISHED.lines() {
                 let lacks = format!("boot.provenance lacks {source}");
                 let found = wrong.len();
                 wrong.retain(|line| !line.ends_with(&lacks));
@@ -360,7 +361,7 @@ mod tests {
                 assert_eq!(
                     found - wrong.len(),
                     2,
-                    "update or remove {source} in UNPUBLISHED"
+                    "update or remove {source} in tools/guest/unpublished"
                 );
             }
             assert!(

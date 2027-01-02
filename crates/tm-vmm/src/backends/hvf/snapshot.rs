@@ -1,4 +1,4 @@
-//! Save a guest that is waiting for its app, and carry on from such a copy.
+//! Save a guest, waiting for its app or running it, and carry on from such a copy.
 //!
 //! The file holds the guest's RAM, then the processor and device words, then
 //! the interrupt controller's own state.
@@ -7,7 +7,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::backends::shared::devices::boot_vsock::{BootVsock, SAVED_WORDS};
+use crate::backends::shared::devices::boot_vsock::{BootVsock, SAVED_WORDS, STREAM_WORD};
 use crate::backends::shared::devices::builder_block::{self, BuilderBlock};
 use crate::{BootProtocol, DISK_HASH_BYTES, DiskHash, ProbeError, SoftwareDisks};
 
@@ -54,7 +54,7 @@ const SYS: [u16; 38] = [
     0xe208, // SP_EL1
 ];
 /// Matrix (SME) controls, on CPUs that have them. Their contents are not saved:
-/// PID 1, the only program running, does not use them.
+/// a guest is saved with its programs stopped, so the kernel holds theirs.
 const SME: [u16; 3] = [
     0xc094, // SMPRI_EL1
     0xc096, // SMCR_EL1
@@ -145,8 +145,9 @@ impl CheckedSnapshot {
         software_disks: SoftwareDisks<'a>,
     ) -> Result<PreparedHvf<'a>, ProbeError> {
         let (device, blocks) = devices(protocol, application, application_digest, software_disks)?;
-        if self.words.len() != WORDS - CPU_WORDS + blocks.len() * builder_block::SAVED_WORDS {
-            return Err(failure("snapshot has other software disks"));
+        self.check_disks(blocks.len())?;
+        if self.is_running() {
+            return Err(failure("snapshot is of a running guest"));
         }
         Ok(PreparedHvf {
             device,
@@ -155,7 +156,20 @@ impl CheckedSnapshot {
         })
     }
 
-    /// Restore the timer and devices, with new random state for the guest.
+    pub(super) fn check_disks(&self, count: usize) -> Result<(), ProbeError> {
+        if self.words.len() != WORDS - CPU_WORDS + count * builder_block::SAVED_WORDS {
+            return Err(failure("snapshot has other software disks"));
+        }
+        Ok(())
+    }
+
+    /// Whether the guest had its app and an open stream when it was saved. The
+    /// device's words follow the timer's.
+    pub(super) fn is_running(&self) -> bool {
+        self.words[1 + STREAM_WORD] != 0
+    }
+
+    /// Restore the timer and devices. A waiting guest gets new random state.
     pub(super) fn resume(
         mut self,
         device: &mut BootVsock<'_>,
@@ -166,7 +180,7 @@ impl CheckedSnapshot {
     }
 }
 
-/// Write a guest that is waiting for its app to `file`, and return its digest.
+/// Write a guest to `file`, which is empty, and return its digest.
 pub(super) fn write(
     vm: &mut HvfVm<'_>,
     file: &File,
@@ -280,14 +294,17 @@ fn restore_devices(
         }
         block.restore(&saved, cpu.ram()?, CODE).map_err(failure)?;
     }
-    let now = SystemTime::now()
+    device
+        .restore(&saved, cpu.ram()?, CODE, &host_entropy()?, unix_nanos()?)
+        .map_err(failure)
+}
+
+pub(super) fn unix_nanos() -> Result<u64, ProbeError> {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|time| u64::try_from(time.as_nanos()).ok())
-        .ok_or_else(|| failure("host clock is out of range"))?;
-    device
-        .restore(&saved, cpu.ram()?, CODE, &host_entropy()?, now)
-        .map_err(failure)
+        .ok_or_else(|| failure("host clock is out of range"))
 }
 
 fn has_sme(cpu: &Vcpu) -> Result<bool, ProbeError> {

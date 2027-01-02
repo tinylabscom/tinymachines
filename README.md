@@ -154,6 +154,7 @@ other gate before a release.
 | `tinymachine package seal-fixture` | Sign an application |
 | `tinymachine package seal` | Seal a compiled program and packs into a machine, no builder |
 | `tinymachine package seal-pack` | Sign software as a pack that `build` or `package seal` can add |
+| `tinymachine package build` | Build and sign a pack for both architectures from one recipe |
 | `tinymachine package install` | Verify a publisher's pack and let builds here select it |
 | `tinymachine package verify` | Verify an application offline |
 | `tinymachine package inspect` | Show what a package declares |
@@ -354,6 +355,7 @@ first; to stop trusting its publisher, also delete `packs/PUBLISHER-trust.toml`.
 Composing packs also needs the top-level `boot_signing_key` for the new base and
 `[prepared_base_trust]` in that file. `just builder` writes both, and a base named
 `disk-packs`, which is used for a pack that holds a disk when no base is named.
+`disk-packs` runs on the kernel for ordinary programs, with threads and `epoll`.
 A third base, `image`, is for running a command with a container image's filesystem
 as `/`; `package seal` uses it for an
 [image launch record](tools/boot-bundle/REFERENCE.md#development-only-alpine-image-witness).
