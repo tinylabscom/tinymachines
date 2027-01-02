@@ -1,6 +1,5 @@
 //! Turns a public OCI image into an ext4 disk a TinyMachine can boot.
 
-mod assemble;
 pub mod ext4;
 mod flatten;
 mod guard;
@@ -13,7 +12,6 @@ mod registry;
 
 use std::path::PathBuf;
 
-pub use assemble::assemble;
 pub use flatten::Tree;
 pub use manifest::{
     ContentDescriptor, ImageIndexManifest, ImageManifest, ManifestDescriptor, OciManifest,

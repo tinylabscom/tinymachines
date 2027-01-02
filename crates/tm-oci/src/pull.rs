@@ -25,7 +25,7 @@ const FORMAT: &str = "v1";
 pub const MAX_DISK: u64 = 512 << 20;
 /// Most bytes all layers may unpack to. Over what [`Tree`] accepts, headers
 /// included: it stops what a layer holds after its tar ends.
-pub(crate) const MAX_UNPACKED: u64 = 4 << 30;
+const MAX_UNPACKED: u64 = 4 << 30;
 
 /// An image ready to boot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,8 +153,16 @@ fn fetch(
     let done = partial.join("entry");
     private_dir(&done)?;
     let disk = File::create_new(done.join("root.ext4"))?;
-    // Synced, so the rename does not reach the host's disk before what it names.
-    write_disk(tree, &disk, max_disk)?;
+    let options = BuildOptions {
+        max_len: Some(max_disk),
+        ..BuildOptions::default()
+    };
+    let len = emit_image(tree.into_nodes(), &options, |offset, bytes| {
+        disk.write_all_at(bytes, offset)
+    })?;
+    disk.set_len(len)?;
+    // The rename must not reach the host's disk before what it names.
+    disk.sync_all()?;
     let mut file = File::create_new(done.join("record"))?;
     io::Write::write_all(&mut file, &record)?;
     file.sync_all()?;
@@ -167,21 +175,6 @@ fn fetch(
         record,
         digest: resolved.digest,
     })
-}
-
-/// Writes `tree` into the new file `disk`, returning its length. It is on the
-/// host's disk when this returns.
-pub(crate) fn write_disk(tree: Tree, disk: &File, max_disk: u64) -> Result<u64, Error> {
-    let options = BuildOptions {
-        max_len: Some(max_disk),
-        ..BuildOptions::default()
-    };
-    let len = emit_image(tree.into_nodes(), &options, |offset, bytes| {
-        disk.write_all_at(bytes, offset)
-    })?;
-    disk.set_len(len)?;
-    disk.sync_all()?;
-    Ok(len)
 }
 
 /// The cache's entry for `digest`, if it is one and is whole. A link, or a
@@ -209,12 +202,7 @@ fn entry(cache: &Path, digest: &str) -> Option<Image> {
 
 /// Applies one layer and reads it to its end, where gzip keeps its checksum.
 /// `left` is how many more bytes the image may unpack to.
-pub(crate) fn apply(
-    tree: &mut Tree,
-    layer: impl Read,
-    gzip: bool,
-    left: &mut u64,
-) -> Result<(), Error> {
+fn apply(tree: &mut Tree, layer: impl Read, gzip: bool, left: &mut u64) -> Result<(), Error> {
     let layer = BufReader::new(layer);
     let unpacked: Box<dyn Read + '_> = if gzip {
         Box::new(MultiGzDecoder::new(layer))
