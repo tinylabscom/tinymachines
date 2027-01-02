@@ -3139,6 +3139,11 @@ in `specs/` refer to it.
   It runs on `pull_request_target`, which GitHub blocks on public repositories;
   an Actions policy allows it for `auto-merge.yml` alone. Without the policy the
   workflow fails at startup.
+- A changed guest source on `main` runs **Guest files** (`guest-files.yml`), which
+  publishes the release and opens a draft pull request with its pins, using
+  `AUTOMERGE_TOKEN`. Marking it ready is the owner's approval. Until it merges,
+  the change is listed in `tools/guest/unpublished`. A bumped `linux` or
+  `firecracker` pin still needs the workflow run by hand.
 - `fixture-sources` holds `source-*.tar` for every GPL, LGPL and MPL Alpine
   package, and `publish-sources.sh` adds them for new pins. The demo kernel's
   source is in `kernel-source-1e0d5d967b1b`.
