@@ -183,8 +183,12 @@ pub(super) fn preflight(root: &Path, program: &Path) -> Result<(), ProbeError> {
         .open("/dev/kvm")
         .map_err(|_| ProbeError::new("/dev/kvm is missing or not accessible"))?;
     core_dump::limit()?;
-    probe(root, program)
-        .map_err(|_| ProbeError::new("Firecracker namespace confinement unavailable"))
+    probe(root, program).map_err(|_| {
+        ProbeError::new(
+            "Firecracker namespace confinement unavailable; a host that restricts user \
+             namespaces needs the AppArmor profile; see the operator guide",
+        )
+    })
 }
 
 fn probe(root: &Path, program: &Path) -> io::Result<()> {
@@ -644,10 +648,8 @@ mod tests {
         } else if let Err(error) = result {
             // Device access does not imply that user namespaces or all the
             // required mounts are allowed by this host.
-            assert_eq!(
-                error.to_string(),
-                "Firecracker namespace confinement unavailable"
-            );
+            let message = error.to_string();
+            assert!(message.starts_with("Firecracker namespace confinement unavailable;"));
         }
         assert_eq!(fs::read_dir(&root.path).expect("read root").count(), 0);
     }
