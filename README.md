@@ -327,12 +327,9 @@ already built. A pack installed by an earlier release stays too; remove its entr
 have it follow the list. `tinymachine package search [NAME]` reads the list; `python` is
 the only pack so far.
 
-Any other pack can be named by an `https` URL:
-
-```sh
-tinymachine machine run --pack https://example.com/tools-1.tinypack -- main.py
-tinymachine build ./project --pack 'https://example.com/tools-1.tinypack#<key ID>'
-```
+Any other pack can be named by an `https` URL wherever `--pack` takes a name, as in
+`--pack https://example.com/tools-1.tinypack`. `--pack 'URL#KEY_ID'` also says which
+publisher to trust.
 
 The first time, a terminal shows the publisher's key ID and asks whether to trust
 it, even when you pipe input to the program. Where nobody can answer, as in CI,

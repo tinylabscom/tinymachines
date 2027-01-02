@@ -103,8 +103,8 @@ Scenario: a pack is named by the URL it was installed from
 
 Scenario: a project cannot name a pack by URL
   Given an owner config for a "x86_64" base
-  And the project "hello"
-  And I replace "version = " with "packs = ['https://example.invalid/x.tinypack']\nversion = " in "hello/tinymachine.toml"
+  When I run "init hello"
+  And I replace "entrypoint = " with "packs = ['https://example.invalid/x.tinypack']\nentrypoint = " in "hello/tinymachine.toml"
   When I run "build hello --config owner/owner-build.toml"
   Then it is refused
 
