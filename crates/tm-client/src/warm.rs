@@ -252,6 +252,11 @@ mod tests {
         let refused = publish(&name, &socket).expect_err("already warm");
         assert_eq!(refused.to_string(), "this machine is already kept warm");
         drop(listener);
+        // A test starting a process at this moment holds a copy of the socket
+        // until that process runs, and the host looks alive until then.
+        while UnixStream::connect(&socket).is_ok() {
+            thread::yield_now();
+        }
         publish(&name, &socket)?;
         let gone = publish(Path::new("/nonexistent/name"), &socket).expect_err("no directory");
         assert!(
