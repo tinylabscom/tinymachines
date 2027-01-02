@@ -233,6 +233,16 @@ UndefinedBehaviorSanitizer; the guest apps are static and unchecked.
 Neither test exercises the actual virtio-vsock device, signed bundle admission,
 or a hypervisor.
 
+## Volume message
+
+Before the app (and after any `TMSEED01`), a host that attached volume disks
+sends `TMVOLS01`, a count of 1 to 8, and for each volume: the disk's index
+(`/dev/vda` is 0), `1` to format it or `0`, the path's length, the path below
+`/data`, and its 64-byte key. The guest opens each disk with dm-crypt
+(AES-256-XTS, 4096-byte sectors), formats only when told to with the `/mke2fs`
+that `format.cpio` adds, mounts it `nosuid,nodev`, and answers `TMVOLSOK`. Any
+failure ends the machine. The volumes are unmounted before the reset.
+
 ## Native mailbox transport witness
 
 On Apple Silicon, set `TM_SLICE5_MAILBOX_PROBE_DIR` to a private directory with

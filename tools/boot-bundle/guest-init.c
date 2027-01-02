@@ -5,7 +5,9 @@
 #include <grp.h>
 #include <linux/audit.h>
 #include <linux/capability.h>
+#include <linux/dm-ioctl.h>
 #include <linux/filter.h>
+#include <linux/fs.h>
 #include <linux/if_alg.h>
 #include <linux/random.h>
 #include <linux/seccomp.h>
@@ -286,6 +288,216 @@ static int keep_script(int app, size_t size)
     return close(file) == 0 ? result : -1;
 }
 
+/* Volumes. Before the app, a host that attached disks sends
+ * "TMVOLS01" | u8 count, then for each: u8 disk index | u8 format | u8 path
+ * length | path | 64-byte key, and waits for "TMVOLSOK". Each disk holds ext4
+ * on dm-crypt, so the host only ever sees ciphertext. */
+static const unsigned char volume_magic[] = "TMVOLS01";
+static const unsigned char volumes_mounted[] = "TMVOLSOK";
+enum { volume_key_bytes = 64, max_volumes = 8 };
+
+#ifndef VOLUME_ROOT
+#define VOLUME_ROOT "/data"
+#endif
+/* The disk with the given index, and the formatter a formatting launch adds. */
+#ifndef VOLUME_DISK
+#define VOLUME_DISK "/dev/vd%c"
+#define VOLUME_DISK_NAME(index) ('a' + (index))
+#endif
+#ifndef VOLUME_FORMATTER
+#define VOLUME_FORMATTER "/mke2fs"
+#endif
+
+static int mount_processes(void);
+
+/* Below VOLUME_ROOT, already normal, and with nothing /proc/self/mounts escapes. */
+static int volume_path(const char *path)
+{
+    static const char root[] = VOLUME_ROOT;
+    if (strncmp(path, root, sizeof(root) - 1) != 0 || path[sizeof(root) - 1] != '/')
+        return 0;
+    for (const char *at = path; *at != '\0'; at++)
+        if ((unsigned char)*at <= ' ' || *at == '\\')
+            return 0;
+    for (const char *at = path + sizeof(root) - 1; *at != '\0';) {
+        const char *name = at + 1;
+        size_t length = strcspn(name, "/");
+        if (length == 0 || (length == 1 && name[0] == '.') ||
+            (length == 2 && name[0] == '.' && name[1] == '.'))
+            return 0;
+        at = name + length;
+    }
+    return 1;
+}
+
+/* Make each directory on the way to `path`, following no link. */
+static int make_directories(const char *path)
+{
+    char part[256];
+    size_t size = strlen(path);
+    if (size >= sizeof(part))
+        return -1;
+    for (size_t end = 1; end <= size; end++) {
+        if (path[end] != '/' && path[end] != '\0')
+            continue;
+        memcpy(part, path, end);
+        part[end] = '\0';
+        struct stat found;
+        if ((mkdir(part, 0755) != 0 && errno != EEXIST) || lstat(part, &found) != 0 ||
+            !S_ISDIR(found.st_mode))
+            return -1;
+    }
+    return 0;
+}
+
+union dm_request {
+    struct dm_ioctl io;
+    unsigned char bytes[1024];
+};
+
+static void dm_prepare(union dm_request *request, const char *name)
+{
+    memset(request, 0, sizeof(*request));
+    request->io.version[0] = DM_VERSION_MAJOR;
+    request->io.data_size = sizeof(*request);
+    request->io.data_start = sizeof(request->io);
+    snprintf(request->io.name, sizeof(request->io.name), "%s", name);
+}
+
+/* Put dm-crypt over `disk` and write the path of the plain device to `plain`. */
+static int open_encrypted(const char *disk, int index, const unsigned char *key,
+                          char *plain, size_t plain_size)
+{
+    uint64_t bytes = 0;
+    int device = open(disk, O_RDONLY | O_CLOEXEC);
+    int result = device >= 0 && ioctl(device, BLKGETSIZE64, &bytes) == 0 ? 0 : -1;
+    if (device >= 0)
+        close(device);
+    int control = open("/dev/mapper/control", O_RDWR | O_CLOEXEC);
+    char name[DM_NAME_LEN];
+    snprintf(name, sizeof(name), "tm-volume-%d", index);
+    union dm_request request;
+    dm_prepare(&request, name);
+    if (result != 0 || control < 0 || ioctl(control, DM_DEV_CREATE, &request) != 0)
+        goto failed;
+    unsigned int number = minor(request.io.dev);
+
+    dm_prepare(&request, name);
+    request.io.target_count = 1;
+    struct dm_target_spec *target = (void *)(request.bytes + sizeof(request.io));
+    char *table = (char *)(target + 1);
+    target->length = bytes / 512;
+    snprintf(target->target_type, sizeof(target->target_type), "crypt");
+    char hex[2 * volume_key_bytes + 1];
+    for (int i = 0; i < volume_key_bytes; i++)
+        snprintf(hex + 2 * i, 3, "%02x", key[i]);
+    int written = snprintf(table, (size_t)(request.bytes + sizeof(request.bytes) -
+                                           (unsigned char *)table),
+                           "aes-xts-plain64 %s 0 %s 0 1 sector_size:4096", hex, disk);
+    result = written > 0 && table + written < (char *)request.bytes + sizeof(request.bytes) &&
+             ioctl(control, DM_TABLE_LOAD, &request) == 0 ? 0 : -1;
+    explicit_bzero(hex, sizeof(hex));
+    explicit_bzero(&request, sizeof(request));
+    dm_prepare(&request, name); /* with no flags, this resumes */
+    if (result != 0 || ioctl(control, DM_DEV_SUSPEND, &request) != 0)
+        goto failed;
+    close(control);
+    int size = snprintf(plain, plain_size, "/dev/dm-%u", number);
+    return size > 0 && (size_t)size < plain_size ? 0 : -1;
+
+failed:
+    if (control >= 0)
+        close(control);
+    return -1;
+}
+
+static int format_volume(const char *device)
+{
+    pid_t child = fork();
+    if (child == 0) {
+        execl(VOLUME_FORMATTER, "mke2fs", "-q", "-F", "-t", "ext4", device, (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    pid_t ended;
+    do {
+        ended = waitpid(child, &status, 0);
+    } while (ended < 0 && errno == EINTR);
+    return child > 0 && ended == child && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+/* The host alone says whether to format: with a wrong key a formatted volume
+ * looks blank, so what is on the disk never decides. */
+static int mount_volume(int index, int format, const char *path, const unsigned char *key)
+{
+    char disk[64], plain[64];
+    int size = snprintf(disk, sizeof(disk), VOLUME_DISK, VOLUME_DISK_NAME(index));
+    if (size < 0 || (size_t)size >= sizeof(disk) || !volume_path(path) ||
+        open_encrypted(disk, index, key, plain, sizeof(plain)) != 0 ||
+        (format && format_volume(plain) != 0) || make_directories(path) != 0 ||
+        mount(plain, path, "ext4", MS_NOSUID | MS_NODEV, NULL) != 0)
+        return -1;
+    return 0;
+}
+
+static int mount_volumes(int channel)
+{
+    unsigned char count;
+    if (read_exact(channel, &count, 1) != 0 || count == 0 || count > max_volumes ||
+        (access("/dev/mapper/control", F_OK) != 0 &&
+         ((mkdir("/dev", 0755) != 0 && errno != EEXIST) ||
+          mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, NULL) != 0)) ||
+        (access("/proc/self/mounts", F_OK) != 0 && mount_processes() != 0))
+        return -1;
+    for (int i = 0; i < count; i++) {
+        unsigned char head[3], key[volume_key_bytes];
+        char path[256] = { 0 };
+        int result = read_exact(channel, head, sizeof(head)) == 0 && head[1] <= 1 &&
+                     read_exact(channel, (unsigned char *)path, head[2]) == 0 &&
+                     read_exact(channel, key, sizeof(key)) == 0 &&
+                     strlen(path) == head[2] ? mount_volume(head[0], head[1], path, key) : -1;
+        explicit_bzero(key, sizeof(key));
+        if (result != 0)
+            return -1;
+    }
+    return send_exact(channel, volumes_mounted, sizeof(volumes_mounted) - 1, 0);
+}
+
+/* Call `act` on every mounted volume. With none, there may be no /proc at all. */
+static int for_each_volume(int (*act)(const char *path, uid_t user), uid_t user)
+{
+    if (access(VOLUME_ROOT, F_OK) != 0)
+        return 0;
+    FILE *mounts = fopen("/proc/self/mounts", "re");
+    if (mounts == NULL)
+        return -1;
+    char line[1024], path[256];
+    int result = 0;
+    while (fgets(line, sizeof(line), mounts) != NULL)
+        if (sscanf(line, "%*s %255s", path) == 1 && volume_path(path) && act(path, user) != 0)
+            result = -1;
+    return fclose(mounts) == 0 ? result : -1;
+}
+
+static int give_to(const char *path, uid_t user)
+{
+    return chown(path, user, user);
+}
+
+static int unmount(const char *path, uid_t unused)
+{
+    (void)unused;
+    return umount2(path, 0);
+}
+
+/* Every program has exited: leave each file system clean before the reset. */
+static int release_volumes(void)
+{
+    int result = for_each_volume(unmount, 0);
+    sync();
+    return result;
+}
+
 static int receive_app(int channel)
 {
     unsigned char header[8 + 4 + hash_bytes];
@@ -293,6 +505,9 @@ static int receive_app(int channel)
         return -1;
     if (memcmp(header, seed_magic, 8) == 0 &&
         (reseed(channel) != 0 || read_exact(channel, header, 8) != 0))
+        return -1;
+    if (memcmp(header, volume_magic, 8) == 0 &&
+        (mount_volumes(channel) != 0 || read_exact(channel, header, 8) != 0))
         return -1;
     if (memcmp(header, boot_magic, 8) != 0 ||
         read_exact(channel, header + 8, sizeof(header) - 8) != 0)
@@ -504,6 +719,11 @@ static int enter_image_root(void)
         mount_new("tmpfs", "dev", MS_NOSUID | MS_NOEXEC, "mode=0755") != 0 ||
         mount_new("tmpfs", "dev/shm", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0 ||
         mount_new("tmpfs", "tmp", MS_NOSUID | MS_NODEV, "mode=1777") != 0)
+        return -1;
+    struct stat data;
+    if (stat(VOLUME_ROOT, &data) == 0 &&
+        ((mkdir("data", 0755) != 0 && errno != EEXIST) || lstat("data", &data) != 0 ||
+         !S_ISDIR(data.st_mode) || mount(VOLUME_ROOT, "data", NULL, MS_BIND | MS_REC, NULL) != 0))
         return -1;
     for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
         if (make_read_only(fixed[i]) != 0)
@@ -1033,7 +1253,16 @@ static int run_mailbox(int channel, int app)
     /* Running PID 1 never reopens /init. Keep its TinyMachines implementation
        and protocol strings away from the application. The relay test harness
        has no /init; a real guest must fail closed on other errors. */
+    struct image_launch described;
+    uid_t user = 65534;
+    if (image) {
+        if (load_launch("TMIMAGE1", app, &described) != 0)
+            return -1;
+        user = described.uid;
+    }
+    /* A volume's files belong to whoever the program runs as. */
     if ((chmod("/init", 0000) != 0 && errno != ENOENT) ||
+        for_each_volume(give_to, user) != 0 ||
         (!image && drop_guest_privileges() != 0) || prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
         return -1;
     uid_t uid, euid, suid;
@@ -1221,7 +1450,8 @@ static int run_relay(int finish, int channel)
         _exit(app >= 0 && run_mailbox(channel, app) == 0 ? 0 : 125);
     }
     close(channel);
-    return wait_for_success(relay);
+    int result = wait_for_success(relay);
+    return release_volumes() == 0 ? result : -1;
 }
 
 static void confirm_finish(int finish)
@@ -1280,6 +1510,8 @@ int main(void)
         close(channel);
         channel = -1;
         result = wait_for_success(relay_child);
+        if (release_volumes() != 0)
+            result = -1;
     }
     if (channel >= 0)
         close(channel);
