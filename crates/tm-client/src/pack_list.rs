@@ -77,10 +77,8 @@ pub(crate) fn current(
 ) -> io::Result<(Vec<Listed>, bool)> {
     let tried = fs::metadata(cache).and_then(|found| found.modified()).ok();
     // A time in the future counts as due.
-    let recent = tried.is_some_and(|tried| {
-        now.duration_since(tried)
-            .is_ok_and(|age| age < CHECK_EVERY)
-    });
+    let recent =
+        tried.is_some_and(|tried| now.duration_since(tried).is_ok_and(|age| age < CHECK_EVERY));
     if !(installed && recent) {
         let fetched = get(installed.then_some(CHECK_WITHIN))
             .and_then(|bytes| parse(&bytes).map(|list| (bytes, list)));
@@ -97,14 +95,15 @@ pub(crate) fn current(
     Ok((parse(&kept).unwrap_or_default(), false))
 }
 
-fn replace(cache: &Path, bytes: &[u8]) -> io::Result<()> {
-    let staged = cache.with_extension(format!("{}.new", std::process::id()));
+/// Put `bytes` at `path` in one step.
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let staged = path.with_extension(format!("{}.new", std::process::id()));
     match fs::remove_file(&staged) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
     publish(&staged, bytes)?;
-    fs::rename(staged, cache)
+    fs::rename(staged, path)
 }
 
 fn touch(cache: &Path, now: SystemTime) -> io::Result<()> {
@@ -183,7 +182,10 @@ mod tests {
         cache.keep("", now, 0);
         let (got, asked) = cache.current(false, now, Some(LIST));
         let (list, fresh) = got.unwrap();
-        assert_eq!((list[0].name.as_str(), fresh, asked), ("python", true, Some(None)));
+        assert_eq!(
+            (list[0].name.as_str(), fresh, asked),
+            ("python", true, Some(None))
+        );
         assert_eq!(fs::read_to_string(&cache.0).unwrap(), LIST);
     }
 

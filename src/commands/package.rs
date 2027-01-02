@@ -524,7 +524,7 @@ fn list(dir: Option<PathBuf>, format: Output) -> Result<(), Error> {
 
 #[cfg(unix)]
 fn search(query: &str, format: Output) -> Result<(), Error> {
-    let packs = tm_client::search_packs(query);
+    let packs = tm_client::search_packs(query)?;
     let mut text = format!("{} published pack(s) for this host", packs.len());
     for (name, url) in &packs {
         write!(text, "\n{name} {url}")?;

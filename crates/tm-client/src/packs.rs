@@ -9,8 +9,15 @@ use tm_package::TrustEvidence;
 use tm_package::pack::{Application, MAX_PACKS};
 use tm_runtime::input::{VerifiedPackInput, pack_claims, pack_manifest};
 
-use crate::local::{chosen_home, enroll, invalid, private_dir, private_file, publish_with};
+use crate::local::{
+    LocalTree, chosen_home, enroll, invalid, local_root, private_dir, private_file, publish,
+    publish_with,
+};
+use crate::pack_list::{self, Listed};
 use crate::{PackageDigest, TrustSource};
+
+/// What became of a newer listed pack: the versions, or why the old one stays.
+pub type PackUpdate = Result<(String, String), String>;
 
 /// A pack that builds can now select by name.
 pub struct InstalledPack {
@@ -42,48 +49,56 @@ pub struct PackPublisher {
 const OFFICIAL: &str = "tinylabscom";
 /// SHA-384 of its public key, so a new key needs a new release.
 const OFFICIAL_KEY: &str = "0daed2c999c1bd612b2a8560cbd80ad298ee08e548224a289034193fea2d0e257154375e915f5d53c87486e09f9a504a";
-/// A published pack that can be named without having its file.
-struct Published<'a> {
-    name: &'a str,
-    arch: &'a str,
-    url: &'a str,
-    size: u64,
-    /// SHA-384 of the file, so other bytes need a new release of this program.
-    pin: &'a str,
-}
-
-/// Every pack `--pack NAME` can fetch. Updating one is an edit here.
-const PUBLISHED: [Published<'static>; 2] = [
-    Published {
-        name: "python",
-        arch: "aarch64",
-        url: "https://github.com/tinylabscom/tinymachines-packs/releases/download/python/3.14.11-r3/python-aarch64.tinypack",
-        size: 67_119_318,
-        pin: "25e4a7d2d56dbf0fe79dcd23a9c9fc96dbfe4567b33ab8bb225a32d2dbdddc0feb22c358f8ab01b5fefed104e8d20fba",
-    },
-    Published {
-        name: "python",
-        arch: "x86_64",
-        url: "https://github.com/tinylabscom/tinymachines-packs/releases/download/python/3.14.11-r3/python-x86_64.tinypack",
-        size: 67_119_317,
-        pin: "dab1922864737d8c564fd4862c93c61ca9d35ea6420199cd786aed01058b3822659c9da685d86e798dd6ae84abebd397",
-    },
-];
-
-fn published<'a>(list: &'a [Published<'a>], name: &str) -> Option<&'a Published<'a>> {
+/// The entry for `name` and this host in the list.
+fn published<'a>(list: &'a [Listed], name: &str) -> Option<&'a Listed> {
     list.iter()
         .find(|pack| pack.name == name && pack.arch == std::env::consts::ARCH)
 }
 
-/// The name and URL of each pack `--pack NAME` can fetch on this host whose
-/// name contains `query`, ignoring case. Fetches nothing.
-pub fn search_packs(query: &str) -> Vec<(&'static str, &'static str)> {
+/// The official list as `pack_list::current` gives it; `always` fetches it.
+fn official_list(installed: bool, always: bool) -> io::Result<(Vec<Listed>, bool)> {
+    let state = local_root(LocalTree::State)?;
+    private_dir(&state)?;
+    let now = std::time::SystemTime::now();
+    let now = if always {
+        // Due, whenever it was last tried.
+        std::time::SystemTime::UNIX_EPOCH
+    } else {
+        now
+    };
+    pack_list::current(
+        &state.join("pack-index.toml"),
+        installed,
+        now,
+        &|within| match within {
+            Some(within) => {
+                tm_runtime::fetch::download_within(pack_list::URL, pack_list::MAX_BYTES, within)
+            }
+            None => {
+                let mut bytes = Vec::new();
+                tm_runtime::fetch::download(pack_list::URL, pack_list::MAX_BYTES, &mut bytes)?;
+                Ok(bytes)
+            }
+        },
+    )
+    .map_err(|error| invalid(format!("pack list {}: {error}", pack_list::URL)))
+}
+
+/// The name and URL of each published pack for this host whose name contains
+/// `query`, ignoring case.
+///
+/// # Errors
+/// A list that cannot be fetched when none is kept.
+pub fn search_packs(query: &str) -> io::Result<Vec<(String, String)>> {
     let query = query.to_lowercase();
-    PUBLISHED
-        .iter()
+    let kept = local_root(LocalTree::State)?.join("pack-index.toml");
+    let kept = fs::metadata(kept).is_ok_and(|kept| kept.len() > 0);
+    Ok(official_list(kept, true)?
+        .0
+        .into_iter()
         .filter(|pack| pack.arch == std::env::consts::ARCH && pack.name.contains(&query))
         .map(|pack| (pack.name, pack.url))
-        .collect()
+        .collect())
 }
 
 /// The project's own name, which no pack may introduce.
@@ -119,16 +134,11 @@ pub fn pack_names(owner_config: &Path, packs: &[String]) -> io::Result<Vec<Strin
                 )));
             }
             claims.name
-        } else if tm_build::pack_pin(&text, pack)
-            .map_err(io::Error::other)?
-            .is_some()
-            || published(&PUBLISHED, pack).is_some()
-        {
+        } else if tm_build::pack_pin(&text, pack).is_ok() {
             pack.clone()
         } else {
             return Err(invalid(format!(
-                "{} names no pack named {pack}, and none is published for this host; \
-                 a pack file ends in .tinypack",
+                "{} names no pack named {pack}; a pack file ends in .tinypack",
                 owner_config.display()
             )));
         };
@@ -168,22 +178,24 @@ pub fn claimed_applications(
     Ok(offered)
 }
 
-/// Unless `name` is already installed, download the published pack of that name
-/// and add it. `announce` hears the URL and size before anything is fetched.
+/// Install the published pack `name`, or move one installed from the list to a
+/// higher published version. `announce` hears the URL and size before a pack is
+/// fetched. Returns what became of an update, if there was one to make.
 ///
 /// # Errors
-/// Refuses a name not published for this host, a failed download and any file
-/// but the pinned one; then as [`add_pack`]. Nothing is then installed.
+/// With nothing installed under `name`: a list or download that fails, a name not
+/// published for this host, and any file but the listed official one. A failed
+/// update is returned, not raised, and the installed pack stays.
 pub fn add_published_pack(
     name: &str,
     owner_config: &Path,
     announce: &mut dyn FnMut(&str, u64),
-) -> io::Result<()> {
+) -> io::Result<Option<PackUpdate>> {
     let official = OFFICIAL_KEY.parse().map_err(io::Error::other)?;
     add_listed(
         name,
         owner_config,
-        &PUBLISHED,
+        &|installed| official_list(installed, false),
         announce,
         tm_runtime::fetch::download,
         (chosen_home().as_deref(), official),
@@ -195,31 +207,153 @@ pub fn add_published_pack(
 fn add_listed(
     name: &str,
     owner_config: &Path,
-    list: &[Published],
+    list: &dyn Fn(bool) -> io::Result<(Vec<Listed>, bool)>,
     announce: &mut dyn FnMut(&str, u64),
     download: impl FnOnce(&str, u64, &mut dyn Write) -> io::Result<()>,
     (home, official): (Option<&Path>, PackageDigest),
-) -> io::Result<()> {
+) -> io::Result<Option<PackUpdate>> {
     let text = fs::read_to_string(owner_config)
         .map_err(|error| invalid(format!("{}: {error}", owner_config.display())))?;
-    if tm_build::pack_pin(&text, name)
-        .map_err(io::Error::other)?
-        .is_some()
-    {
-        return Ok(());
+    let installed = tm_build::pack_pin(&text, name).map_err(io::Error::other)?;
+    let replacing = match installed {
+        None => None,
+        // Only an official pack this program installed from the list, and whose
+        // entry nobody has edited, is updated.
+        Some(pin)
+            if text.contains(&entry(name, pin, OFFICIAL)) && !kept(owner_config, name, pin) =>
+        {
+            Some(pin)
+        }
+        Some(_) => return Ok(None),
+    };
+    let (list, fresh) = list(replacing.is_some())?;
+    // A download that failed waits for the next check.
+    if replacing.is_some() && !fresh {
+        return Ok(None);
     }
-    let pack = published(list, name)
-        .ok_or_else(|| invalid(format!("no pack named {name} is published")))?;
-    announce(pack.url, pack.size);
-    let pin = pack.pin.parse().map_err(io::Error::other)?;
-    with_download(
-        owner_config,
-        name,
-        pin,
-        |file| download(pack.url, pack.size, file),
-        |file| add(file, owner_config, &[], &mut |_| Ok(false), home, official).map(drop),
+    let pack = published(&list, name);
+    let update = match replacing {
+        None => None,
+        Some(pin) => {
+            let Some(pack) = pack else { return Ok(None) };
+            let archive = owner_config.with_file_name(archive_name(name, pin));
+            let old = pack_manifest(&archive)?.version;
+            if !pack_list::newer(&pack.version, &old) {
+                return Ok(None);
+            }
+            Some((old, pack.version.clone()))
+        }
+    };
+    let pack = pack.ok_or_else(|| {
+        invalid(format!(
+            "no pack named {name} is published for this host; a pack file ends in .tinypack"
+        ))
+    })?;
+    announce(&pack.url, pack.size);
+    let got = pack
+        .sha384
+        .parse()
+        .map_err(io::Error::other)
+        .and_then(|pin| {
+            with_download(
+                owner_config,
+                name,
+                pin,
+                |file| download(&pack.url, pack.size, file),
+                |file| {
+                    let (claims, _) = pack_claims(file)?;
+                    if claims.publisher.name != OFFICIAL || claims.publisher.key_id != official {
+                        return Err(invalid("the pack is not signed with the official key"));
+                    }
+                    if claims.name != pack.name
+                        || claims.version != pack.version
+                        || claims.target.arch != pack.arch
+                    {
+                        return Err(invalid("the pack is not the one the list names"));
+                    }
+                    install(
+                        file,
+                        &claims.public_key,
+                        official,
+                        owner_config,
+                        (Some(pin), replacing),
+                        home,
+                    )
+                    .map(drop)
+                },
+            )
+        });
+    match (got, update) {
+        (Ok(()), update) => {
+            if let Some(old) = replacing {
+                remove_older(owner_config, name, old)?;
+            }
+            Ok(update.map(Ok))
+        }
+        (Err(error), Some(_)) => Ok(Some(Err(format!("{}: {error}", pack.url)))),
+        (Err(error), None) => Err(invalid(format!("pack {name} from {}: {error}", pack.url))),
+    }
+}
+
+/// Where the pack `name` with the digest `pin` is copied, beside the config.
+fn archive_name(name: &str, pin: PackageDigest) -> String {
+    format!("packs/{name}-{}.tinypack", &pin.to_string()[..16])
+}
+
+/// What installing adds to the config for a pack, exactly.
+fn entry(name: &str, pin: PackageDigest, publisher: &str) -> String {
+    format!(
+        "\n[pack_sources.{name}]\narchive = '{}'\narchive_pin = '{pin}'\n\n\
+         [pack_sources.{name}.trust]\nsnapshot = 'packs/{publisher}-trust.toml'\n\
+         publisher = '{publisher}'\nminimum_generation = 1\n",
+        archive_name(name, pin)
     )
-    .map_err(|error| invalid(format!("pack {name} from {}: {error}", pack.url)))
+}
+
+/// Whether the owner installed these bytes under `name` themselves, from a file.
+fn kept(owner_config: &Path, name: &str, pin: PackageDigest) -> bool {
+    let marker = owner_config.with_file_name(format!("packs/{name}.kept"));
+    fs::read_to_string(marker).is_ok_and(|kept| kept == pin.to_string())
+}
+
+/// Remember that the owner installed these bytes, so they are never updated.
+fn keep(owner_config: &Path, name: &str, pin: PackageDigest) -> io::Result<()> {
+    let marker = owner_config.with_file_name(format!("packs/{name}.kept"));
+    match fs::remove_file(&marker) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    publish(&marker, pin.to_string().as_bytes())
+}
+
+/// Remove the copies of `name` older than the one just replaced, which a run in
+/// progress may still be reading.
+fn remove_older(owner_config: &Path, name: &str, replaced: PackageDigest) -> io::Result<()> {
+    let text = fs::read_to_string(owner_config)?;
+    let current = tm_build::pack_archive(&text, name).map_err(io::Error::other)?;
+    let replaced = PathBuf::from(archive_name(name, replaced));
+    for file in fs::read_dir(owner_config.with_file_name("packs"))? {
+        let file = file?.file_name();
+        let Some(digits) = file
+            .to_str()
+            .and_then(|file| file.strip_prefix(name)?.strip_prefix('-'))
+            .and_then(|rest| rest.strip_suffix(".tinypack"))
+        else {
+            continue;
+        };
+        // `name` may begin another pack's name.
+        if digits.len() != 16 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = Path::new("packs").join(&file);
+        if current.as_ref() != Some(&path) && path != replaced {
+            match fs::remove_file(owner_config.with_file_name(&path)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Hand `use_it` what `fetch` wrote, only if it has the digest `pin`. The file
@@ -279,6 +413,7 @@ fn add(
         .map_err(|error| invalid(format!("{}: {error}", owner_config.display())))?;
     if let Some(installed) = tm_build::pack_pin(&text, &name).map_err(io::Error::other)? {
         return if installed == pin {
+            keep(owner_config, &name, pin)?;
             Ok(name)
         } else {
             Err(taken(owner_config, &name))
@@ -312,15 +447,16 @@ fn add(
     }
     // The file may have changed while we asked, so only the bytes read above
     // are installed.
-    install(
+    let installed = install(
         pack,
         &claims.public_key,
         key_id,
         owner_config,
-        Some(pin),
+        (Some(pin), None),
         home,
-    )
-    .map(|installed| installed.name)
+    )?;
+    keep(owner_config, &installed.name, pin)?;
+    Ok(installed.name)
 }
 
 fn taken(owner_config: &Path, name: &str) -> io::Error {
@@ -368,24 +504,27 @@ pub fn install_pack(
     owner_config: &Path,
 ) -> io::Result<InstalledPack> {
     let home = chosen_home();
-    install(
+    let installed = install(
         pack,
         public_key,
         key_id,
         owner_config,
-        None,
+        (None, None),
         home.as_deref(),
-    )
+    )?;
+    keep(owner_config, &installed.name, installed.archive_pin)?;
+    Ok(installed)
 }
 
 /// [`install_pack`], recording trust under `home`. With `checked`, refuses any
-/// file but the one so pinned, and accepts finding it already installed.
+/// file but the one so pinned, and accepts finding it already installed. The
+/// entry pinning `replacing` gives way to this one.
 fn install(
     pack: &Path,
     public_key: &[u8],
     key_id: PackageDigest,
     owner_config: &Path,
-    checked: Option<PackageDigest>,
+    (checked, replacing): (Option<PackageDigest>, Option<PackageDigest>),
     home: Option<&Path>,
 ) -> io::Result<InstalledPack> {
     if PackageDigest::of(public_key) != key_id {
@@ -407,7 +546,14 @@ fn install(
     let mut config = locked_config(&owner_config)?;
     let mut text = String::new();
     config.read_to_string(&mut text)?;
-    if let Some(installed) = tm_build::pack_pin(&text, &name).map_err(io::Error::other)? {
+    let old = replacing.map(|old| entry(&name, old, &publisher));
+    // The config without the entry being replaced.
+    let rest = match old {
+        Some(old) if text.contains(&old) => Some(text.replacen(&old, "", 1)),
+        _ => None,
+    };
+    let base = rest.as_deref().unwrap_or(&text);
+    if let Some(installed) = tm_build::pack_pin(base, &name).map_err(io::Error::other)? {
         // Someone else added the same file while we asked.
         return if checked == Some(installed) {
             Ok(InstalledPack {
@@ -421,15 +567,10 @@ fn install(
             Err(taken(&owner_config, &name))
         };
     }
-    let pin_text = pin.to_string();
-    let archive = format!("packs/{name}-{}.tinypack", &pin_text[..16]);
+    let archive = archive_name(&name, pin);
     let snapshot = format!("packs/{publisher}-trust.toml");
-    let entry = format!(
-        "\n[pack_sources.{name}]\narchive = '{archive}'\narchive_pin = '{pin}'\n\n\
-         [pack_sources.{name}.trust]\nsnapshot = '{snapshot}'\npublisher = '{publisher}'\n\
-         minimum_generation = 1\n"
-    );
-    tm_build::pack_pin(&format!("{text}{entry}"), &name).map_err(io::Error::other)?;
+    let entry = entry(&name, pin, &publisher);
+    tm_build::pack_pin(&format!("{base}{entry}"), &name).map_err(io::Error::other)?;
 
     let (archive, snapshot) = (
         owner_config.with_file_name(archive),
@@ -472,7 +613,10 @@ fn install(
         }
         return Err(error);
     }
-    if let Err(error) = config
+    if let Some(rest) = rest {
+        // Whole, so no reader sees the config with neither entry.
+        pack_list::replace(&owner_config, format!("{rest}{entry}").as_bytes())?;
+    } else if let Err(error) = config
         .write_all(entry.as_bytes())
         .and_then(|()| config.sync_all())
     {
@@ -558,6 +702,18 @@ pub(crate) mod tests {
             key: &[u8],
             body: &[u8],
         ) -> (PathBuf, Vec<u8>) {
+            self.versioned(arch, name, publisher, key, body, "1")
+        }
+
+        fn versioned(
+            &self,
+            arch: GuestArch,
+            name: &str,
+            publisher: &str,
+            key: &[u8],
+            body: &[u8],
+            version: &str,
+        ) -> (PathBuf, Vec<u8>) {
             let rootfs = self.0.join("rootfs.cpio");
             let files = [
                 ("opt", 0o040_755, &[][..]),
@@ -574,7 +730,7 @@ pub(crate) mod tests {
                     contents: PackContents::Rootfs(&rootfs),
                     resources: Default::default(),
                     mailbox: None,
-                    version: "1",
+                    version,
                 },
                 key,
             )
@@ -736,46 +892,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_published_name_is_fetched_once_and_a_failure_installs_nothing() {
-        let scratch = Scratch::new("published");
-        let (pack, public) = scratch.pack("python", "tinylabscom", &key(), b"one");
-        let bytes = fs::read(&pack).unwrap();
-        let pin = PackageDigest::of(&bytes).to_string();
-        let list = [Published {
-            name: "python",
-            arch: std::env::consts::ARCH,
-            url: "https://example.test/python.tinypack",
-            size: bytes.len() as u64,
-            pin: &pin,
-        }];
-        let mut announced = 0;
-        let mut add = |name: &str, sent: io::Result<&[u8]>| {
-            add_listed(
-                name,
-                &scratch.config(),
-                &list,
-                &mut |_, _| announced += 1,
-                |_, _, file| file.write_all(sent?),
-                (Some(&scratch.0), PackageDigest::of(&public)),
-            )
-        };
-        let before = scratch.text();
-        let lost = add("python", Err(io::Error::other("connection lost")));
-        let lost = lost.unwrap_err().to_string();
-        assert!(
-            lost.contains("example.test") && lost.contains("lost"),
-            "{lost}"
-        );
-        assert!(add("absent", Ok(&bytes)).is_err());
-        assert_eq!(scratch.text(), before);
-        add("python", Ok(&bytes)).unwrap();
-        add("python", Err(io::Error::other("asked again"))).unwrap();
-        assert_eq!(announced, 2);
-        // Once installed, the public call needs no network either.
-        add_published_pack("python", &scratch.config(), &mut |_, _| panic!("fetched")).unwrap();
-    }
-
-    #[test]
     fn a_copy_left_without_its_entry_is_installed_again() {
         let scratch = Scratch::new("left");
         let (pack, public) = scratch.pack("tools", "acme", &key(), b"one");
@@ -789,11 +905,180 @@ pub(crate) mod tests {
         assert!(scratch.text().contains("[pack_sources.tools]"));
     }
 
-    #[test]
-    fn every_published_pin_parses() {
-        for pack in PUBLISHED {
-            assert!(pack.pin.parse::<PackageDigest>().is_ok(), "{}", pack.url);
+    /// A published pack and what lists it.
+    struct Release {
+        bytes: Vec<u8>,
+        public: Vec<u8>,
+        version: String,
+        listed: String,
+    }
+
+    impl Scratch {
+        /// The official `python` at `version`, signed with `key`.
+        fn release(&self, version: &str, key: &[u8]) -> Release {
+            let (path, public) =
+                self.versioned(host(), "python", OFFICIAL, key, version.as_bytes(), version);
+            let bytes = fs::read(path).unwrap();
+            let listed = format!(
+                "[[pack]]\nname = 'python'\nversion = '{version}'\narch = '{}'\n\
+                 url = 'https://example.test/{version}'\nsize = {}\nsha384 = '{}'\n",
+                std::env::consts::ARCH,
+                bytes.len(),
+                PackageDigest::of(&bytes)
+            );
+            Release {
+                bytes,
+                public,
+                version: version.to_owned(),
+                listed,
+            }
         }
+
+        /// `add_listed` from a list freshly holding `listed`, sent `bytes`,
+        /// where `official` is the built-in key.
+        fn fetch_listed(
+            &self,
+            listed: &str,
+            bytes: io::Result<&[u8]>,
+            official: &[u8],
+        ) -> io::Result<Option<PackUpdate>> {
+            add_listed(
+                "python",
+                &self.config(),
+                &|_| Ok((pack_list::parse(listed.as_bytes())?, true)),
+                &mut |_, _| {},
+                |_, _, file| file.write_all(bytes?),
+                (Some(&self.0), PackageDigest::of(official)),
+            )
+        }
+
+        fn fetch(&self, release: &Release) -> io::Result<Option<PackUpdate>> {
+            self.fetch_listed(&release.listed, Ok(&release.bytes), &release.public)
+        }
+
+        fn installed(&self) -> String {
+            let archive = tm_build::pack_archive(&self.text(), "python").unwrap();
+            let path = self.0.join(archive.unwrap());
+            pack_claims(&path).unwrap().0.version
+        }
+    }
+
+    #[test]
+    fn a_listed_pack_is_installed_and_a_higher_version_replaces_it() {
+        let scratch = Scratch::new("listed");
+        let key = key();
+        let [one, two, three] = ["1-r9", "1-r10", "1-r11"].map(|v| scratch.release(v, &key));
+        assert_eq!(scratch.fetch(&one).unwrap(), None);
+        let updated = scratch.fetch(&two).unwrap();
+        let expected = (one.version.clone(), two.version.clone());
+        assert_eq!(updated, Some(Ok(expected)));
+        assert_eq!(scratch.installed(), "1-r10");
+        assert_eq!(scratch.text().matches("[pack_sources.python]").count(), 1);
+        // The one before stays for a run in progress; older ones go.
+        scratch.fetch(&three).unwrap();
+        let files = fs::read_dir(scratch.0.join("packs")).unwrap();
+        let archives = files
+            .filter(|file| {
+                let name = file.as_ref().unwrap().file_name();
+                name.to_string_lossy().ends_with(".tinypack")
+            })
+            .count();
+        assert_eq!(archives, 2);
+    }
+
+    #[test]
+    fn a_lower_or_equal_version_changes_nothing() {
+        let scratch = Scratch::new("lower");
+        let key = key();
+        let [old, new] = ["1-r1", "1-r2"].map(|v| scratch.release(v, &key));
+        scratch.fetch(&new).unwrap();
+        let before = scratch.text();
+        for release in [&old, &new] {
+            assert_eq!(scratch.fetch(release).unwrap(), None);
+        }
+        assert_eq!(scratch.text(), before);
+    }
+
+    #[test]
+    fn a_pack_the_owner_installed_or_edited_is_never_replaced() {
+        let key = key();
+        let scratch = Scratch::new("by-hand");
+        let [one, two] = ["1-r1", "1-r2"].map(|v| scratch.release(v, &key));
+        let file = scratch.0.join("by-hand.tinypack");
+        fs::write(&file, &one.bytes).unwrap();
+        let official = PackageDigest::of(&one.public);
+        scratch.add_as(official, &file, &[], false).0.unwrap();
+        assert_eq!(scratch.fetch(&two).unwrap(), None);
+        assert_eq!(scratch.installed(), "1-r1");
+
+        let scratch = Scratch::new("edited");
+        let [one, two] = ["1-r1", "1-r2"].map(|v| scratch.release(v, &key));
+        scratch.fetch(&one).unwrap();
+        let edited = scratch
+            .text()
+            .replace("minimum_generation = 1\n", "minimum_generation = 1 \n");
+        fs::write(scratch.config(), &edited).unwrap();
+        assert_eq!(scratch.fetch(&two).unwrap(), None);
+        assert_eq!(scratch.text(), edited);
+    }
+
+    #[test]
+    fn a_download_that_is_not_the_listed_official_pack_is_refused() {
+        let scratch = Scratch::new("refused");
+        let (key, other) = (key(), self::key());
+        let good = scratch.release("1-r1", &key);
+        let forged = scratch.release("1-r1", &other);
+        let before = scratch.text();
+        let public = &good.public;
+        for (listed, bytes) in [
+            (forged.listed.clone(), &forged.bytes),
+            (good.listed.clone(), &forged.bytes),
+            (
+                good.listed.replace("1-r1'\narch", "9-r9'\narch"),
+                &good.bytes,
+            ),
+        ] {
+            let refused = scratch.fetch_listed(&listed, Ok(bytes), public);
+            assert!(refused.is_err(), "{listed}");
+        }
+        for listed in [
+            good.listed.replace("name = 'python'", "name = 'ruby'"),
+            good.listed.replace(std::env::consts::ARCH, "other"),
+        ] {
+            let refused = scratch.fetch_listed(&listed, Ok(&good.bytes), public);
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains("no pack named python"), "{refused}");
+        }
+        assert_eq!(scratch.text(), before);
+    }
+
+    #[test]
+    fn a_failed_update_leaves_the_installed_pack() {
+        let scratch = Scratch::new("failed");
+        let key = key();
+        let [one, two] = ["1-r1", "1-r2"].map(|v| scratch.release(v, &key));
+        scratch.fetch(&one).unwrap();
+        let before = scratch.text();
+        let lost = Err(io::Error::other("connection lost"));
+        let failed = scratch.fetch_listed(&two.listed, lost, &two.public);
+        let reason = failed.unwrap().unwrap().unwrap_err();
+        assert!(reason.contains("connection lost"), "{reason}");
+        assert_eq!(scratch.text(), before);
+    }
+
+    #[test]
+    fn two_updates_at_once_leave_one_entry() {
+        let scratch = Scratch::new("both");
+        let key = key();
+        let [one, two] = ["1-r1", "1-r2"].map(|v| scratch.release(v, &key));
+        scratch.fetch(&one).unwrap();
+        std::thread::scope(|threads| {
+            for _ in 0..2 {
+                threads.spawn(|| scratch.fetch(&two).unwrap());
+            }
+        });
+        assert_eq!(scratch.installed(), "1-r2");
+        assert_eq!(scratch.text().matches("[pack_sources.python]").count(), 1);
     }
 
     #[test]
@@ -817,8 +1102,10 @@ pub(crate) mod tests {
         let foreign = path(scratch.pack_for(other, "foreign", "acme", &key(), b"two"));
         let refused = names(&[&tools, &foreign]).unwrap_err();
         assert!(refused.contains("foreign is for"), "{refused}");
-        let refused = names(&[&tools, "nosuch"]).unwrap_err();
-        assert!(refused.contains("no pack named nosuch"), "{refused}");
+        // A name may be one the list has; what is not a name is refused here.
+        assert_eq!(names(&["nosuch"]).unwrap(), ["nosuch"]);
+        let refused = names(&[&tools, "No.Such"]).unwrap_err();
+        assert!(refused.contains("no pack named No.Such"), "{refused}");
         let refused = names(&[&tools, &tools]).unwrap_err();
         assert!(refused.contains("two packs named tools"), "{refused}");
         let refused = names(&["a", "b", "c", "d", "e"]).unwrap_err();
