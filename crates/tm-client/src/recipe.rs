@@ -362,11 +362,21 @@ impl Recipe {
     }
 
     fn add_licenses(&self, nodes: &mut Vec<Node>) -> io::Result<()> {
-        if !self.licenses.is_empty() {
-            add_dir(nodes, "/licenses");
+        if self.licenses.is_empty() {
+            return Ok(());
         }
+        add_dir(nodes, "/licenses");
+        // A recipe may be someone else's, so it must not put our files in a pack.
+        let folder = fs::canonicalize(Path::new(".").join(self.path.with_file_name("")))?;
         for license in &self.licenses {
-            let source = self.path.with_file_name("").join(license);
+            let source = fs::canonicalize(folder.join(license))
+                .map_err(|error| invalid(format!("{}: {error}", license.display())))?;
+            if !source.starts_with(&folder) {
+                return Err(invalid(format!(
+                    "{} is outside the recipe's folder",
+                    license.display()
+                )));
+            }
             let name = license
                 .file_name()
                 .and_then(|name| name.to_str())

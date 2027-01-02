@@ -347,3 +347,18 @@ fn a_recipe_with_a_mistake_is_refused() {
         bench.refused(LockUse::Keep, "tool.toml");
     }
 }
+
+#[test]
+fn a_license_from_outside_the_recipes_folder_is_refused() {
+    let bench = Bench::new();
+    let secret = Scratch(bench.dir.0.with_extension("secret"));
+    fs::create_dir(&secret.0).unwrap();
+    let key = secret.0.join("key");
+    fs::write(&key, "private").unwrap();
+    std::os::unix::fs::symlink(&key, bench.dir.0.join("texts/link")).unwrap();
+    let up = format!("../{}/key", secret.0.file_name().unwrap().to_str().unwrap());
+    for license in [key.to_str().unwrap(), &up, "texts/link"] {
+        bench.recipe(&RECIPE.replace("texts/MIT", license));
+        bench.refused(LockUse::Keep, "outside the recipe's folder");
+    }
+}
