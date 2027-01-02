@@ -96,7 +96,7 @@ pub(super) fn pin_direct_payload(
 
 pub(super) fn verify_application_gate(
     process: &Process,
-    restored: bool,
+    api: bool,
     deadline: Instant,
 ) -> io::Result<()> {
     let payload = process
@@ -115,8 +115,8 @@ pub(super) fn verify_application_gate(
         ("fc_vcpu 0", role(1..=1)),
         ("kvm-nx-lpage-re", role(0..=1)),
     ]);
-    if restored {
-        // It served the socket that loaded the guest, and cannot be ended.
+    if api {
+        // It serves the socket that loads or saves the guest, and cannot be ended.
         roles.insert("fc_api", role(1..=1));
     }
     let policy = thread_filters::Policy {
@@ -139,6 +139,10 @@ pub(super) enum Payload {
     Save,
     /// Boots nothing: it loads a saved guest when asked.
     Restore,
+    /// Boots a guest that gets its app, and can save it while it runs.
+    Saveable,
+    /// Like `Restore`, for a copy of a running guest, which can be saved again.
+    Copy,
     Readiness,
 }
 
@@ -146,8 +150,8 @@ impl Payload {
     /// What the child reads on standard input.
     fn input(self, config: &[u8]) -> &[u8] {
         match self {
-            Self::Firecracker | Self::Save => config,
-            Self::Restore => b"{}",
+            Self::Firecracker | Self::Save | Self::Saveable => config,
+            Self::Restore | Self::Copy => b"{}",
             Self::Readiness => b"probe",
         }
     }
@@ -236,7 +240,7 @@ fn vmm_args(cmd: &mut Command, payload: Payload) {
     }
     // Each reads stdin to its end first, so nothing starts until we release it.
     cmd.arg(match payload {
-        Payload::Restore => "--metadata",
+        Payload::Restore | Payload::Copy => "--metadata",
         _ => "--config-file",
     });
     cmd.arg("/proc/self/fd/0");
@@ -335,8 +339,9 @@ fn payload_filter(payload: Payload, memory_mib: u32) -> io::Result<fs::File> {
     let mut file = unsafe { fs::File::from_raw_fd(raw) };
     let filter = seccomp::Filter::build(seccomp::SignalPolicy::PrivatePidNamespace)?;
     match payload {
-        Payload::Save => filter.and_save(memory_mib),
+        Payload::Save | Payload::Saveable => filter.and_save(memory_mib),
         Payload::Restore => filter.and_restore(),
+        Payload::Copy => filter.and_restore().and_save(memory_mib),
         _ => filter,
     }
     .write_bpf(&mut file)?;

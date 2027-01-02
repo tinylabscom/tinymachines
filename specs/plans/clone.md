@@ -1,6 +1,6 @@
 # Clone and checkpoint: copies of a running machine
 
-**Status: agreed. Nothing is built.** Part of [plan.md](../plan.md) slice 7.
+**Status: agreed. Steps 1 and 2 are built; there is no command yet.** Part of [plan.md](../plan.md) slice 7.
 [mailbox-messages.md](mailbox-messages.md#snapshots-and-clones) holds the rules
 a clone follows. [warm-launch.md](warm-launch.md) is the save and restore this
 reuses, and how it holds a saved VM. [volumes.md](volumes.md) owns disks, and
@@ -19,7 +19,8 @@ tinymachine machine run --detach --from build@ready --name try-b
 tinymachine machine rm build@ready --force
 ```
 
-`clone` and `checkpoint` take a background machine (`ps` lists them). A clone and
+`clone` and `checkpoint` take any background machine (`ps` lists them), with no
+option given when it was started. A clone and
 its original both run, each stopped on its own.
 
 ## Same rules as volumes
@@ -45,10 +46,11 @@ machines end by themselves.
 A clone is the machine's memory, processor and devices at one instant. Its run
 ID, epoch, audit log and name are new.
 
-A detached machine starts its app anew for each call. **Between calls there is
-no app process**, so a clone then carries what earlier calls left behind: files
-in the guest and nothing else of the app. A clone during a call also carries the
-running program.
+A detached machine starts its app anew for each call. Between calls a clone
+carries what earlier calls left behind: files in the guest, and any process the
+app left running. The guest stops those processes before the save and continues
+them only once the copy has new random state. A clone during a call also carries
+the running program.
 
 Writable disks do not exist yet. Software disks are read-only and both machines
 read the same machine file.
@@ -120,9 +122,8 @@ features, machine file and format. Anything else is refused.
 
 The second step. It adds three things:
 
-- The guest stops the app's processes before it answers `hold`, and starts them
-  in the clone only after the new random state is in. The app never runs on the
-  original's randomness.
+- The running program is stopped and continued like any other process, so the app
+  never runs on the original's randomness.
 - The call in progress stays with the original, which finishes it and replies.
   In the clone it has no caller: the program runs on, its output goes to the
   clone's log, and its reply is dropped.

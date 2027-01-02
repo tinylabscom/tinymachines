@@ -60,6 +60,8 @@ pub struct Firecracker {
     setup: PathBuf,
     /// This very sandbox passed its probe, so preflight need not repeat it.
     probed: bool,
+    /// Its VMs keep their API socket, so that they can be saved while they run.
+    saveable: bool,
 }
 
 /// Confinement selected by the operator. A failing provider is never replaced
@@ -86,6 +88,9 @@ pub struct FirecrackerVm<'a> {
     process: Process,
     app: App<'a>,
     phase: Phase,
+    /// The directory of a VM that can be saved, with its sockets.
+    /// Boxed, as few VMs have one.
+    kept: Option<Box<StateDir>>,
 }
 
 /// What the guest is sent once its VMM is checked.
@@ -120,7 +125,7 @@ impl<'a> App<'a> {
 }
 
 enum Phase {
-    Boot(StateDir, ApplicationGate),
+    Boot(Box<StateDir>, ApplicationGate),
     Ready {
         data: UnixStream,
         finish: UnixStream,
@@ -144,7 +149,17 @@ impl Firecracker {
             sandbox: FirecrackerSandbox::default(),
             setup: confine::SELF.into(),
             probed: false,
+            saveable: false,
         }
+    }
+
+    /// Start VMs that [`FirecrackerVm::save`] can save while they run. Each keeps
+    /// its API socket, and may create files in its private directory and read
+    /// its processor state, for as long as its guest runs.
+    #[must_use]
+    pub fn saveable(mut self) -> Self {
+        self.saveable = true;
+        self
     }
 
     /// Require this confinement provider for both preflight and execution.
@@ -282,7 +297,14 @@ impl VmBackend for Firecracker {
     fn start<'a>(&self, prepared: Self::Prepared<'a>) -> Result<Self::Running<'a>, ProbeError> {
         self.start_with(
             prepared,
-            |root| self.sandbox.launch(root, &self.setup),
+            |state| {
+                if state.saveable {
+                    let payload = confine::Payload::Saveable;
+                    self.sandbox.confined(state, &self.setup, payload)
+                } else {
+                    self.sandbox.launch(state, &self.setup)
+                }
+            },
             ApplicationGate::Verify,
         )
     }
@@ -380,11 +402,13 @@ impl Firecracker {
         .map_err(fail)?;
         state.drive = drive;
         state.memory_mib = inputs.memory_mib;
+        state.saveable = self.saveable;
         let process = launch(&state).map_err(fail)?;
         Ok(FirecrackerVm {
             process,
             app,
-            phase: Phase::Boot(state, gate),
+            phase: Phase::Boot(Box::new(state), gate),
+            kept: None,
         })
     }
 }
@@ -405,16 +429,21 @@ impl RunningVm for FirecrackerVm<'_> {
         let mut data = self
             .process
             .connect(deadline, || dial(&socket, 4050, deadline))?;
-        fs::remove_file(socket).map_err(|_| ProbeError::new("could not retire the boot socket"))?;
-        drop(state);
+        if state.saveable {
+            self.kept = Some(state);
+        } else {
+            fs::remove_file(socket)
+                .map_err(|_| ProbeError::new("could not retire the boot socket"))?;
+            drop(state);
+        }
         match gate {
             ApplicationGate::Verify => {
-                confine::verify_application_gate(&self.process, self.app.restored, deadline)
-                    .map_err(|e| {
-                        #[cfg(test)]
-                        confine::negative_qualification::observe_rejection(&self.process);
-                        ProbeError::reported(format!("VMM thread filters not verified: {e}"))
-                    })?;
+                let api = self.app.restored || self.kept.is_some();
+                confine::verify_application_gate(&self.process, api, deadline).map_err(|e| {
+                    #[cfg(test)]
+                    confine::negative_qualification::observe_rejection(&self.process);
+                    ProbeError::reported(format!("VMM thread filters not verified: {e}"))
+                })?;
                 if let Some(s) = &mut self.process.supervisor {
                     s.seal()
                         .map_err(|_| ProbeError::new("could not seal VMM syscall policy"))?;
@@ -881,6 +910,7 @@ struct StateDir {
     staged: Vec<&'static str>,
     drive: Option<disk::Drive>,
     memory_mib: u32,
+    saveable: bool,
 }
 
 impl StateDir {
@@ -898,6 +928,7 @@ impl StateDir {
             staged: Vec::new(),
             drive: None,
             memory_mib: MEMORY_MIB,
+            saveable: false,
         })
     }
 

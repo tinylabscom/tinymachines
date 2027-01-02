@@ -1272,6 +1272,19 @@ static void child_ended(int signal)
     (void)signal;
 }
 
+/* Stop every process but PID 1 and the relay, or continue them. A save takes
+ * place in between, so one the app left running draws nothing in a copy before
+ * the copy has new random state. One the app had stopped itself is continued too.
+ * Only in a guest: anywhere else -1 is every process of the machine. */
+static void others(pid_t relay, int signal)
+{
+    if (getpid() != 1)
+        return;
+    kill(-1, signal);
+    if (signal == SIGSTOP)
+        kill(relay, SIGCONT);
+}
+
 /* Serve the relay until it ends. Before a save it says so, and the control port
  * listens again; after one the host has connected there anew, and a copy needs
  * its random state and time set here. */
@@ -1297,6 +1310,7 @@ static void keep(pid_t relay, int line, int *finish)
         if (n != 1)
             break;
         if (kind == 'H' && control < 0) {
+            others(relay, SIGSTOP);
             control = listener(control_port);
             if (control < 0 || send_exact(line, &kind, 1, 0) != 0)
                 break;
@@ -1313,6 +1327,7 @@ static void keep(pid_t relay, int line, int *finish)
         if (kind == 'S' ? reseed(line) != 0
                         : send_exact(line, (const unsigned char *)"TMBACKOK", 8, 0) != 0)
             break;
+        others(relay, SIGCONT);
     }
     if (control >= 0)
         close(control);
