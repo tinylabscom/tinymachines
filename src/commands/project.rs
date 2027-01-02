@@ -185,9 +185,11 @@ pub(super) fn run(
         },
     )?;
     refuse_unused_memory(memory_mib, &built.machine)?;
+    let added = model_credential.is_some() || built.model_credential.is_none();
     launch_built(
         |dir| kept(built.machine, dir),
         model_credential.or(built.model_credential).or(environment),
+        added,
         &config,
         input,
         output,
@@ -232,10 +234,27 @@ pub(super) fn run_words(
     launch_built(
         |dir| kept(built, dir),
         model_credential,
+        true,
         &config,
         input,
         output,
     )
+}
+
+/// What a receipt records as the policy: the owner file's digest, unless the run
+/// was also granted a key that the file does not name.
+fn policy_digest(owner: &[u8], added_key: Option<&Path>) -> PackageDigest {
+    match added_key {
+        None => PackageDigest::of(owner),
+        Some(key) => PackageDigest::of(
+            &[
+                owner,
+                b"\0model_credential=",
+                key.as_os_str().as_encoded_bytes(),
+            ]
+            .concat(),
+        ),
+    }
 }
 
 /// `TINYMACHINES_MODEL_CREDENTIAL`, which a run gets only when it names a pack.
@@ -328,6 +347,7 @@ pub(super) fn run_image(
     launch_built(
         |_| Ok((machine, Some(in_use))),
         None,
+        false,
         &config,
         input,
         output,
@@ -372,12 +392,15 @@ fn kept(mut built: SealedMachine, dir: &Path) -> Result<(MachineFile, Option<Fil
 fn launch_built(
     machine: impl FnOnce(&Path) -> Result<(MachineFile, Option<File>), Error>,
     model_credential: Option<PathBuf>,
+    // Whether the key, if any, was named outside `config`.
+    added: bool,
     config: &Path,
     input: Option<Vec<u8>>,
     output: Output,
 ) -> Result<(), Error> {
     let worker = std::env::current_exe()?;
     let owner = read_bounded(config, 64 * 1024)?;
+    let policy = policy_digest(&owner, model_credential.as_deref().filter(|_| added));
     let root = config
         .parent()
         .ok_or("the build configuration has no directory")?;
@@ -418,7 +441,7 @@ fn launch_built(
                     boot_bundle: source(&machine.base_trust),
                 },
                 policy: LocalPolicy {
-                    digest: PackageDigest::of(&owner),
+                    digest: policy,
                     max_vcpus: 1,
                     max_memory_mib: machine.memory_mib,
                     backend,
@@ -467,6 +490,13 @@ fn has_image_base(config: &[u8]) -> Result<bool, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_the_owner_file_does_not_name_changes_the_policy_digest() {
+        let alone = policy_digest(b"owner", None);
+        assert_eq!(alone, PackageDigest::of(b"owner"));
+        assert_ne!(policy_digest(b"owner", Some(Path::new("key"))), alone);
+    }
     use std::fs;
     use tm_client::{FirecrackerSandbox, LocalBackend};
 
