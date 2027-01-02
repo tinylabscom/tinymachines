@@ -6,9 +6,9 @@
 //! can reach. It is gone before a warm guest is sent anything, and stays for as
 //! long as a saveable guest runs.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -175,16 +175,17 @@ impl WaitingFirecracker {
         if !self.state.saveable {
             return Err(ProbeError::new("only a saveable backend runs a copy"));
         }
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        // The app is already in its memory, so the checks come before it runs.
+        confine::verify_application_gate(&self.process, true, deadline)
+            .map_err(|e| ProbeError::reported(format!("VMM thread filters not verified: {e}")))?;
         request(
             &self.state.path.join(API),
             "PATCH",
             "/vm",
             r#"{"state":"Resumed"}"#,
         )?;
-        let deadline = Instant::now() + BOOT_TIMEOUT;
         let (mut data, finish) = reconnect(&mut self.process, &self.state, deadline)?;
-        confine::verify_application_gate(&self.process, true, deadline)
-            .map_err(|e| ProbeError::reported(format!("VMM thread filters not verified: {e}")))?;
         reseed(&mut DeadlineIo(&mut data, deadline))
             .and_then(|()| data.set_nonblocking(true))
             .map_err(|_| ProbeError::new("the copy did not confirm new random state"))?;
@@ -274,9 +275,22 @@ const CREATE: &str =
 
 /// Write what Firecracker saved to `file`, and return its digest.
 fn copy_out(state: &StateDir, file: &File, hash: DiskHash) -> io::Result<[u8; DISK_HASH_BYTES]> {
+    let memory = u64::from(state.memory_mib) << 20;
     let mut saved = Vec::new();
-    for name in SAVED {
-        File::open(state.path.join(name))?.read_to_end(&mut saved)?;
+    // The VMM writes these, so neither its sizes nor what a name is are taken on trust.
+    for (name, sizes) in SAVED
+        .into_iter()
+        .zip([memory..=memory, 0..=MAX_STATE_BYTES])
+    {
+        let source = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(state.path.join(name))?;
+        let regular = source.metadata()?.is_file();
+        let read = source.take(sizes.end() + 1).read_to_end(&mut saved)?;
+        if !regular || !sizes.contains(&(read as u64)) {
+            return Err(io::Error::other("the VMM saved something else"));
+        }
     }
     write_sparse(file, &saved)?;
     Ok(hash(&saved))
