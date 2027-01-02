@@ -53,7 +53,10 @@ impl Args {
         #[cfg(not(unix))]
         let key: Option<Vec<u8>> = None;
         #[cfg(unix)]
-        super::project::fetch_project_packs(&self.packs, &self.project, &config, output)?;
+        let packs =
+            super::project::fetch_project_packs(&self.packs, &[], &self.project, &config, output)?;
+        #[cfg(not(unix))]
+        let packs = self.packs;
         let built = Client::local().build_with(
             &self.project,
             &config,
@@ -61,7 +64,7 @@ impl Args {
             BuildOverrides {
                 memory_mib: self.memory_mib,
                 base: self.base.as_deref(),
-                packs: (!self.packs.is_empty()).then_some(self.packs.as_slice()),
+                packs: (!packs.is_empty()).then_some(packs.as_slice()),
                 app_signing_key: key.as_deref(),
             },
         )?;

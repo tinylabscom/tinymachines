@@ -123,7 +123,9 @@ pub fn pack_names(owner_config: &Path, packs: &[String]) -> io::Result<Vec<Strin
         .map_err(|error| invalid(format!("{}: {error}", owner_config.display())))?;
     let mut names = Vec::new();
     for pack in packs {
-        let name = if pack.ends_with(".tinypack") {
+        let name = if let Some((url, _)) = parse_url(pack)? {
+            url_name(url)
+        } else if pack.ends_with(".tinypack") {
             let claims = pack_manifest(Path::new(pack))?;
             if claims.target.arch != std::env::consts::ARCH {
                 return Err(invalid(format!(
@@ -266,7 +268,7 @@ fn add_listed(
             with_download(
                 owner_config,
                 name,
-                pin,
+                Some(pin),
                 |file| download(&pack.url, pack.size, file),
                 |file| {
                     let (claims, _) = pack_claims(file)?;
@@ -284,7 +286,7 @@ fn add_listed(
                         &claims.public_key,
                         official,
                         owner_config,
-                        (Some(pin), replacing),
+                        (Some(pin), replacing, None),
                         By::List,
                         home,
                     )
@@ -302,6 +304,47 @@ fn add_listed(
         (Err(error), Some(_)) => Ok(Some(Err(format!("{}: {error}", pack.url)))),
         (Err(error), None) => Err(invalid(format!("pack {name} from {}: {error}", pack.url))),
     }
+}
+
+/// The URL and publisher key ID of a pack named by URL; nothing for a name or a
+/// file.
+///
+/// # Errors
+/// Refuses plain `http` and a key ID that is not a whole one.
+pub fn parse_url(spec: &str) -> io::Result<Option<(&str, Option<PackageDigest>)>> {
+    if spec.starts_with("http://") {
+        return Err(invalid(format!(
+            "{spec}: a pack is fetched over https only"
+        )));
+    }
+    if !spec.starts_with("https://") {
+        return Ok(None);
+    }
+    let Some((url, id)) = spec.split_once('#') else {
+        return Ok(Some((spec, None)));
+    };
+    let id = id.parse().map_err(|_| {
+        invalid(format!(
+            "{spec}: what follows # is the publisher's whole key ID"
+        ))
+    })?;
+    Ok(Some((url, Some(id))))
+}
+
+/// The config entry for the pack at `url`.
+pub fn url_name(url: &str) -> String {
+    let digest = PackageDigest::of(url.as_bytes()).to_string();
+    format!("{}{}", pack_list::URL_ENTRY, &digest[..16])
+}
+
+/// No pack may call itself what a URL's entry is called, or it would pass for it.
+fn own_name(name: &str) -> io::Result<()> {
+    if name.starts_with(pack_list::URL_ENTRY) {
+        return Err(invalid(format!(
+            "no pack may be named {name}: names starting url- are for packs fetched by URL"
+        )));
+    }
+    Ok(())
 }
 
 /// Where the pack `name` with the digest `pin` is copied, beside the config.
@@ -369,12 +412,99 @@ enum By {
     List,
 }
 
+/// Install the pack at the URL `spec` unless that URL is installed, and return
+/// the entry's name. An installed URL is never fetched again.
+///
+/// # Errors
+/// As [`add_pack`]; also a failed download and a publisher other than the key ID
+/// in `spec`. Nothing is then installed.
+pub fn add_url_pack(
+    spec: &str,
+    owner_config: &Path,
+    keys: &[Vec<u8>],
+    confirm: &mut dyn FnMut(&PackPublisher) -> io::Result<bool>,
+    announce: &mut dyn FnMut(&str),
+) -> io::Result<String> {
+    let official = OFFICIAL_KEY.parse().map_err(io::Error::other)?;
+    let home = chosen_home();
+    add_url(
+        spec,
+        owner_config,
+        keys,
+        confirm,
+        |url, size, file| {
+            announce(url);
+            tm_runtime::fetch::download(url, size, file)
+        },
+        (home.as_deref(), official),
+    )
+}
+
+/// [`add_url_pack`], got by `download`, trusting `official` under `home`.
+fn add_url(
+    spec: &str,
+    owner_config: &Path,
+    keys: &[Vec<u8>],
+    confirm: &mut dyn FnMut(&PackPublisher) -> io::Result<bool>,
+    download: impl FnOnce(&str, u64, &mut dyn Write) -> io::Result<()>,
+    (home, official): (Option<&Path>, PackageDigest),
+) -> io::Result<String> {
+    let (url, id) = parse_url(spec)?.ok_or_else(|| invalid(format!("{spec} is not a URL")))?;
+    let name = url_name(url);
+    let other = |key_id| id.filter(|id| *id != key_id);
+    let text = fs::read_to_string(owner_config)
+        .map_err(|error| invalid(format!("{}: {error}", owner_config.display())))?;
+    if let Some(archive) = tm_build::pack_archive(&text, &name).map_err(io::Error::other)? {
+        let installed = pack_manifest(&owner_config.with_file_name(archive))?;
+        return match other(installed.publisher.key_id) {
+            None => Ok(name),
+            Some(_) => Err(invalid(format!(
+                "{url} was installed from another publisher"
+            ))),
+        };
+    }
+    let mut added = String::new();
+    with_download(
+        owner_config,
+        &name,
+        None,
+        |file| download(url, pack_list::MAX_FILE, file),
+        |file| {
+            let claims = pack_claims(file)?.0;
+            // Refused before the publisher is asked about, as a file is.
+            if claims.target.arch != std::env::consts::ARCH {
+                return Err(invalid(format!(
+                    "pack {} is for {}, and this host runs {}",
+                    claims.name,
+                    claims.target.arch,
+                    std::env::consts::ARCH
+                )));
+            }
+            let key_id = claims.publisher.key_id;
+            if other(key_id).is_some() {
+                return Err(invalid("the pack is not signed with the key ID given"));
+            }
+            added = add(
+                file,
+                owner_config,
+                (keys, id, Some(&name)),
+                confirm,
+                home,
+                official,
+            )?;
+            Ok(())
+        },
+    )
+    .map_err(|error| invalid(format!("pack from {url}: {error}")))?;
+    Ok(added)
+}
+
 /// Hand `use_it` what `fetch` wrote, only if it has the digest `pin`. The file
 /// is removed afterwards either way.
 fn with_download(
     owner_config: &Path,
     name: &str,
-    pin: PackageDigest,
+    pin: Option<PackageDigest>,
     fetch: impl FnOnce(&mut File) -> io::Result<()>,
     use_it: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -383,7 +513,7 @@ fn with_download(
     let file = owner_config.with_file_name(format!("packs/{name}-{}.download", std::process::id()));
     publish_with(&file, fetch)?;
     let used = fs::read(&file).and_then(|bytes| {
-        if PackageDigest::of(&bytes) != pin {
+        if pin.is_some_and(|pin| PackageDigest::of(&bytes) != pin) {
             return Err(invalid("the file is not the one this release pins"));
         }
         use_it(&file)
@@ -407,20 +537,31 @@ pub fn add_pack(
 ) -> io::Result<String> {
     let official = OFFICIAL_KEY.parse().map_err(io::Error::other)?;
     let home = chosen_home();
-    add(pack, owner_config, keys, confirm, home.as_deref(), official)
+    let given = (keys, None, None);
+    add(
+        pack,
+        owner_config,
+        given,
+        confirm,
+        home.as_deref(),
+        official,
+    )
 }
 
 /// [`add_pack`], recording trust under `home`.
 fn add(
     pack: &Path,
     owner_config: &Path,
-    keys: &[Vec<u8>],
+    // The keys and key ID the owner supplied, and the entry's name if not the pack's.
+    (keys, id, entry_name): (&[Vec<u8>], Option<PackageDigest>, Option<&str>),
     confirm: &mut dyn FnMut(&PackPublisher) -> io::Result<bool>,
     home: Option<&Path>,
     official: PackageDigest,
 ) -> io::Result<String> {
     let (claims, pin) = pack_claims(pack)?;
-    let (name, publisher) = (claims.name, claims.publisher.name);
+    let publisher = claims.publisher.name;
+    own_name(&claims.name)?;
+    let name = entry_name.map_or_else(|| claims.name.clone(), str::to_owned);
     let key_id = claims.publisher.key_id;
     let text = fs::read_to_string(owner_config)
         .map_err(|error| invalid(format!("{}: {error}", owner_config.display())))?;
@@ -445,9 +586,9 @@ fn add(
                  with the official key"
             )));
         }
-    } else if !keys.iter().any(|key| PackageDigest::of(key) == key_id) {
+    } else if id != Some(key_id) && !keys.iter().any(|key| PackageDigest::of(key) == key_id) {
         let asked = PackPublisher {
-            pack: name.clone(),
+            pack: claims.name.clone(),
             version: claims.version.clone(),
             publisher: publisher.clone(),
             key_id,
@@ -465,7 +606,7 @@ fn add(
         &claims.public_key,
         key_id,
         owner_config,
-        (Some(pin), None),
+        (Some(pin), None, entry_name),
         By::Owner,
         home,
     )
@@ -522,7 +663,7 @@ pub fn install_pack(
         public_key,
         key_id,
         owner_config,
-        (None, None),
+        (None, None, None),
         By::Owner,
         home.as_deref(),
     )
@@ -536,7 +677,7 @@ fn install(
     public_key: &[u8],
     key_id: PackageDigest,
     owner_config: &Path,
-    (checked, replacing): (Option<PackageDigest>, Option<PackageDigest>),
+    (checked, replacing, entry_name): (Option<PackageDigest>, Option<PackageDigest>, Option<&str>),
     by: By,
     home: Option<&Path>,
 ) -> io::Result<InstalledPack> {
@@ -550,7 +691,9 @@ fn install(
             pack.display()
         )));
     }
-    let (name, publisher) = (claims.name, claims.publisher.name);
+    let publisher = claims.publisher.name;
+    own_name(&claims.name)?;
+    let name = entry_name.map_or(claims.name, str::to_owned);
     if claims.publisher.key_id != key_id {
         return Err(invalid(format!("pack {name} was signed with another key")));
     }
@@ -789,7 +932,7 @@ pub(crate) mod tests {
             let added = add(
                 pack,
                 &self.config(),
-                keys,
+                (keys, None, None),
                 &mut |publisher| {
                     assert_eq!(publisher.version, "1");
                     asked += 1;
@@ -903,7 +1046,7 @@ pub(crate) mod tests {
             with_download(
                 &scratch.config(),
                 "python",
-                PackageDigest::of(b"pinned"),
+                Some(PackageDigest::of(b"pinned")),
                 |file| file.write_all(sent),
                 |_| {
                     used += 1;
@@ -1128,20 +1271,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_list_that_cannot_be_had_leaves_the_installed_pack() {
+    fn a_list_that_cannot_be_had_leaves_only_an_installed_pack() {
         let scratch = Scratch::new("no-list");
         let key = key();
         let one = scratch.release("1-r1", &key);
+        let without_list = || {
+            add_listed(
+                "python",
+                &scratch.config(),
+                &|_| Err(io::Error::other("no list to be had")),
+                &mut |_, _| panic!("fetched"),
+                |_, _, _| panic!("fetched"),
+                (Some(&scratch.0), PackageDigest::of(&one.public)),
+            )
+        };
+        let refused = without_list().unwrap_err();
+        assert_eq!(refused.to_string(), "no list to be had");
         scratch.fetch(&one).unwrap();
-        let update = add_listed(
-            "python",
-            &scratch.config(),
-            &|_| Err(io::Error::other("no home")),
-            &mut |_, _| panic!("fetched"),
-            |_, _, _| panic!("fetched"),
-            (Some(&scratch.0), PackageDigest::of(&one.public)),
-        );
-        assert_eq!(update.unwrap(), None);
+        assert_eq!(without_list().unwrap(), None);
     }
 
     #[test]
@@ -1190,6 +1337,138 @@ pub(crate) mod tests {
         let refused = pack_names(&scratch.config(), &["python".to_owned()]);
         let refused = refused.unwrap_err().to_string();
         assert!(!refused.contains("no pack named"), "{refused}");
+    }
+
+    /// The architecture this host does not run.
+    fn other_host() -> GuestArch {
+        let arm = matches!(host(), GuestArch::Aarch64);
+        [GuestArch::Aarch64, GuestArch::X86_64][usize::from(arm)]
+    }
+
+    const AT: &str = "https://example.test/tools.tinypack";
+
+    impl Scratch {
+        /// `add_url` of `spec`, sent `bytes`, which must not ask anything.
+        fn add_from(
+            &self,
+            spec: &str,
+            keys: &[Vec<u8>],
+            bytes: Option<&[u8]>,
+        ) -> io::Result<String> {
+            add_url(
+                spec,
+                &self.config(),
+                keys,
+                &mut |_| panic!("asked"),
+                |_, _, file| file.write_all(bytes.expect("fetched")),
+                (Some(&self.0), PackageDigest::of(b"no official key here")),
+            )
+        }
+    }
+
+    #[test]
+    fn a_url_pack_installs_once_and_a_matching_id_asks_nothing() {
+        let scratch = Scratch::new("url");
+        let key = key();
+        let (pack, public) = scratch.pack("python", "acme", &key, b"one");
+        let bytes = fs::read(pack).unwrap();
+        let spec = format!("{AT}#{}", PackageDigest::of(&public));
+        let name = scratch.add_from(&spec, &[], Some(&bytes)).unwrap();
+        assert_eq!(name, url_name(AT));
+        // Installed: nothing is fetched or asked, with the ID or without.
+        for spec in [spec.as_str(), AT] {
+            assert_eq!(scratch.add_from(spec, &[], None).unwrap(), name);
+        }
+        // The official name stays free.
+        assert!(
+            tm_build::pack_pin(&scratch.text(), "python")
+                .unwrap()
+                .is_none()
+        );
+        // A publisher trusted once is not asked about again.
+        let (other, _) = scratch.pack("more", "acme", &key, b"two");
+        let other = fs::read(other).unwrap();
+        scratch
+            .add_from("https://example.test/more", &[], Some(&other))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_wrong_id_installs_nothing_even_for_an_installed_url() {
+        let scratch = Scratch::new("url-wrong");
+        let (pack, public) = scratch.pack("tools", "acme", &key(), b"one");
+        let bytes = fs::read(pack).unwrap();
+        let wrong = format!("{AT}#{}", PackageDigest::of(b"someone else"));
+        let before = scratch.text();
+        let keys = std::slice::from_ref(&public);
+        assert!(scratch.add_from(&wrong, keys, Some(&bytes)).is_err());
+        assert_eq!(scratch.text(), before);
+        scratch.add_from(AT, keys, Some(&bytes)).unwrap();
+        assert!(scratch.add_from(&wrong, &[], None).is_err());
+    }
+
+    #[test]
+    fn a_url_pack_that_does_not_verify_leaves_no_copy_behind() {
+        let scratch = Scratch::new("url-forged");
+        let (pack, public) = scratch.pack("tools", "acme", &key(), b"one");
+        let mut bytes = fs::read(pack).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        let before = scratch.text();
+        let keys = std::slice::from_ref(&public);
+        assert!(scratch.add_from(AT, keys, Some(&bytes)).is_err());
+        assert_eq!(scratch.text(), before);
+        let kept = fs::read_dir(&scratch.0).unwrap().filter_map(Result::ok);
+        let names: Vec<_> = kept.map(|entry| entry.file_name()).collect();
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.to_string_lossy().starts_with(&url_name(AT))),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn no_pack_can_take_the_entry_a_url_would_have() {
+        let scratch = Scratch::new("squat");
+        let (pack, public) = scratch.pack(&url_name(AT), "acme", &key(), b"one");
+        let before = scratch.text();
+        let (added, asked) = scratch.add(&pack, std::slice::from_ref(&public), true);
+        assert!(added.unwrap_err().to_string().contains("url-"));
+        let id = PackageDigest::of(&public);
+        assert!(install_pack(&pack, &public, id, &scratch.config()).is_err());
+        assert_eq!((asked, scratch.text()), (0, before));
+    }
+
+    #[test]
+    fn a_url_pack_for_another_architecture_is_refused_before_anyone_is_asked() {
+        let scratch = Scratch::new("url-arch");
+        let other = other_host();
+        let (pack, _) = scratch.pack_for(other, "tools", "acme", &key(), b"one");
+        let bytes = fs::read(pack).unwrap();
+        let before = scratch.text();
+        let added = scratch.add_from(AT, &[], Some(&bytes));
+        let refused = added.unwrap_err().to_string();
+        assert!(refused.contains("this host runs"), "{refused}");
+        assert_eq!(scratch.text(), before);
+        assert!(!scratch.0.join("packs/acme-trust.toml").exists());
+    }
+
+    #[test]
+    fn only_https_and_a_whole_key_id_make_a_url() {
+        for spec in ["python", "./tools.tinypack"] {
+            assert!(parse_url(spec).unwrap().is_none(), "{spec}");
+        }
+        let id = PackageDigest::of(b"key");
+        let spec = format!("{AT}#{id}");
+        assert_eq!(parse_url(&spec).unwrap(), Some((AT, Some(id))));
+        for spec in [
+            "http://example.test/x".to_owned(),
+            format!("{AT}#abc"),
+            format!("{AT}#{}", "g".repeat(96)),
+            format!("{AT}#"),
+        ] {
+            assert!(parse_url(&spec).is_err(), "{spec}");
+        }
     }
 
     #[test]
@@ -1273,10 +1552,7 @@ pub(crate) mod tests {
             pack_names(&scratch.config(), &packs).map_err(|error| error.to_string())
         };
         assert_eq!(names(&[&tools]).unwrap(), ["tools"]);
-        let other = match host() {
-            GuestArch::Aarch64 => GuestArch::X86_64,
-            _ => GuestArch::Aarch64,
-        };
+        let other = other_host();
         let foreign = path(scratch.pack_for(other, "foreign", "acme", &key(), b"two"));
         let refused = names(&[&tools, &foreign]).unwrap_err();
         assert!(refused.contains("foreign is for"), "{refused}");
@@ -1327,7 +1603,7 @@ pub(crate) mod tests {
         let added = add(
             &pack,
             &scratch.config(),
-            &[],
+            (&[], None, None),
             &mut |_| fs::copy(&official, &pack).map(|_| true),
             Some(&scratch.0),
             PackageDigest::of(b"no official key here"),
@@ -1385,7 +1661,7 @@ pub(crate) mod tests {
         let added = add(
             &pack,
             &scratch.config(),
-            &[],
+            (&[], None, None),
             &mut |_| {
                 scratch
                     .add(&pack, std::slice::from_ref(&public), false)

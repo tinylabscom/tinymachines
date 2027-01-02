@@ -936,7 +936,9 @@ impl World {
                 if !text.contains(&from) {
                     return Err(format!("{path} has no {from:?}").into());
                 }
-                self.write(&path, text.replace(&from, &to).as_bytes(), 0o600)?;
+                // A step is one line, so `\n` in the new text is how it adds one.
+                let text = text.replace(&from, &to.replace("\\n", "\n"));
+                self.write(&path, text.as_bytes(), 0o600)?;
             }
             "I add \"\" to \"\"" => {
                 let path = value(1)?;

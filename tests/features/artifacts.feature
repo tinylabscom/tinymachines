@@ -86,6 +86,29 @@ Scenario: the published packs are searched by name
   When I run "package search python claude"
   Then it is refused
 
+Scenario: a pack is named by the URL it was installed from
+  Given an owner config for a "x86_64" base
+  And a "x86_64" typed pack in that config
+  And a file "script" containing "#!/bin/sh"
+  # The entry a pack fetched from that URL would have, so nothing is fetched here.
+  And I replace "[pack_sources.typed" with "[pack_sources.url-60be69d1404c7356" in "owner/owner-build.toml"
+  When I run "package seal --program script --pack https://example.invalid/tools.tinypack --config owner/owner-build.toml url.tinymachine"
+  Then it succeeds
+  When I run "package seal --program script --pack http://example.invalid/x.tinypack --config owner/owner-build.toml plain.tinymachine"
+  Then it is refused
+  And the output contains "over https only"
+  When I run "package seal --program script --pack https://example.invalid/tools.tinypack#abc --config owner/owner-build.toml short.tinymachine"
+  Then it is refused
+  And the output contains "whole key ID"
+
+Scenario: a project cannot name a pack by URL
+  Given an owner config for a "x86_64" base
+  When I run "init hello"
+  And I replace "entrypoint = " with "packs = ['https://example.invalid/x.tinypack']\nentrypoint = " in "hello/tinymachine.toml"
+  When I run "build hello --config owner/owner-build.toml"
+  Then it is refused
+  And the output contains "packs must contain build-time selectors"
+
 Scenario: a build or a seal with a pack nobody has is refused
   Given an owner config for a "x86_64" base
   And a file "script" containing "#!/bin/sh"
@@ -236,7 +259,11 @@ Scenario: a publisher's pack is installed once its key ID is given
   And a file "script" containing "#!/bin/sh"
   When I run "package seal-pack --pack-version 1 --name tools --publisher tools-publisher --arch x86_64 --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 tools.tinypack"
   And I save the SHA-384 of "owner/pack-signer/state/keys/app.public" as "publisher"
-  And I run "--json package install tools.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
+  And I run "package seal-pack --pack-version 1 --name asks --publisher tools-publisher --arch ${arch} --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 asks.tinypack"
+  And I run "machine run --pack asks.tinypack --config owner/owner-build.toml -- script"
+  Then it is refused
+  And the output contains "pass --key with its public key file to `machine run`"
+  When I run "--json package install tools.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
   Then it succeeds
   And the field "status" is "installed"
   And the field "version" is "1"

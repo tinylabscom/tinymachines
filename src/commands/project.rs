@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, IsTerminal as _};
+use std::io::{self, BufRead, IsTerminal as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -12,8 +12,9 @@ use std::num::NonZeroU32;
 use tm_client::{
     BuildOverrides, Client, LaunchRequest, LaunchTrust, LocalPolicy, LocalRun, MAX_KEY_BYTES,
     MachineFile, ModelGrant, OperatorTrust, PackPublisher, PackageDigest, Program,
-    ProgramSelection, SealedMachine, TrustSource, add_pack, add_published_pack, choose_word,
-    claimed_applications, ensure_set_up, pack_names, project_packs, read_bounded,
+    ProgramSelection, SealedMachine, TrustSource, add_pack, add_published_pack, add_url_pack,
+    choose_word, claimed_applications, ensure_set_up, pack_names, parse_url, project_packs,
+    read_bounded,
 };
 
 use super::reply::read_input;
@@ -38,11 +39,7 @@ impl Packs {
     /// Install the pack files and return every pack's name, in order.
     fn add(&self, config: &Path, output: Output) -> Result<Vec<String>, Error> {
         let mut names = pack_names(config, &self.packs)?;
-        let keys = self
-            .keys
-            .iter()
-            .map(|key| read_bounded(key, MAX_KEY_BYTES))
-            .collect::<io::Result<Vec<_>>>()?;
+        let keys = read_keys(&self.keys)?;
         for (pack, name) in self.packs.iter().zip(&mut names) {
             if pack.ends_with(".tinypack") {
                 // What was installed, should the file have changed since it was read.
@@ -55,14 +52,40 @@ impl Packs {
     }
 }
 
-/// Install each published pack named and not yet installed, and update those
-/// installed from the list.
-pub(super) fn fetch_packs(packs: &[String], config: &Path, output: Output) -> Result<(), Error> {
+/// Install each published or URL pack named and not yet installed, and update
+/// those installed from the list. Returns the names to select the packs by: a
+/// URL gives its entry's, and a file stays as given.
+pub(super) fn fetch_packs(
+    packs: &[String],
+    keys: &[PathBuf],
+    config: &Path,
+    output: Output,
+) -> Result<Vec<String>, Error> {
     if packs.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     pack_names(config, packs)?;
-    for pack in packs.iter().filter(|p| !p.ends_with(".tinypack")) {
+    let keys = read_keys(keys)?;
+    let mut names = Vec::new();
+    for pack in packs {
+        if parse_url(pack)?.is_some() {
+            names.push(add_url_pack(
+                pack,
+                config,
+                &keys,
+                &mut |asked| ask(asked, output),
+                &mut |url| {
+                    if matches!(output, Output::Text) {
+                        eprintln!("Downloading a pack from {url}");
+                    }
+                },
+            )?);
+            continue;
+        }
+        names.push(pack.clone());
+        if pack.ends_with(".tinypack") {
+            continue;
+        }
         let update = add_published_pack(pack, config, &mut |url, size| {
             downloading(pack, url, size, output);
         })?;
@@ -73,22 +96,30 @@ pub(super) fn fetch_packs(packs: &[String], config: &Path, output: Output) -> Re
             None => {}
         }
     }
-    Ok(())
+    Ok(names)
 }
 
 /// [`fetch_packs`] for what a build of `project` takes: `named`, or else what
-/// the project asks for.
+/// the project asks for. Returns the names in place of `named`.
 pub(super) fn fetch_project_packs(
     named: &[String],
+    keys: &[PathBuf],
     project: &Path,
     config: &Path,
     output: Output,
-) -> Result<(), Error> {
-    if named.is_empty() {
-        fetch_packs(&project_packs(project)?, config, output)
-    } else {
-        fetch_packs(named, config, output)
+) -> Result<Vec<String>, Error> {
+    if !named.is_empty() {
+        return fetch_packs(named, keys, config, output);
     }
+    let asked = project_packs(project)?;
+    fetch_packs(&asked, keys, config, output)?;
+    Ok(Vec::new())
+}
+
+fn read_keys(keys: &[PathBuf]) -> io::Result<Vec<Vec<u8>>> {
+    keys.iter()
+        .map(|key| read_bounded(key, MAX_KEY_BYTES))
+        .collect()
 }
 
 /// Tell a person that a pack is about to be fetched.
@@ -99,26 +130,45 @@ fn downloading(pack: &str, url: &str, size: u64, output: Output) {
     }
 }
 
-/// Trust on first use: only a person at a terminal can say yes.
+/// Trust on first use: only a person at a terminal can say yes. The terminal
+/// itself is read, so what is piped to the program is left to the program.
 fn ask(asked: &PackPublisher, output: Output) -> io::Result<bool> {
+    let PackPublisher {
+        pack, publisher, ..
+    } = asked;
+    let nobody = || {
+        io::Error::other(format!(
+            "publisher {publisher:?} of pack {pack} is not trusted on this machine; \
+             pass --key with its public key file to `machine run`, or add #<key ID> to its URL"
+        ))
+    };
+    if !matches!(output, Output::Text) || !io::stderr().is_terminal() {
+        return Err(nobody());
+    }
+    let mut terminal = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| nobody())?;
+    // A `y` typed while the pack downloaded is not an answer to this question.
+    tm_client::discard_typed_ahead(&terminal)?;
+    question(&mut terminal, asked)
+}
+
+/// Ask whether to trust the publisher; anything but a yes is a no.
+fn question(terminal: &mut (impl io::Read + io::Write), asked: &PackPublisher) -> io::Result<bool> {
     let PackPublisher {
         pack,
         version,
         publisher,
         key_id,
     } = asked;
-    if !matches!(output, Output::Text) || !io::stdin().is_terminal() || !io::stderr().is_terminal()
-    {
-        return Err(io::Error::other(format!(
-            "publisher {publisher:?} of pack {pack} is not trusted on this machine; \
-             pass --key with its public key file"
-        )));
-    }
-    eprint!(
+    write!(
+        terminal,
         "New publisher {publisher:?}, pack {pack} {version}\nkey SHA-384: {key_id}\nTrust it? [y/N] "
-    );
+    )?;
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
+    io::BufReader::new(terminal).read_line(&mut answer)?;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
@@ -195,7 +245,12 @@ pub(super) fn run(
     );
     let input = input.map(read_input).transpose()?;
     let config = owner_config(config)?;
-    fetch_project_packs(&packs.packs, project, &config, output)?;
+    let mut packs = Packs {
+        packs: packs.packs.clone(),
+        keys: packs.keys.clone(),
+    };
+    let named = fetch_project_packs(&packs.packs, &packs.keys, project, &config, output)?;
+    packs.packs = named;
     let names = packs.add(&config, output)?;
     let key = app_signing_key()?;
     let built = Client::local().build_with(
@@ -238,7 +293,10 @@ pub(super) fn run_words(
     }
     let config = owner_config(config)?;
     // What a published pack offers can only be read once it is here.
-    fetch_packs(&packs.packs, &config, output)?;
+    let packs = &Packs {
+        packs: fetch_packs(&packs.packs, &packs.keys, &config, output)?,
+        keys: packs.keys.clone(),
+    };
     refuse_early(words, env, &config, packs)?;
     let shown = Path::new(&words[0]).display();
     let input = input.map(read_input).transpose()?;
@@ -524,6 +582,53 @@ fn has_image_base(config: &[u8]) -> Result<bool, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unknown() -> PackPublisher {
+        PackPublisher {
+            pack: "tools".into(),
+            version: "2".into(),
+            publisher: "someone".into(),
+            key_id: PackageDigest::of(b"key"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_yes_trusts_a_publisher() {
+        use std::{io::Write as _, net::Shutdown, os::unix::net::UnixStream};
+
+        let asked = unknown();
+        for (typed, trusted) in [
+            ("y\n", true),
+            ("Y\n", true),
+            ("yes\n", true),
+            ("n\n", false),
+            ("\n", false),
+            ("yep\n", false),
+            ("", false),
+        ] {
+            // Two ends of a socket stand in for the terminal and the person.
+            let (mut terminal, mut person) = UnixStream::pair().unwrap();
+            person.write_all(typed.as_bytes()).unwrap();
+            person.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(
+                question(&mut terminal, &asked).unwrap(),
+                trusted,
+                "{typed:?}"
+            );
+            drop(terminal);
+            let shown = io::read_to_string(person).unwrap();
+            assert!(shown.contains("\"someone\", pack tools 2"), "{shown}");
+            assert!(shown.contains(&asked.key_id.to_string()), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_machine_readable_run_is_never_asked() {
+        let refused = ask(&unknown(), Output::Json).unwrap_err().to_string();
+        assert!(refused.contains("is not trusted"), "{refused}");
+        assert!(refused.contains("#<key ID>"), "{refused}");
+    }
 
     #[test]
     fn a_key_the_owner_file_does_not_name_changes_the_policy_digest() {

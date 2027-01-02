@@ -138,6 +138,8 @@ fn read_answer(
     let status = status
         .strip_prefix("HTTP/1.1 ")
         .and_then(|s| s.get(..3))
+        // It is repeated in errors, which go to a terminal.
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(|| bad("bad status line"))?
         .to_owned();
     let (mut location, mut length, mut chunked) = (None, None, false);
@@ -288,10 +290,12 @@ mod tests {
             "HTTP/1.1 200 OK\r\n\r\npack",
             "HTTP/1.1 200 OK\r\nnot a header\r\n\r\npack",
             "HTTP/2 200\r\n\r\npack",
+            "HTTP/1.1 \x1bc  reset\r\n\r\npack",
             "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\npack",
             "HTTP/1.1 302 Found\r\n\r\n",
         ] {
-            assert!(answer(response).0.is_err(), "{response:?}");
+            let refused = answer(response).0.unwrap_err().to_string();
+            assert!(!refused.contains(char::is_control), "{response:?}");
         }
         for url in ["http://a/b", "https://a", "https://u@a/b", "https://a:1/b"] {
             assert!(split(url).is_err(), "{url}");

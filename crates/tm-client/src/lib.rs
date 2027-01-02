@@ -52,8 +52,8 @@ pub use kept::KeptProgram;
 pub use managed::{LogChunk, ManagedRunError, RunHandle, RunState, RunSummary};
 #[cfg(unix)]
 pub use packs::{
-    InstalledPack, PackPublisher, PackUpdate, add_pack, add_published_pack, claimed_applications,
-    install_pack, pack_names, search_packs,
+    InstalledPack, PackPublisher, PackUpdate, add_pack, add_published_pack, add_url_pack,
+    claimed_applications, install_pack, pack_names, parse_url, search_packs,
 };
 #[cfg(unix)]
 pub use recipe::{LockUse, Recipe, RecipeDisks};
@@ -87,13 +87,13 @@ pub use tm_runtime::mailbox::{
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[doc(hidden)]
 pub use tm_runtime::mailbox::{NATIVE_WORKER_ARG, run_native_worker};
-#[cfg(unix)]
-pub use tm_runtime::protect_own_memory;
 #[cfg(target_os = "linux")]
 pub use tm_runtime::use_fast_cores;
 #[cfg(target_os = "linux")]
 pub use tm_runtime::{SANDBOX_SETUP_ARG, run_sandbox_setup};
 use tm_runtime::{boot, config, launch};
+#[cfg(unix)]
+pub use tm_runtime::{discard_typed_ahead, protect_own_memory};
 pub use transient::{TransientMailboxError, TransientMailboxRun};
 #[cfg(unix)]
 pub use volumes::{Volume, create_volume, remove_volume, volumes};
