@@ -36,6 +36,8 @@ mod senders;
 #[cfg(unix)]
 mod setup;
 mod transient;
+#[cfg(unix)]
+mod volumes;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod warm;
 #[cfg(unix)]
@@ -81,6 +83,8 @@ pub use tm_runtime::use_fast_cores;
 pub use tm_runtime::{SANDBOX_SETUP_ARG, run_sandbox_setup};
 use tm_runtime::{boot, config, launch};
 pub use transient::{TransientMailboxError, TransientMailboxRun};
+#[cfg(unix)]
+pub use volumes::{Volume, create_volume, remove_volume, volumes};
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub use warm::{WarmError, WarmReady};
