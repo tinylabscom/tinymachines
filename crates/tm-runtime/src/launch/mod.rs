@@ -22,6 +22,7 @@ pub use cold::serve_mailbox;
 pub use cold::{ColdRun, ExecutionPlan, FirecrackerSandbox, LocalBackend, LocalPolicy};
 pub use error::{ColdFailure, ColdRunError, Refusal, VerifyLaunchError};
 pub use messages::{RunMessage, RunMessages, run_messages};
+pub use tm_vmm::command;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub use warm::{LentVm, WaitingVm, WarmHost};
 pub use warm::{WARM_JANITOR_ARG, WarmStart, run_warm_janitor};
@@ -639,11 +640,14 @@ pub fn doctor_with_sandbox(
                 .map(|()| Readiness::Firecracker(sandbox))
                 .map_err(|error| {
                     let advice = match sandbox {
-                        FirecrackerSandbox::Namespaces => "A host that restricts user namespaces needs the AppArmor profile; see the operator guide.",
-                        FirecrackerSandbox::Builtin => "To check the default sandbox instead, rerun doctor without --sandbox.",
+                        FirecrackerSandbox::Namespaces => "",
+                        FirecrackerSandbox::Builtin => {
+                            " To check the default sandbox instead, rerun doctor without --sandbox."
+                        }
                     };
                     ReadinessRefusal::FirecrackerUnavailable(format!(
-                        "Firecracker probe (sandbox={}): {error}. {advice}", sandbox.as_str()
+                        "Firecracker probe (sandbox={}): {error}.{advice}",
+                        sandbox.as_str()
                     ))
                 })
         }

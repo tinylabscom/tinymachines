@@ -936,7 +936,9 @@ impl World {
                 if !text.contains(&from) {
                     return Err(format!("{path} has no {from:?}").into());
                 }
-                self.write(&path, text.replace(&from, &to).as_bytes(), 0o600)?;
+                // A step is one line, so `\n` in the new text is how it adds one.
+                let text = text.replace(&from, &to.replace("\\n", "\n"));
+                self.write(&path, text.as_bytes(), 0o600)?;
             }
             "I add \"\" to \"\"" => {
                 let path = value(1)?;
@@ -1146,6 +1148,14 @@ impl World {
                 let found = self.vars.remove("field").unwrap_or_default();
                 if found != expected {
                     return Err(format!("{pointer} is {found}, not {expected}").into());
+                }
+            }
+            "the field \"\" is \"\" bytes long" => {
+                let (pointer, expected) = (value(0)?, value(1)?.parse::<usize>()?);
+                self.save(&pointer, "field")?;
+                let found = self.vars.remove("field").unwrap_or_default().len();
+                if found != expected {
+                    return Err(format!("{pointer} is {found} bytes, not {expected}").into());
                 }
             }
             "the application's clock was current" => {

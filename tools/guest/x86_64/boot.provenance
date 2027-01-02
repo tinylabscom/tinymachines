@@ -8,18 +8,18 @@ Copyright (C) 2024 Free Software Foundation, Inc.
 This program is free software; you may redistribute it under the terms of
 the GNU General Public License version 3 or (at your option) a later version.
 This program has absolutely no warranty.
-image_bytes=13355768
-260b1c9976a3002136442cc5146dcb1ac17f616987fb6d10cf1837f568166cd6  vmlinux
-7b18ac45c7dd28d36c06b3247956fe07791749d7f10f80de7a57251ec11f77c9  kernel.config
+image_bytes=13403944
+f948e5c44ab4043d608578b39eb52e21199ce411b0c16f191c39198e7f693b69  vmlinux
+ec1db1703089f3001a25a08245bde7f9995d9af67458f37e5907ba64d8135d41  kernel.config
 6b83bb48fc41d42e140d6d6fb60d3c32260b1c8cae52f0e3c8fb4c0963bdf547  source-signature.txt
 guest_transport=firecracker-host-connect-v1
 guest_libc=2.39-0ubuntu8.14
 guest_mode=mailbox
 guest_zlib=1:1.3.dfsg-3.1ubuntu2.3
-fbcb006ee7dfc5a6f7dd0a6e889fb0dd3b323832008dc672bc79802967e3a7e5  guest-init.c
-e7c962d5aa7f5493a467fdffc01f3c5e0f6d2df735e60d4cd2b82a54b48b1cda  mailbox-fixture-app.c
+2d97bf3587994a4d724bad4e3715f111cfca631d7e3bffab5957bb061c1be28f  guest-init.c
+550a2df9b13d6d713a6f632cbcb683e6fdda47fc127bceb016321a8664ae4a85  mailbox-fixture-app.c
 0a03aa96649fb95fb3726fc87d8ef4e9acd74476490d9caeb648640ae1053fae  mailbox-app.h
-3a2829596e3bbb5eee4d1cfa14123cd5b0bdbf45d35140fe9c701c3a0ee3bfaa  build-kernel.sh
+2bcad7c761261f3a2e700f3957dcf7a53857b3d2bd0f8e5c971c15da39804c54  build-kernel.sh
 4764c818ca1e9b127126b8cf8c1312b5974a5f9a1ba0efe521f684722385f828  build-initramfs.sh
-ec10eaef4e5e4d3b36ceb36a6d71a0f6f097969e64ada7cf0e104a71a2b017c4  initramfs.cpio
-8134451e28984d496f2fff92338f0ed5dbd8ed23d2b0fc3783e1a711ba16a1e5  fixture-app
+202448ad99feb4bb4ff029405734595196fc6237bd475c93e6852e0c7afd1e5b  initramfs.cpio
+f27889d00ac92823f6954b50013a8d5abdd3908c7892906c916080e2eecca5b9  fixture-app

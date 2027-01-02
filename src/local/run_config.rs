@@ -52,7 +52,7 @@ pub(crate) struct Settings {
     pub(super) evidence: Option<EvidenceStore>,
     /// Allow model turns with the key in this private file [default: none]
     #[arg(long, value_name = "FILE")]
-    pub(super) model_credential: Option<PathBuf>,
+    pub(crate) model_credential: Option<PathBuf>,
     /// The Firecracker to run and its digest [default: as in owner-build.toml]
     #[arg(long, value_name = "PROGRAM,SHA-384[,SANDBOX]")]
     pub(super) firecracker: Option<Firecracker>,

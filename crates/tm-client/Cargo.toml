@@ -12,6 +12,7 @@ aws-lc-rs.workspace = true
 tm-audit = { path = "../tm-audit" }
 tm-keys = { path = "../tm-keys" }
 tm-build = { path = "../tm-build" }
+tm-contract = { path = "../tm-contract" }
 tm-runtime = { path = "../tm-runtime" }
 tm-package = { path = "../tm-package" }
 

@@ -7,7 +7,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 
 use super::*;
 use tm_vmm::Snapshot;
@@ -55,7 +55,7 @@ impl Worker {
         wire.set_read_timeout(Some(IO_TIMEOUT))?;
         wire.set_write_timeout(Some(IO_TIMEOUT))?;
         let inherited = OwnedFd::from(inherited);
-        let mut command = Command::new(program);
+        let mut command = tm_vmm::command(program)?;
         command
             .arg(ARG)
             .env_clear()

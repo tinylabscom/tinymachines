@@ -86,6 +86,37 @@ Scenario: the published packs are searched by name
   When I run "package search python claude"
   Then it is refused
 
+Scenario: a pack is named by the URL it was installed from
+  Given an owner config for a "x86_64" base
+  And a "x86_64" typed pack in that config
+  And a file "script" containing "#!/bin/sh"
+  # The entry a pack fetched from that URL would have, so nothing is fetched here.
+  And I replace "[pack_sources.typed" with "[pack_sources.url-60be69d1404c7356" in "owner/owner-build.toml"
+  When I run "package seal --program script --pack https://example.invalid/tools.tinypack --config owner/owner-build.toml url.tinymachine"
+  Then it succeeds
+  When I run "package seal --program script --pack http://example.invalid/x.tinypack --config owner/owner-build.toml plain.tinymachine"
+  Then it is refused
+  And the output contains "over https only"
+  When I run "package seal --program script --pack https://example.invalid/tools.tinypack#abc --config owner/owner-build.toml short.tinymachine"
+  Then it is refused
+  And the output contains "whole key ID"
+
+Scenario: a project cannot name a pack by URL
+  Given an owner config for a "x86_64" base
+  When I run "init hello"
+  And I replace "entrypoint = " with "packs = ['https://example.invalid/x.tinypack']\nentrypoint = " in "hello/tinymachine.toml"
+  When I run "build hello --config owner/owner-build.toml"
+  Then it is refused
+  And the output contains "packs must contain build-time selectors"
+
+Scenario: a build or a seal with a pack nobody has is refused
+  Given an owner config for a "x86_64" base
+  And a file "script" containing "#!/bin/sh"
+  When I run "package seal --program script --pack no-such-pack --config owner/owner-build.toml x.tinymachine"
+  Then it is refused
+  When I run "build . --pack no-such-pack --config owner/owner-build.toml"
+  Then it is refused
+
 Scenario: an init is not built without a builder or its sources
   When I run "base build-init --sources absent --config absent init"
   Then it is refused
@@ -200,13 +231,39 @@ Scenario: a compiled program and a signed pack are sealed without a builder
   When I run "package seal --program script --pack absent --config owner/owner-build.toml other.tinymachine"
   Then it is refused
 
+Scenario: a pack run takes a model key, and refuses a bad one before anything else
+  Given an owner config for a "x86_64" base
+  And a file "token" containing "sk-scenario"
+  When I run "machine run --pack absent --config owner/owner-build.toml --model-credential missing -- app"
+  Then it is refused
+  And the output contains "credential refused"
+  When I run "machine run --pack absent --config owner/owner-build.toml --model-credential token -- app"
+  Then it is refused
+  And the output contains "absent"
+  When I run "machine run --pack absent --config owner/owner-build.toml --model-credential token --max-vcpus 2 -- app"
+  Then it is refused
+  And the output contains "launch settings"
+  When I run "machine run --config owner/owner-build.toml --model-credential token -- app"
+  Then it is refused
+  And the output contains "launch settings"
+  When I run "machine run --pack absent --config owner/owner-build.toml -- app" with "TINYMACHINES_MODEL_CREDENTIAL" set to "missing"
+  Then it is refused
+  And the output contains "credential refused"
+  When I run "machine run owner --pack absent --config owner/owner-build.toml" with "TINYMACHINES_MODEL_CREDENTIAL" set to "missing"
+  Then it is refused
+  And the output contains "credential refused"
+
 Scenario: a publisher's pack is installed once its key ID is given
   Given an owner config for a "x86_64" base
   And a "x86_64" typed pack in that config
   And a file "script" containing "#!/bin/sh"
   When I run "package seal-pack --pack-version 1 --name tools --publisher tools-publisher --arch x86_64 --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 tools.tinypack"
   And I save the SHA-384 of "owner/pack-signer/state/keys/app.public" as "publisher"
-  And I run "--json package install tools.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
+  And I run "package seal-pack --pack-version 1 --name asks --publisher tools-publisher --arch ${arch} --rootfs extra.cpio --key owner/pack-signer/state/keys/app.pkcs8 asks.tinypack"
+  And I run "machine run --pack asks.tinypack --config owner/owner-build.toml -- script"
+  Then it is refused
+  And the output contains "pass --key with its public key file to `machine run`"
+  When I run "--json package install tools.tinypack --key owner/pack-signer/state/keys/app.public --key-id ${publisher} --config owner/owner-build.toml"
   Then it succeeds
   And the field "status" is "installed"
   And the field "version" is "1"
@@ -437,6 +494,14 @@ Scenario: a script runs with a pack file in one command
   And the output contains "attempt"
   When I run "audit operations"
   Then the output contains "${publisher}"
+  When I run "machine run --config owner/owner-build.toml --pack tools.tinypack --key owner/pack-signer/state/keys/app.public -- script"
+  Then it is refused
+  And the output does not contain "Sealing script"
+  And the output contains "attempt"
+  Given a file "script" containing "#!/bin/dash"
+  When I run "machine run --config owner/owner-build.toml --pack tools.tinypack --key owner/pack-signer/state/keys/app.public -- script"
+  Then it is refused
+  And the output contains "Sealing script"
 
 Scenario: what a script run cannot take is refused before anything is installed
   Given an owner config for a "${arch}" base
@@ -451,7 +516,7 @@ Scenario: what a script run cannot take is refused before anything is installed
   And the output contains "two packs named tools"
   When I run "machine run --config owner/owner-build.toml --pack nonesuch -- script"
   Then it is refused
-  And the output contains "none is published for this host"
+  And the output contains "no pack named nonesuch is published"
   When I run "machine run --config owner/owner-build.toml --key owner/pack-signer/state/keys/app.public --pack tools.tinypack --env LD_PRELOAD=x -- script"
   Then it is refused
   And the output contains "is not an environment value that can be passed"

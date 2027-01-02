@@ -69,7 +69,8 @@ fn a_payload_cannot_get_out_of_our_namespaces() {
         Payload::Firecracker,
         child_report.as_raw_fd(),
         Some(policy.as_raw_fd()),
-    );
+    )
+    .unwrap();
     cmd.stderr(Stdio::piped());
     let inherited = [child_report.as_raw_fd(), policy.as_raw_fd(), drive_fd];
     secure_exec(&mut cmd, &inherited).expect("hardened");
@@ -123,7 +124,8 @@ fn a_filter_that_cannot_be_installed_stops_the_payload() {
         Payload::Firecracker,
         child_report.as_raw_fd(),
         Some(policy.as_raw_fd()),
-    );
+    )
+    .unwrap();
     cmd.stderr(Stdio::piped());
     let inherited = [child_report.as_raw_fd(), policy.as_raw_fd()];
     secure_exec(&mut cmd, &inherited).expect("hardened");
@@ -148,7 +150,8 @@ fn a_missing_member_stops_the_payload() {
         Payload::Readiness,
         child_report.as_raw_fd(),
         None,
-    );
+    )
+    .unwrap();
     cmd.stderr(Stdio::piped());
     secure_exec(&mut cmd, &[child_report.as_raw_fd()]).expect("hardened");
     let output = cmd.output().expect("ran");
@@ -181,7 +184,8 @@ fn a_replaced_drive_stops_the_payload() {
         Payload::Readiness,
         child_report.as_raw_fd(),
         None,
-    );
+    )
+    .unwrap();
     cmd.stderr(Stdio::piped());
     secure_exec(&mut cmd, &[child_report.as_raw_fd(), drive_fd]).expect("hardened");
     let output = cmd.output().expect("ran");
