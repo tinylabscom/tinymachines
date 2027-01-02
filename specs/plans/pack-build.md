@@ -13,7 +13,8 @@ on Mac or Linux, with no other tool. The author writes one TOML file; the comman
 writes the lock beside it. Fields and use: [Make a pack](../../docs/developers.md#make-a-pack).
 
 1. **Choose packages.** With no lock, or with `--update`, Alpine's index gives the
-   newest packages and all they need, less `exclude`. Otherwise the lock does.
+   newest packages and all they need, less `exclude`. Where several provide the
+   same, the recipe must name one. Otherwise the lock does.
 2. **Fetch.** Each package must match its SHA-256 in the lock. One that Alpine has
    deleted comes from `mirror`, under the same rule.
 3. **Merge.** `tm_oci::Tree` applies packages as image layers. Then `remove`, and
@@ -49,4 +50,9 @@ each disk differs from the old recipe's only in `python3.14`, the added path fil
 an empty `lost+found`, and passes `e2fsck`. In an otherwise empty root, a `#!` script
 ran from each disk: x86_64 on the kernel, aarch64 under QEMU's user mode.
 
-Not done: a boot in a VM on either architecture, and a build on a Mac.
+The same day at `03bd0f4`, a Raspberry Pi 5 built a `python` pack from a recipe and
+booted it under Firecracker, by name and for a `#!` script that loads OpenSSL and
+SQLite. `images.feature` keeps both. On Apple Silicon the offline scenario made the
+same disk as Linux.
+
+Not done: a boot of a recipe's pack on x86_64 or HVF.
