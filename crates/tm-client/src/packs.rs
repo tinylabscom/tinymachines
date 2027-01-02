@@ -1271,20 +1271,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_list_that_cannot_be_had_leaves_the_installed_pack() {
+    fn a_list_that_cannot_be_had_leaves_only_an_installed_pack() {
         let scratch = Scratch::new("no-list");
         let key = key();
         let one = scratch.release("1-r1", &key);
+        let without_list = || {
+            add_listed(
+                "python",
+                &scratch.config(),
+                &|_| Err(io::Error::other("no list to be had")),
+                &mut |_, _| panic!("fetched"),
+                |_, _, _| panic!("fetched"),
+                (Some(&scratch.0), PackageDigest::of(&one.public)),
+            )
+        };
+        let refused = without_list().unwrap_err();
+        assert_eq!(refused.to_string(), "no list to be had");
         scratch.fetch(&one).unwrap();
-        let update = add_listed(
-            "python",
-            &scratch.config(),
-            &|_| Err(io::Error::other("no home")),
-            &mut |_, _| panic!("fetched"),
-            |_, _, _| panic!("fetched"),
-            (Some(&scratch.0), PackageDigest::of(&one.public)),
-        );
-        assert_eq!(update.unwrap(), None);
+        assert_eq!(without_list().unwrap(), None);
     }
 
     #[test]
@@ -1335,45 +1339,45 @@ pub(crate) mod tests {
         assert!(!refused.contains("no pack named"), "{refused}");
     }
 
+    /// The architecture this host does not run.
+    fn other_host() -> GuestArch {
+        let arm = matches!(host(), GuestArch::Aarch64);
+        [GuestArch::Aarch64, GuestArch::X86_64][usize::from(arm)]
+    }
+
     const AT: &str = "https://example.test/tools.tinypack";
 
     impl Scratch {
-        /// `add_url` of `spec`, sent `bytes`, answering no to any question.
+        /// `add_url` of `spec`, sent `bytes`, which must not ask anything.
         fn add_from(
             &self,
             spec: &str,
             keys: &[Vec<u8>],
             bytes: Option<&[u8]>,
-        ) -> (io::Result<String>, usize) {
-            let mut asked = 0;
-            let added = add_url(
+        ) -> io::Result<String> {
+            add_url(
                 spec,
                 &self.config(),
                 keys,
-                &mut |_| {
-                    asked += 1;
-                    Ok(false)
-                },
+                &mut |_| panic!("asked"),
                 |_, _, file| file.write_all(bytes.expect("fetched")),
                 (Some(&self.0), PackageDigest::of(b"no official key here")),
-            );
-            (added, asked)
+            )
         }
     }
 
     #[test]
     fn a_url_pack_installs_once_and_a_matching_id_asks_nothing() {
         let scratch = Scratch::new("url");
-        let (pack, public) = scratch.pack("python", "acme", &key(), b"one");
+        let key = key();
+        let (pack, public) = scratch.pack("python", "acme", &key, b"one");
         let bytes = fs::read(pack).unwrap();
         let spec = format!("{AT}#{}", PackageDigest::of(&public));
-        let (added, asked) = scratch.add_from(&spec, &[], Some(&bytes));
-        let name = added.unwrap();
-        assert_eq!((name.as_str(), asked), (url_name(AT).as_str(), 0));
+        let name = scratch.add_from(&spec, &[], Some(&bytes)).unwrap();
+        assert_eq!(name, url_name(AT));
         // Installed: nothing is fetched or asked, with the ID or without.
         for spec in [spec.as_str(), AT] {
-            let (added, asked) = scratch.add_from(spec, &[], None);
-            assert_eq!((added.unwrap(), asked), (name.clone(), 0));
+            assert_eq!(scratch.add_from(spec, &[], None).unwrap(), name);
         }
         // The official name stays free.
         assert!(
@@ -1382,10 +1386,11 @@ pub(crate) mod tests {
                 .is_none()
         );
         // A publisher trusted once is not asked about again.
-        let (other, _) = scratch.pack("more", "acme", &key(), b"two");
+        let (other, _) = scratch.pack("more", "acme", &key, b"two");
         let other = fs::read(other).unwrap();
-        let (added, asked) = scratch.add_from("https://example.test/more", &[], Some(&other));
-        assert_eq!(asked, 0, "{added:?}");
+        scratch
+            .add_from("https://example.test/more", &[], Some(&other))
+            .unwrap();
     }
 
     #[test]
@@ -1396,10 +1401,30 @@ pub(crate) mod tests {
         let wrong = format!("{AT}#{}", PackageDigest::of(b"someone else"));
         let before = scratch.text();
         let keys = std::slice::from_ref(&public);
-        assert!(scratch.add_from(&wrong, keys, Some(&bytes)).0.is_err());
+        assert!(scratch.add_from(&wrong, keys, Some(&bytes)).is_err());
         assert_eq!(scratch.text(), before);
-        scratch.add_from(AT, keys, Some(&bytes)).0.unwrap();
-        assert!(scratch.add_from(&wrong, &[], None).0.is_err());
+        scratch.add_from(AT, keys, Some(&bytes)).unwrap();
+        assert!(scratch.add_from(&wrong, &[], None).is_err());
+    }
+
+    #[test]
+    fn a_url_pack_that_does_not_verify_leaves_no_copy_behind() {
+        let scratch = Scratch::new("url-forged");
+        let (pack, public) = scratch.pack("tools", "acme", &key(), b"one");
+        let mut bytes = fs::read(pack).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        let before = scratch.text();
+        let keys = std::slice::from_ref(&public);
+        assert!(scratch.add_from(AT, keys, Some(&bytes)).is_err());
+        assert_eq!(scratch.text(), before);
+        let kept = fs::read_dir(&scratch.0).unwrap().filter_map(Result::ok);
+        let names: Vec<_> = kept.map(|entry| entry.file_name()).collect();
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.to_string_lossy().starts_with(&url_name(AT))),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -1417,17 +1442,14 @@ pub(crate) mod tests {
     #[test]
     fn a_url_pack_for_another_architecture_is_refused_before_anyone_is_asked() {
         let scratch = Scratch::new("url-arch");
-        let other = match host() {
-            GuestArch::Aarch64 => GuestArch::X86_64,
-            _ => GuestArch::Aarch64,
-        };
+        let other = other_host();
         let (pack, _) = scratch.pack_for(other, "tools", "acme", &key(), b"one");
         let bytes = fs::read(pack).unwrap();
         let before = scratch.text();
-        let (added, asked) = scratch.add_from(AT, &[], Some(&bytes));
+        let added = scratch.add_from(AT, &[], Some(&bytes));
         let refused = added.unwrap_err().to_string();
         assert!(refused.contains("this host runs"), "{refused}");
-        assert_eq!((asked, scratch.text()), (0, before));
+        assert_eq!(scratch.text(), before);
         assert!(!scratch.0.join("packs/acme-trust.toml").exists());
     }
 
@@ -1530,10 +1552,7 @@ pub(crate) mod tests {
             pack_names(&scratch.config(), &packs).map_err(|error| error.to_string())
         };
         assert_eq!(names(&[&tools]).unwrap(), ["tools"]);
-        let other = match host() {
-            GuestArch::Aarch64 => GuestArch::X86_64,
-            _ => GuestArch::Aarch64,
-        };
+        let other = other_host();
         let foreign = path(scratch.pack_for(other, "foreign", "acme", &key(), b"two"));
         let refused = names(&[&tools, &foreign]).unwrap_err();
         assert!(refused.contains("foreign is for"), "{refused}");
