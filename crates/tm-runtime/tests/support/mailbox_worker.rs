@@ -228,6 +228,22 @@ fn a_save_takes_one_file_and_only_a_known_answer() -> io::Result<()> {
 }
 
 #[test]
+fn the_parent_is_told_how_the_guest_is_running() -> io::Result<()> {
+    // Before a submission, an unready guest reads as one that closed.
+    let mut vm = StandIn::new(true, channel().0);
+    vm.guest = Guest::unready();
+    let mut output = Vec::new();
+    assert_eq!(drive(&mut vm, &mut [PUMP].as_slice(), &mut output)?, None);
+    assert_eq!(output, [0, 1]);
+    // A wire that fails, rather than ends, is an error.
+    let (mut silent, _peer) = UnixStream::pair()?;
+    silent.set_nonblocking(true)?;
+    let error = drive(&mut vm, &mut silent, &mut Vec::new()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    Ok(())
+}
+
+#[test]
 fn restored_worker_rejects_other_or_truncated_application() -> io::Result<()> {
     let pin = tm_package::PackageDigest::of(b"application");
     let mut frame = Vec::new();
