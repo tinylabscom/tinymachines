@@ -94,17 +94,19 @@ required+=(UNIX)
 # A Firecracker guest checks its own software disks: the kernel builds the
 # dm-verity devices from the command line and mounts their ext4.
 required+=(MD BLK_DEV_DM DM_INIT DM_VERITY EXT4_FS)
+# A volume is ext4 on dm-crypt with AES-XTS, so the host holds only ciphertext.
+required+=(DM_CRYPT CRYPTO_AES CRYPTO_XTS)
 # The guest hashes the app before it runs it. Each branch adds that CPU's own SHA-512
 # code, which also does SHA-384, because the generic C is much slower at -Os.
 if [[ $arch == arm64 ]]; then
-    required+=(ARM_GIC_V3 ARM_ARCH_TIMER CRYPTO_SHA512_ARM64_CE)
+    required+=(ARM_GIC_V3 ARM_ARCH_TIMER CRYPTO_SHA512_ARM64_CE CRYPTO_AES_ARM64_CE_BLK)
     console=SERIAL_AMBA_PL011_CONSOLE
     optional=(BLK_DEV SERIAL_AMBA_PL011)
     unused=()
 else
     # Firecracker describes its virtio-mmio devices through ACPI, which Linux
     # only initializes with PCI support built in. No PCI bus is exposed.
-    required+=(64BIT HYPERVISOR_GUEST PARAVIRT KVM_GUEST ACPI PCI CRYPTO_SHA512_SSSE3)
+    required+=(64BIT HYPERVISOR_GUEST PARAVIRT KVM_GUEST ACPI PCI CRYPTO_SHA512_SSSE3 CRYPTO_AES_NI_INTEL)
     console=SERIAL_8250_CONSOLE
     optional=(BLK_DEV SERIAL_8250)
     # ACPI and PCI turn these on by default. Table upgrade would also let an
