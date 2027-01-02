@@ -291,6 +291,12 @@ mod tests {
         let refusal = remove_in(&root.0, "a", ok).err().map(|error| error.kind());
         assert_eq!(refusal, Some(io::ErrorKind::ResourceBusy));
         assert_eq!(list_in(&root.0)?.len(), 1);
+        drop(holder);
+        fs::write(root.0.join("a").join(META), "version = 2\n")?;
+        let refusal = list_in(&root.0).err().map(|error| error.kind());
+        assert_eq!(refusal, Some(io::ErrorKind::InvalidData));
+        assert!(remove_in(&root.0, "a", ok).is_err());
+        assert!(root.0.join("a").join(DISK).exists());
         Ok(())
     }
 }

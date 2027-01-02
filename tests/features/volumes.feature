@@ -7,6 +7,9 @@ Scenario: a volume is created once and listed
   When I run "volume ls"
   Then it succeeds
   And the output contains "8388608 bytes"
+  When I run "--json volume ls"
+  Then it succeeds
+  And the output contains "8388608"
   When I run "volume create notes --size 8M"
   Then it is refused
   And the output contains "already named notes"
