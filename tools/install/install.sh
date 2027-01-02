@@ -69,6 +69,8 @@ offer_profile() {
 }
 
 main() {
+    # What sudo creates must stay usable by everyone.
+    umask 022
     version='@VERSION@'
     bin_dir=/usr/local/bin
     bin=$bin_dir/tinymachine
@@ -133,4 +135,4 @@ main() {
     echo "Next: tinymachine machine run python:3.12-slim"
 }
 
-main "$@"
+{ main "$@"; }

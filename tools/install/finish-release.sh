@@ -71,4 +71,5 @@ sh "$tools/stamp.sh" "${tag#v}" "$work" >"$work/install.sh"
 # shellcheck disable=SC2086 # the five names, and nothing else
 (cd "$work" && shasum -a 256 $programs >SHA256SUMS)
 gh release upload "$tag" -R "$repo" --clobber "$mac" "$work/install.sh" "$work/SHA256SUMS"
+gh release edit "$tag" -R "$repo" --notes "curl -fsSL https://tinymachines.sh/install.sh | sh"
 echo "Check the draft $tag, then publish it."

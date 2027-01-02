@@ -257,13 +257,29 @@ fn a_cut_off_script_does_nothing() -> Test {
     let sandbox = Sandbox::new("cut")?;
     let path = sandbox.root.join("install.sh");
     let script = fs::read_to_string(&path)?;
-    let cut = script
-        .strip_suffix("main \"$@\"\n")
-        .ok_or("the last line is not the call")?;
-    fs::write(&path, cut)?;
-    assert!(sandbox.run(LINUX, &[], &[])?.status.success());
-    assert_eq!(sandbox.log(), "");
-    assert!(!sandbox.bin_dir().exists());
+    let call = script.trim_end().rfind('\n').ok_or("one line")? + 1;
+    // Cut anywhere in the last line: a lone `main` would drop `--fips`.
+    for end in call..script.len() - 1 {
+        fs::write(&path, &script[..end])?;
+        sandbox.run(LINUX, &["--fips"], &[])?;
+        assert_eq!(sandbox.log(), "", "{:?}", &script[call..end]);
+        assert!(!sandbox.bin_dir().exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_strict_umask_still_installs_for_everyone() -> Test {
+    let sandbox = Sandbox::new("umask")?;
+    let path = sandbox.root.join("install.sh");
+    let script = fs::read_to_string(&path)?;
+    fs::write(
+        &path,
+        script.replacen("set -eu\n", "set -eu\numask 077\n", 1),
+    )?;
+    assert!(sandbox.run(MAC, &[], &[])?.status.success());
+    let mode = fs::metadata(sandbox.bin_dir())?.permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
     Ok(())
 }
 
@@ -518,7 +534,8 @@ fn finishes_a_draft() -> Test {
     assert_eq!(log.matches("gh attestation verify").count(), 5);
     // Only the draft's own build: no older program passes.
     assert_eq!(log.matches("--source-digest abc123").count(), 5);
-    assert!(!sandbox.log().contains("release edit"));
+    assert!(!sandbox.log().contains("--draft=false"));
+    assert!(log.contains("release edit v1.2.3"));
     Ok(())
 }
 

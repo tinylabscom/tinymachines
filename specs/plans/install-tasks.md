@@ -86,7 +86,7 @@ The test stamps the template over five fake programs (shell scripts that log the
 
 **Produces:** a draft release `v<version>` holding the five programs (the Mac one unsigned), `LICENSES`, each program attested.
 
-- [ ] `workflow_dispatch` only, `if: github.ref == 'refs/heads/main'`. Build with `cargo build --locked --release --bin tinymachine` on `ubuntu-22.04`, `ubuntu-22.04-arm` and `macos-15`. Each Linux job builds again with `--features fips`, with cmake, Go and clang installed, for its `-fips` file. Attest all five.
+- [ ] `workflow_dispatch` only, `if: github.ref == 'refs/heads/main'`. Build with `cargo build --locked --release --bin tinymachine` on `ubuntu-22.04`, `ubuntu-22.04-arm` and `macos-26`. Each Linux job builds again with `--features fips`, with cmake, Go and clang installed, for its `-fips` file. Attest all five.
 - [ ] Each Linux job stamps the installer over its own program (the others are placeholders), runs it with a `curl` that serves the local directory, and checks `/usr/local/bin/tinymachine --version`, once plain and once with `--fips`. A `doctor` refusal on the runner is allowed here.
 - [ ] Write `LICENSES` with `cargo about` at a pinned version, from `LICENSE` plus the linked crates; its accepted list matches `deny.toml`.
 - [ ] Draft job: refuse if tag `v<version>` exists; `gh release create "v<version>" --draft --target "$GITHUB_SHA"`. It is the one release kind without `--latest=false`.

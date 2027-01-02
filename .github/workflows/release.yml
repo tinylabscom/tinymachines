@@ -25,7 +25,8 @@ jobs:
           - target: aarch64-linux
             runner: ubuntu-22.04-arm
           - target: aarch64-macos
-            runner: macos-15
+            # The Secure Enclave code needs the macOS 26 SDK.
+            runner: macos-26
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
@@ -129,5 +130,5 @@ jobs:
           # Marked latest when published: install.sh is fetched from the latest release.
           gh release create "v$version" --draft --target "$GITHUB_SHA" \
             --title "TinyMachines $version" \
-            --notes "curl -fsSL https://tinymachines.sh/install.sh | sh" \
+            --notes "DO NOT PUBLISH until tools/install/finish-release.sh has added install.sh. Install: curl -fsSL https://tinymachines.sh/install.sh | sh" \
             "$RUNNER_TEMP"/programs/* "$RUNNER_TEMP/LICENSES"
