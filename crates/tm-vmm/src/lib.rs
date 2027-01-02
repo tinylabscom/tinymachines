@@ -286,11 +286,9 @@ pub trait RunningVm {
     /// be stopped.
     fn save(
         &mut self,
-        _file: &std::fs::File,
-        _hash: DiskHash,
-    ) -> Result<[u8; DISK_HASH_BYTES], ProbeError> {
-        Err(ProbeError::new("this VM cannot be saved"))
-    }
+        file: &std::fs::File,
+        hash: DiskHash,
+    ) -> Result<[u8; DISK_HASH_BYTES], ProbeError>;
 
     /// Stop and confirm native destruction. Acknowledge readiness only if the host recorded it.
     ///
